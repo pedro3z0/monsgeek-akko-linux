@@ -81,6 +81,18 @@ BINARY_PATCHES = [
         b'\x16\xd0',  # beq.n 0x80142b6 (skips entire LED rendering pipeline & memcpy when disabled)
         "Main loop: skip all LED frame processing and 1464-byte memcpy when backlight is disabled",
     ),
+    BinaryPatch(
+        0x08014234,
+        b'\xa0\x7e\x06\x28\x03\xd1',  # ldrb r0,[r4,#0x1a]; cmp r0,#6; bne 0x8014242
+        b'\x00\xbf\x00\xbf\x00\xbf',  # 3x nop
+        "Main loop: unconditional USB HID report dispatch (eliminates state-gating latency)",
+    ),
+    BinaryPatch(
+        0x08002058,
+        b'\x06\xd9',  # bls 0x8002068 (drops travel deltas equal to quantized threshold)
+        b'\x06\xd3',  # blo 0x8002068 (accepts exact match, improving stroke boundary accuracy)
+        "Rapid Trigger: allow exact sensitivity boundary match in downward RT re-fire evaluation",
+    ),
 ]
 
 project = PatchProject(

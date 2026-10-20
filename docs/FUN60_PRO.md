@@ -163,6 +163,10 @@ However, in the **MONSMOD** custom firmware patch (`firmwares/2304-v309/patch/`)
   per-frame color calculations entirely when backlight is disabled, eliminating memory bus contention.
 - **Main loop wireless check bypass (Patch `0x0801424A`)**: Bypasses the 25 µs wireless RF sleep checks
   and dummy function calls on wired keyboards.
+- **Unconditional USB Report Dispatch (Patch `0x08014234`)**: Removes state-check gating
+  (`cmp r0, #6`) in the main loop, servicing USB HID packet queues every pass without delay.
+- **Rapid Trigger Sensitivity Boundary Match (Patch `0x08002058`)**: Changes `bls` to `blo`
+  in downward RT re-fire evaluation, allowing exact stroke boundary registration for maximum input accuracy.
 - **Hardware Telemetry Profiler (`0x22` SET / `0xA2` GET)**: Uses ARM Cortex-M4 DWT cycle counter
   (`0xE0001004` @ 144 MHz) for zero-overhead, on-demand benchmarking of sweep periods and loop jitter.
 - **Hardware MUX Constraints & Priority Scan Retirement**: The board routes Hall effect sensors through
