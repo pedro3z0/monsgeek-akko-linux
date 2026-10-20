@@ -187,6 +187,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 commands::triggers::turbo(kb, mode.as_deref())
             })?;
         }
+        Some(Commands::Benchmark { duration }) => {
+            commands::with_keyboard_on_profile(&ctx, |kb| {
+                commands::triggers::benchmark(kb, duration)
+            })?;
+        }
         Some(Commands::Priority { preset }) => {
             commands::with_keyboard_on_profile(&ctx, |kb| {
                 commands::triggers::priority(kb, preset.as_deref())

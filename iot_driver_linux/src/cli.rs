@@ -280,6 +280,15 @@ pub enum Commands {
         mode: Option<String>,
     },
 
+    /// Run objective hardware-level benchmark (measures matrix scan cycles and main loop jitter via ARM DWT):
+    /// Telemetry is disabled by default in firmware for zero overhead.
+    #[command(visible_aliases = ["bench"])]
+    Benchmark {
+        /// Duration to profile in seconds (default: 2.0s)
+        #[arg(short, long, default_value = "2.0")]
+        duration: f64,
+    },
+
     /// Get or set Priority Scan preset (firmware extension — requires CAP_PRIORITY_SCAN patch).
     ///
     /// Priority scan interleaves 3 high-rate passes on the selected key cluster for every

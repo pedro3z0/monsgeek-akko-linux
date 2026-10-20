@@ -1008,6 +1008,51 @@ pub fn turbo(keyboard: &KeyboardInterface, mode: Option<&str>) -> CommandResult 
     Ok(())
 }
 
+/// Run objective hardware benchmark using ARM Cortex-M4 DWT cycle counter.
+pub fn benchmark(keyboard: &KeyboardInterface, duration_secs: f64) -> CommandResult {
+    let dur = if duration_secs <= 0.0 { 2.0 } else { duration_secs };
+    let turbo_state = keyboard.get_turbo_mode().unwrap_or(0);
+
+    println!("Starting objective hardware benchmark ({dur:.1}s sample window)...");
+    println!("  Keyboard mode: {}", if turbo_state != 0 { "Turbo ON (Zero-Jitter, LED Blanked)" } else { "Turbo OFF (Stock scan rate, RGB Active)" });
+    println!("  Enabling in-firmware DWT cycle telemetry (144 MHz hardware counter)...");
+
+    // Enable telemetry and reset accumulators
+    keyboard
+        .set_benchmark_mode(true)
+        .map_err(|e| format!("Failed to enable benchmark mode: {e}"))?;
+
+    // Sample for duration
+    let sleep_dur = std::time::Duration::from_secs_f64(dur);
+    std::thread::sleep(sleep_dur);
+
+    // Read metrics
+    let stats = keyboard
+        .get_benchmark_telemetry()
+        .map_err(|e| format!("Failed to read benchmark telemetry: {e}"))?;
+
+    // Immediately disable telemetry to restore 100% zero overhead
+    let _ = keyboard.set_benchmark_mode(false);
+
+    if stats.sample_count == 0 {
+        return Err("No hardware samples collected during the window. Is firmware patched?".into());
+    }
+
+    println!("\n╔══════════════════════════════════════════════════════════════╗");
+    println!("║                FIRMWARE HARDWARE BENCHMARK                   ║");
+    println!("╠══════════════════════════════════════════════════════════════╣");
+    println!("║ Samples Profiled:      {:<37} ║", format!("{} sweeps", stats.sample_count));
+    println!("║ Effective Scan Rate:   {:<37} ║", format!("{:.1} Hz", stats.freq_hz()));
+    println!("║ Average Sweep Period:  {:<37} ║", format!("{:.2} µs ({} cycles)", stats.avg_us(), stats.avg_cycles));
+    println!("║ Fastest Sweep Period:  {:<37} ║", format!("{:.2} µs ({} cycles)", stats.min_us(), stats.min_cycles));
+    println!("║ Slowest Sweep Period:  {:<37} ║", format!("{:.2} µs ({} cycles)", stats.max_us(), stats.max_cycles));
+    println!("║ Peak Execution Jitter: {:<37} ║", format!("{:.2} µs", stats.jitter_us()));
+    println!("╚══════════════════════════════════════════════════════════════╝");
+    println!("Telemetry has been automatically disabled (0 overhead restored).");
+
+    Ok(())
+}
+
 /// Query or configure Priority Scan preset.
 ///
 /// Priority scan interleaves 3 high-rate passes on the selected key cluster for every

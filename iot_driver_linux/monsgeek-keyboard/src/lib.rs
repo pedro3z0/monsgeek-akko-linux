@@ -137,6 +137,48 @@ pub const RT_FLAVOUR_GET: u8 = 0x9F;
 pub const TURBO_MODE_SET: u8 = 0x20;
 pub const TURBO_MODE_GET: u8 = 0xA0;
 
+/// Benchmark / hardware cycle profiler opcodes (firmware extension)
+/// 0x22 SET_BENCH: 0 = off, 1 = on & reset accumulators
+/// 0xA2 GET_BENCH: read loop & scan cycle stats from ARM DWT counter
+pub const BENCH_MODE_SET: u8 = 0x22;
+pub const BENCH_MODE_GET: u8 = 0xA2;
+
+#[derive(Debug, Clone, Copy)]
+pub struct BenchmarkTelemetry {
+    pub enabled: bool,
+    pub min_cycles: u32,
+    pub max_cycles: u32,
+    pub last_cycles: u32,
+    pub avg_cycles: u32,
+    pub sample_count: u32,
+}
+
+impl BenchmarkTelemetry {
+    /// Convert cycles @ 144 MHz to microseconds (µs)
+    pub fn min_us(&self) -> f64 {
+        self.min_cycles as f64 / 144.0
+    }
+    pub fn max_us(&self) -> f64 {
+        self.max_cycles as f64 / 144.0
+    }
+    pub fn last_us(&self) -> f64 {
+        self.last_cycles as f64 / 144.0
+    }
+    pub fn avg_us(&self) -> f64 {
+        self.avg_cycles as f64 / 144.0
+    }
+    pub fn jitter_us(&self) -> f64 {
+        (self.max_cycles.saturating_sub(self.min_cycles)) as f64 / 144.0
+    }
+    pub fn freq_hz(&self) -> f64 {
+        if self.avg_cycles > 0 {
+            144_000_000.0 / self.avg_cycles as f64
+        } else {
+            0.0
+        }
+    }
+}
+
 /// Priority scan opcodes (firmware extension)
 /// 0x21 SET_PRIORITY_MASK: mode byte (0=off, 1=FPS/WASD, 2=MOBA, 0xFF=custom) + 8-byte LE mask
 /// 0xA1 GET_PRIORITY_MASK: reads mode byte + 8-byte LE active mask
@@ -1651,6 +1693,45 @@ impl KeyboardInterface {
         self.transport
             .send_command(TURBO_MODE_SET, &data, ChecksumType::Bit7)?;
         Ok(())
+    }
+
+    // === Benchmark Telemetry (firmware extension) ===
+
+    /// Enable or disable firmware hardware cycle profiling.
+    pub fn set_benchmark_mode(&self, enabled: bool) -> Result<(), KeyboardError> {
+        let data = [if enabled { 1u8 } else { 0u8 }];
+        self.transport
+            .send_command(BENCH_MODE_SET, &data, ChecksumType::Bit7)?;
+        Ok(())
+    }
+
+    /// Read benchmark telemetry from firmware ARM DWT cycle counter.
+    pub fn get_benchmark_telemetry(&self) -> Result<BenchmarkTelemetry, KeyboardError> {
+        let resp = self
+            .transport
+            .query_command(BENCH_MODE_GET, &[], ChecksumType::Bit7)?;
+        // resp[1] = enabled flag
+        // resp[2..5]   = min cycles (u32 LE)
+        // resp[6..9]   = max cycles (u32 LE)
+        // resp[10..13] = last cycles (u32 LE)
+        // resp[14..17] = avg cycles (u32 LE)
+        // resp[18..21] = sample count (u32 LE)
+        let parse_u32 = |offset: usize| -> u32 {
+            let mut bytes = [0u8; 4];
+            for i in 0..4 {
+                bytes[i] = resp.get(offset + i).copied().unwrap_or(0);
+            }
+            u32::from_le_bytes(bytes)
+        };
+
+        Ok(BenchmarkTelemetry {
+            enabled: resp.get(1).copied().unwrap_or(0) != 0,
+            min_cycles: parse_u32(2),
+            max_cycles: parse_u32(6),
+            last_cycles: parse_u32(10),
+            avg_cycles: parse_u32(14),
+            sample_count: parse_u32(18),
+        })
     }
 
     // === Priority Scan (firmware extension) ===
