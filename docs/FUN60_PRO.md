@@ -157,8 +157,14 @@ However, in the **MONSMOD** custom firmware patch (`firmwares/2304-v309/patch/`)
 - **Turbo Mode (`0x20` SET / `0xA0` GET)**: Natively locks the main loop tick to zero and blanks
   RGB backlighting at the firmware level (`*0x20005EAC |= (1 << 4)`). This clears the WS2812 frame buffer
   with `0xC0` and suppresses SPI DMA push overhead, eliminating LED transmission jitter.
+- **Caps Lock / Win Lock Indicator Bypass (Patch `0x0801488C`)**: Silences indicator LED overwrites
+  that previously bypassed backlighting disable and caused white Caps Lock LED bleed.
+- **LED Frame & Memcpy Bypass (Patch `0x08014286`)**: Skips the 1,464-byte LED DMA `memcpy` and
+  per-frame color calculations entirely when backlight is disabled, eliminating memory bus contention.
 - **Main loop wireless check bypass (Patch `0x0801424A`)**: Bypasses the 25 µs wireless RF sleep checks
   and dummy function calls on wired keyboards.
+- **Hardware Telemetry Profiler (`0x22` SET / `0xA2` GET)**: Uses ARM Cortex-M4 DWT cycle counter
+  (`0xE0001004` @ 144 MHz) for zero-overhead, on-demand benchmarking of sweep periods and loop jitter.
 - **Hardware MUX Constraints & Priority Scan Retirement**: The board routes Hall effect sensors through
   analog multiplexers that require sequential column progression ($0 \to 1 \to \dots \to 13$) with 5 µs
   settling delays (`0x080133B4`). The MUX hardware primes column $N+1$ at the end of column $N$.
