@@ -164,6 +164,37 @@ int handle_matrix_scan(void) {
     return 0;
 }
 
+/* ── Indicator LED Wrapper ────────────────────────────────────────────────────
+ *
+ * Replaces the call site at 0x0801429A (bl fn_08014880) in the main LED loop.
+ * fn_08014880 overlays the Caps Lock and Win Lock indicator colours onto the
+ * LED render buffer regardless of the global LED-disable flag, so it bleeds
+ * through even when Turbo mode is active (which blanks the buffer with 0xC0).
+ *
+ * When Turbo mode is ON  → skip fn_08014880 (LED buffer stays blanked)
+ * When Turbo mode is OFF → call fn_08014880 normally (stock indicator behavior)
+ *
+ * This function is referenced via BinaryPatch bl_symbol so the linker will
+ * encode a BL from 0x0801429A to the address of this function in the patch zone.
+ */
+typedef void (*fn_void_t)(void);
+#define FN_08014880  ((fn_void_t)0x08014881)   /* +1 = Thumb bit */
+
+void handle_indicator_led(void) {
+    if (!patch_initialized) {
+        zero_patch_bss();
+        patch_initialized = 1;
+    }
+
+    /* When Turbo is ON the LED buffer is already blanked with 0xC0 (black).
+     * Skip the indicator overlay so the turbo dark state remains clean. */
+    if (g_turbo_mode != 0)
+        return;
+
+    /* Pass through to original Caps Lock / Win Lock indicator function */
+    FN_08014880();
+}
+
 /* ── Vendor Command Hook ─────────────────────────────────────────────────── */
 
 /* Capabilities:
