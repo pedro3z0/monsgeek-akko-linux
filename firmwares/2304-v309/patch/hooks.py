@@ -69,6 +69,18 @@ BINARY_PATCHES = [
         b'\x06\xe0',  # b.n   0x801425a
         "Main loop: bypass wireless check and dummy function calls on wired board",
     ),
+    BinaryPatch(
+        0x0801488C,
+        b'\x70\x47\x38\xb5',  # bx lr; push {r3, r4, r5, lr}
+        b'\x70\x47\x70\x47',  # bx lr; bx lr
+        "Indicator LED: silence Caps Lock & Win Lock LED overlays (eliminates white LED bleed)",
+    ),
+    BinaryPatch(
+        0x08014286,
+        b'\x06\xd0',  # beq.n 0x8014296 (only skips memset, still executes indicator & 1464B memcpy)
+        b'\x16\xd0',  # beq.n 0x80142b6 (skips entire LED rendering pipeline & memcpy when disabled)
+        "Main loop: skip all LED frame processing and 1464-byte memcpy when backlight is disabled",
+    ),
 ]
 
 project = PatchProject(

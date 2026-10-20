@@ -97,7 +97,43 @@ int handle_rt_eval(uint32_t ctx, uint32_t key_idx) {
  */
 static uint8_t g_turbo_mode;
 
-#define MATRIX_CUR_COL    ((volatile uint8_t *)0x20002925)
+/* ── Benchmark / Telemetry Profiler (Disabled by default) ─────────────────── */
+/* DWT (Data Watchpoint and Trace) Cycle Counter Registers */
+#define DWT_CTRL          (*(volatile uint32_t *)0xE0001000)
+#define DWT_CYCCNT        (*(volatile uint32_t *)0xE0001004)
+#define DEM_CR            (*(volatile uint32_t *)0xE000EDFC)
+#define DEM_CR_TRCENA     (1u << 24)
+#define DWT_CTRL_CYCCNTENA (1u << 0)
+
+/* Telemetry state */
+static uint8_t g_bench_enabled;     /* 0 = disabled (ZERO overhead), 1 = active profiling */
+static uint32_t g_last_scan_start;
+static uint32_t g_scan_time_min;
+static uint32_t g_scan_time_max;
+static uint32_t g_scan_time_last;
+static uint32_t g_scan_cycles_acc;
+static uint32_t g_loop_time_min;
+static uint32_t g_loop_time_max;
+static uint32_t g_loop_time_last;
+static uint32_t g_sample_count;
+
+static void dwt_init(void) {
+    DEM_CR |= DEM_CR_TRCENA;
+    DWT_CYCCNT = 0;
+    DWT_CTRL |= DWT_CTRL_CYCCNTENA;
+}
+
+static void bench_reset(void) {
+    g_scan_time_min = 0xFFFFFFFFu;
+    g_scan_time_max = 0;
+    g_scan_time_last = 0;
+    g_scan_cycles_acc = 0;
+    g_loop_time_min = 0xFFFFFFFFu;
+    g_loop_time_max = 0;
+    g_loop_time_last = 0;
+    g_sample_count = 0;
+    g_last_scan_start = DWT_CYCCNT;
+}
 
 /* ── Matrix Scan Hook ─────────────────────────────────────────────────────── */
 
@@ -107,7 +143,25 @@ int handle_matrix_scan(void) {
         patch_initialized = 1;
     }
 
-    return 0;   /* Proceed with natural high-speed matrix_scan across all columns */
+    if (!g_bench_enabled) {
+        return 0;   /* Proceed with zero profiling overhead when telemetry is disabled */
+    }
+
+    uint32_t now = DWT_CYCCNT;
+
+    /* Measure loop time (interval between scan starts) */
+    if (g_last_scan_start != 0) {
+        uint32_t loop_cycles = now - g_last_scan_start;
+        g_loop_time_last = loop_cycles;
+        if (loop_cycles < g_loop_time_min) g_loop_time_min = loop_cycles;
+        if (loop_cycles > g_loop_time_max) g_loop_time_max = loop_cycles;
+
+        g_scan_cycles_acc += loop_cycles;
+        g_sample_count++;
+    }
+
+    g_last_scan_start = now;
+    return 0;
 }
 
 /* ── Vendor Command Hook ─────────────────────────────────────────────────── */
@@ -209,6 +263,56 @@ int handle_vendor_cmd(void) {
          * Response: cmd_buf[3] = mode (0 = off, 1 = on)
          */
         cmd_buf[3] = g_turbo_mode;
+        cmd_buf[0] = 0;   /* mark command handled */
+        return 1;         /* intercepted */
+    }
+
+    case 0x22: {
+        /* SET_BENCH (enable/disable hardware cycle profiling)
+         * Request: cmd_buf[3] = mode (0 = disable, 1 = enable & reset counters)
+         */
+        uint8_t mode = cmd_buf[3] & 1;
+        if (mode != 0) {
+            dwt_init();
+            bench_reset();
+            g_bench_enabled = 1;
+        } else {
+            g_bench_enabled = 0;
+        }
+        cmd_buf[0] = 0;   /* mark command handled */
+        return 1;         /* intercepted */
+    }
+
+    case 0xA2: {
+        /* GET_BENCH (read hardware cycle profiling telemetry)
+         * Response:
+         *   cmd_buf[3] = g_bench_enabled
+         *   cmd_buf[4..7]   = g_loop_time_min (cycles, little-endian)
+         *   cmd_buf[8..11]  = g_loop_time_max (cycles, little-endian)
+         *   cmd_buf[12..15] = g_loop_time_last (cycles, little-endian)
+         *   cmd_buf[16..19] = g_scan_cycles_acc / g_sample_count (avg cycles, LE)
+         *   cmd_buf[20..23] = g_sample_count (LE32)
+         */
+        cmd_buf[3] = g_bench_enabled;
+
+        uint32_t avg = 0;
+        if (g_sample_count > 0) {
+            avg = g_scan_cycles_acc / g_sample_count;
+        }
+
+        uint32_t min = (g_loop_time_min == 0xFFFFFFFFu) ? 0 : g_loop_time_min;
+        uint32_t max = g_loop_time_max;
+        uint32_t last = g_loop_time_last;
+        uint32_t count = g_sample_count;
+
+        for (int i = 0; i < 4; i++) {
+            cmd_buf[4 + i]  = (uint8_t)((min >> (i * 8)) & 0xFF);
+            cmd_buf[8 + i]  = (uint8_t)((max >> (i * 8)) & 0xFF);
+            cmd_buf[12 + i] = (uint8_t)((last >> (i * 8)) & 0xFF);
+            cmd_buf[16 + i] = (uint8_t)((avg >> (i * 8)) & 0xFF);
+            cmd_buf[20 + i] = (uint8_t)((count >> (i * 8)) & 0xFF);
+        }
+
         cmd_buf[0] = 0;   /* mark command handled */
         return 1;         /* intercepted */
     }
