@@ -225,7 +225,11 @@ pub enum Commands {
 
     /// Run calibration (min + max)
     #[command(visible_alias = "cal")]
-    Calibrate,
+    Calibrate {
+        /// Calibrate rest baseline only (released keys, 2 seconds, no key presses needed)
+        #[arg(long, short = 'r')]
+        rest_only: bool,
+    },
 
     // === Trigger Commands ===
     /// Show current trigger settings

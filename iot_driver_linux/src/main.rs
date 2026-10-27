@@ -156,8 +156,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         // === Trigger Commands ===
-        Some(Commands::Calibrate) => {
-            commands::with_keyboard_on_profile(&ctx, commands::triggers::calibrate)?;
+        Some(Commands::Calibrate { rest_only }) => {
+            commands::with_keyboard_on_profile(&ctx, |kb| {
+                commands::triggers::calibrate(kb, rest_only)
+            })?;
         }
         Some(Commands::Triggers) => {
             commands::with_keyboard_on_profile(&ctx, commands::triggers::triggers)?;

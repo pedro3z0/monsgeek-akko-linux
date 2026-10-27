@@ -62,7 +62,7 @@ fn stop_calibration(keyboard: &KeyboardInterface) {
 }
 
 /// Run calibration (min + max) with per-key progress display
-pub fn calibrate(keyboard: &KeyboardInterface) -> CommandResult {
+pub fn calibrate(keyboard: &KeyboardInterface, rest_only: bool) -> CommandResult {
     let positions = keyboard.matrix_positions() as usize;
 
     // Determine which matrix indices have real analog (magnetic) keys.
@@ -119,6 +119,12 @@ pub fn calibrate(keyboard: &KeyboardInterface) -> CommandResult {
     }
     println!("\r        Done.                    ");
     let _ = keyboard.calibrate_min(false);
+    std::thread::sleep(Duration::from_millis(300));
+
+    if rest_only {
+        println!("\nRest baseline calibration complete and saved to firmware flash.");
+        return Ok(());
+    }
 
     // Phase 2: Max calibration with progress display
     println!();

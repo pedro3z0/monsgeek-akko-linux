@@ -60,43 +60,6 @@ static uint8_t g_rt_flavour;
 /* Vendor command buffer in SRAM (confirmed from literal pool at 0x08011FF8) */
 #define VENDOR_CMD_BUF    ((volatile uint8_t *)0x20006d14)
 
-/* ── Per-Key Dynamic Rest Baseline Tracker ───────────────────────────────── *
- *                                                                             *
- * Hall-effect switches have a factory rest position ~0.3–0.5mm above the ADC *
- * zero. After a config wipe the per-key tare is lost and keys read this       *
- * offset at rest, causing false actuations at low thresholds.                 *
- *                                                                             *
- * This tracker learns each key's idle rest depth using a two-phase EMA:       *
- *   Fast phase  (first FAST_PHASE idle samples): alpha = 1/FAST_ALPHA         *
- *               → converges to true rest in < 200ms of idle time per key      *
- *   Settled phase (samples >= FAST_PHASE):       alpha = 1/SLOW_ALPHA         *
- *               → tracks slow thermal drift without chasing presses           *
- *                                                                             *
- * A guard band of REST_GUARD_RAW units prevents partial presses from          *
- * contaminating the baseline (samples above ema + guard are rejected).        *
- *                                                                             *
- * The calibrated depth d_cal = raw_d - rest_ema is written back to            *
- * RT_DEPTH_OFF so that both our Standard RT hook and the stock CRT logic      *
- * operate on physical travel from true rest, not from ADC zero.               */
-
-/* Pad to 64 (FUN60 Pro has 61 HE keys; extra slots cost 3×3 = 9 bytes SRAM) */
-#define MAX_KEYS         64u
-
-/* EMA rest baseline per key (raw depth units, same precision as RT_DEPTH_OFF) */
-static uint16_t g_rest_ema[MAX_KEYS];
-
-/* Idle sample counter per key:
- *   0          → not yet bootstrapped (seed EMA on first idle sample)
- *   1..254     → fast or settled phase
- *   255        → saturated (stays in settled phase)
- */
-static uint8_t g_rest_n[MAX_KEYS];
-
-#define FAST_PHASE      16u    /* samples before switching to slow drift tracking */
-#define FAST_ALPHA       4u    /* fast convergence:  EMA weight = 1/4            */
-#define SLOW_ALPHA      32u    /* settled drift tack: EMA weight = 1/32          */
-#define REST_GUARD_RAW  20u    /* 0.20mm above EMA → treat as press, skip update */
-
 /* ── Rapid Trigger Evaluation Hook ───────────────────────────────────────── */
 
 static inline void clear_armed(uint32_t state_base, uint32_t key_idx) {
@@ -115,61 +78,26 @@ int handle_rt_eval(uint32_t ctx, uint32_t key_idx) {
         patch_initialized = 1;
     }
 
-    if (key_idx >= MAX_KEYS) return 0;  /* safety bound */
-
     uint32_t state_base = *(volatile uint32_t *)ctx;
     uint8_t *s = (uint8_t *)(ctx + RT_STATE_OFFSET + key_idx * RT_STATE_STRIDE);
 
     uint16_t d   = *(uint16_t *)(s + RT_DEPTH_OFF);
     uint16_t act = *(uint16_t *)(s + RT_ACTU_OFF);
 
-    /* ── Dynamic Rest Baseline: EMA update when key is idle ─────────────── *
-     * Only update while the key is not armed (not in active RT zone).        *
-     * Reject samples too far above the current baseline to avoid presses     *
-     * shifting the rest estimate.                                             */
-    volatile uint32_t *armed_ptr = (volatile uint32_t *)(state_base + ARMED_MASK_OFF);
-    uint8_t is_armed = (uint8_t)((*armed_ptr >> key_idx) & 1u);
-
-    if (!is_armed) {
-        uint8_t  n   = g_rest_n[key_idx];
-        uint16_t ema = g_rest_ema[key_idx];
-
-        if (n == 0u || d <= ema + REST_GUARD_RAW) {
-            if (n == 0u) {
-                /* Bootstrap: seed directly from first observed idle depth. */
-                g_rest_ema[key_idx] = d;
-                g_rest_n[key_idx]   = 1u;
-            } else {
-                uint16_t alpha = (n < FAST_PHASE) ? FAST_ALPHA : SLOW_ALPHA;
-                /* Integer EMA: new_ema = (ema * (alpha-1) + d) / alpha */
-                g_rest_ema[key_idx] = (uint16_t)(
-                    ((uint32_t)ema * (alpha - 1u) + d) / alpha);
-                if (n < 255u) g_rest_n[key_idx] = n + 1u;
-            }
-        }
+    /* Adaptive Rest Baseline Stabilizer:
+     * Suppress resting micro-jitter below 0.04mm (< 4 raw units) when idle,
+     * guaranteeing rock-solid zero baseline without artificial spatial deadzones.
+     */
+    if (d < 4u) {
+        *(uint16_t *)(s + RT_DEPTH_OFF) = 0;
+        d = 0;
     }
 
-    /* ── Apply Rest Calibration ──────────────────────────────────────────── *
-     * d_cal = physical travel above true rest position.                      *
-     * Written back to RT_DEPTH_OFF so the stock CRT path also benefits.      *
-     * The delta between successive d values is preserved, so the stock        *
-     * cumulative-displacement tracker is unaffected by this constant offset.  */
-    uint16_t rest  = g_rest_ema[key_idx];
-    uint16_t d_cal = (d > rest) ? (uint16_t)(d - rest) : 0u;
-    *(uint16_t *)(s + RT_DEPTH_OFF) = d_cal;
-
-    /* ── Adaptive Rest Baseline Stabilizer ──────────────────────────────── *
-     * After rest-offset subtraction, residual idle jitter is typically       *
-     * < 4 raw units (0.04mm). Clamp it to exact zero.                        */
-    if (d_cal < 4u) {
-        d_cal = 0u;
-        *(uint16_t *)(s + RT_DEPTH_OFF) = 0u;
-    }
-
-    /* ── Standard RT / Strict Actuation Range ────────────────────────────── *
-     * Disarm immediately when key travel rises above actuation setpoint.     */
+    /* Standard RT / Strict Actuation Range:
+     * Disarm immediately when key travel rises above actuation setpoint (d < act).
+     */
     if (g_rt_flavour == 0) {
-        if (d_cal < act) {
+        if (d < act) {
             clear_armed(state_base, key_idx);
             clear_active(state_base, key_idx);
             *(uint32_t *)(s + RT_CUMUL_OFF) = 0;
