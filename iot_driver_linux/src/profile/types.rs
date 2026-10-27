@@ -54,7 +54,7 @@ impl Default for TravelSettings {
             travel: RangeConfig::new(0.1, 3.4, 0.01, 2.5),
             fire_press: RangeConfig::new(0.01, 2.5, 0.01, 1.5),
             fire_lift: RangeConfig::new(0.01, 2.5, 0.01, 1.5),
-            deadzone: RangeConfig::new(0.0, 1.0, 0.01, 0.3),
+            deadzone: RangeConfig::new(0.0, 1.0, 0.01, 0.0),
         }
     }
 }

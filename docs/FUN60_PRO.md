@@ -291,7 +291,7 @@ gap is visible rather than implied.
 | Read gate after a magnetism commit | `MAGNETISM_SETTLE_MS = 250` (`monsgeek-keyboard/src/lib.rs`) is the delay *inside* the final per-key write (`send_with_delay`). There is no stateful gate, so a read issued from a later call can still land on a shifted table | no |
 | Rate read-back after `SET_REPORT` | `set_polling_rate` sends `[0, code]` and returns; `get_polling_rate` reads immediately, inside the window where v309 still serves the previous code | no |
 | Identity plausibility | `get_device_id` / `get_version` accept the first frame whose echo matches; a foreign frame that happens to echo can still flip the precision | no |
-| Top deadzone (0xFB) | read in `get_all_triggers` (a failed read degrades to zeros, junk values are taken as data) and written by `set_top_deadzone_all`, with no firmware gate | no |
+| Top deadzone (0xFB) | **Handled by MONSMOD patch + driver guard.** `handle_vendor_cmd` intercepts `0x65/sub=0xFB` (SET) and `0xE5/sub=0xFB` (GET) in firmware, returning clean 0.00mm across all keys without touching the stock dispatch table. Driver `set_top_deadzone_all` and `get_all_triggers` skip the 0xFB transaction on unpatched v309 via `get_patch_info()` version gate in `monsgeek-keyboard/src/lib.rs`. | yes |
 | Precision from the version word | thresholds 1280 / 768 → ×200 / ×100 / ×10 (`monsgeek-transport/src/protocol.rs`, `Precision`) | yes |
 | `0x80` RT flag kept orthogonal to the base mode, unknown bases preserved | `KeyMode` / `ModeByte` (`monsgeek-keyboard/src/magnetism.rs`) | yes |
 | Polling rate code at frame[2] | `POLLING_RATE_FRAME_OFFSET` (`monsgeek-keyboard/src/lib.rs`) | yes |
@@ -299,6 +299,9 @@ gap is visible rather than implied.
 | Control offered below the 0x0400 gate, per 3.1 | `("MonsGeek", 2304)` in `POLLING_RATE_NO_VERSION_GATE` (`iot_driver_linux/src/device_loader.rs`) | yes |
 | KBOPTION layout, including 25 ms RT-stability steps | `KeyboardOptions` (`monsgeek-keyboard/src/settings.rs`) | yes |
 | This model's board facts | `data/devices.json` / `data/device_matrices.json`: id 2304, 61 keys, 4 layers, magnetism, 8000 Hz, matrix `ry5088_akko_fun60pro_1m_8k` | yes |
+| Standard RT armed + active mask clear | Stock CRT only clears `0x834` (armed); the active pressed key bit at `0x818` was never cleared on disarm. **MONSMOD patch** `handle_rt_eval` clears both `0x834` (armed) and `0x818` (active) via `clear_armed()` + `clear_active()` when `d < act` (Strict Actuation Range). | yes |
+| Adaptive rest baseline stabilizer | Raw ADC at rest drifts ±1–3 counts due to thermal noise and finger tremor. **MONSMOD patch** clamps depths below 4 counts (<0.04mm) to exactly 0 in `handle_rt_eval`, eliminating idle chatter without spatial deadzone latency. | yes |
+| Default bottom deadzone | Stock driver default was 0.3mm. Changed to 0.0mm in `TravelSettings::default()` (`iot_driver_linux/src/profile/types.rs`) and auto-applied by `set-rt standard` (`triggers.rs`). | yes |
 
 ## 9. Rules for not bricking it
 

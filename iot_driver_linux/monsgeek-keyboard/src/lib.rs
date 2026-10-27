@@ -991,13 +991,18 @@ impl KeyboardInterface {
         let rt_press = self.get_magnetism(mag_cmd::RT_PRESS, pages_u16)?;
         let rt_lift = self.get_magnetism(mag_cmd::RT_LIFT, pages_u16)?;
 
-        // Deadzones - may fail on older firmware
+        // Deadzones - top deadzone requires firmware >= 1024 or patched firmware
         let bottom_dz = self
             .get_magnetism(mag_cmd::BOTTOM_DEADZONE, pages_u16)
             .unwrap_or_default();
-        let top_dz = self
-            .get_magnetism(mag_cmd::TOP_DEADZONE, pages_u16)
-            .unwrap_or_default();
+        let top_dz = if self.get_version().map(|v| v.raw >= 1024).unwrap_or(true)
+            || self.get_patch_info().map(|p| p.is_some()).unwrap_or(false)
+        {
+            self.get_magnetism(mag_cmd::TOP_DEADZONE, pages_u16)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         Ok(TriggerSettings {
             key_count: kc,
@@ -1353,6 +1358,12 @@ impl KeyboardInterface {
     /// Set the top deadzone for all keys — the distance from the top of travel
     /// that is ignored.
     pub fn set_top_deadzone_all(&self, travel: TravelDepth) -> Result<(), KeyboardError> {
+        if self.get_version().map(|v| v.raw < 1024).unwrap_or(false)
+            && self.get_patch_info().map(|p| p.is_none()).unwrap_or(true)
+        {
+            // Stock firmware < 1024 does not support TOP_DEADZONE (0xFB) and corrupts memory if sent.
+            return Ok(());
+        }
         let values = vec![travel.raw(); self.key_count as usize];
         self.set_magnetism_u16(mag_cmd::TOP_DEADZONE, &values)
     }

@@ -652,6 +652,10 @@ pub fn set_rt(
             keyboard.set_rapid_trigger_all(true)?;
         }
 
+        // Ensure zero bottom deadzone for maximum stroke accuracy
+        let zero_dz = TravelDepth::from_raw(0);
+        let _ = keyboard.set_bottom_deadzone_all(zero_dz);
+
         println!(
             "Standard RT applied to all keys (firmware precision: {})",
             precision.as_str()
@@ -659,6 +663,7 @@ pub fn set_rt(
         println!("  Actuation:   {}", act.format(precision));
         println!("  Sensitivity: {}", sens.format(precision));
         println!("  Release:     {}", rel.format(precision));
+        println!("  Bottom Deadzone: {}", zero_dz.format(precision));
         println!("  Rapid Trigger: on  (0x80 flag set, base modes preserved)");
         println!();
         println!(

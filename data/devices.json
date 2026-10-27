@@ -2438,7 +2438,7 @@
         "deadzone": {
           "min": 0,
           "max": 1,
-          "default": 0.3
+          "default": 0.0
         },
         "fireLift": {
           "min": 0.01,
@@ -2497,7 +2497,7 @@
           "min": 0,
           "max": 1,
           "step": 0.01,
-          "default": 0.3
+          "default": 0.0
         }
       },
       "reportRate": 8000
@@ -2547,7 +2547,7 @@
           "min": 0,
           "max": 1,
           "step": 0.01,
-          "default": 0.3
+          "default": 0.0
         }
       },
       "reportRate": 8000
@@ -3235,7 +3235,7 @@
           "min": 0,
           "max": 1,
           "step": 0.05,
-          "default": 0.3
+          "default": 0.0
         }
       }
     },
@@ -3380,7 +3380,7 @@
         "deadzone": {
           "min": 0,
           "max": 1,
-          "default": 0.3
+          "default": 0.0
         },
         "fireLift": {
           "min": 0.01,
@@ -3846,7 +3846,7 @@
         "deadzone": {
           "min": 0,
           "max": 1,
-          "default": 0.3,
+          "default": 0.0,
           "step": 0.02
         },
         "firePress": {
@@ -4118,7 +4118,7 @@
           "min": 0,
           "max": 1,
           "step": 0.1,
-          "default": 0.3
+          "default": 0.0
         }
       }
     },
@@ -4857,7 +4857,7 @@
         "deadzone": {
           "min": 0,
           "max": 1,
-          "default": 0.3,
+          "default": 0.0,
           "step": 0.02
         },
         "firePress": {
@@ -5235,7 +5235,7 @@
         "deadzone": {
           "min": 0,
           "max": 1,
-          "default": 0.3,
+          "default": 0.0,
           "step": 0.02
         },
         "firePress": {
@@ -5328,7 +5328,7 @@
         "deadzone": {
           "min": 0,
           "max": 1,
-          "default": 0.3,
+          "default": 0.0,
           "step": 0.01
         }
       },
@@ -5542,7 +5542,7 @@
         "deadzone": {
           "min": 0,
           "max": 1,
-          "default": 0.3
+          "default": 0.0
         },
         "firePress": {
           "min": 0.01,
@@ -5587,7 +5587,7 @@
         "deadzone": {
           "min": 0,
           "max": 1,
-          "default": 0.3
+          "default": 0.0
         },
         "firePress": {
           "min": 0.01,
@@ -5677,7 +5677,7 @@
         "deadzone": {
           "min": 0,
           "max": 1,
-          "default": 0.3
+          "default": 0.0
         },
         "firePress": {
           "min": 0.01,
@@ -7314,7 +7314,7 @@
           "min": 0,
           "max": 1,
           "step": 0.05,
-          "default": 0.3
+          "default": 0.0
         }
       }
     },
@@ -8302,7 +8302,7 @@
           "min": 0,
           "max": 1,
           "step": 0.05,
-          "default": 0.3
+          "default": 0.0
         }
       }
     },
@@ -8438,7 +8438,7 @@
         "deadzone": {
           "min": 0,
           "max": 1,
-          "default": 0.3,
+          "default": 0.0,
           "step": 0.02
         }
       },
@@ -8816,7 +8816,7 @@
           "min": 0,
           "max": 1,
           "step": 0.005,
-          "default": 0.3
+          "default": 0.0
         }
       },
       "reportRate": 8000
@@ -10067,7 +10067,7 @@
         "deadzone": {
           "min": 0,
           "max": 1,
-          "default": 0.3,
+          "default": 0.0,
           "step": 0.01
         },
         "firePress": {
@@ -10883,7 +10883,7 @@
           "min": 0,
           "max": 1,
           "step": 0.05,
-          "default": 0.3
+          "default": 0.0
         }
       }
     },
@@ -11864,7 +11864,7 @@
           "min": 0,
           "max": 1,
           "step": 0.01,
-          "default": 0.3
+          "default": 0.0
         }
       },
       "reportRate": 8000
@@ -12055,7 +12055,7 @@
           "min": 0,
           "max": 1,
           "step": 0.01,
-          "default": 0.3
+          "default": 0.0
         }
       },
       "reportRate": 8000
@@ -12629,7 +12629,7 @@
           "min": 0,
           "max": 1,
           "step": 0.1,
-          "default": 0.3
+          "default": 0.0
         }
       }
     },
@@ -12675,7 +12675,7 @@
           "min": 0,
           "max": 1,
           "step": 0.1,
-          "default": 0.3
+          "default": 0.0
         }
       }
     },
@@ -13272,7 +13272,7 @@
           "min": 0,
           "max": 1,
           "step": 0.01,
-          "default": 0.3
+          "default": 0.0
         }
       },
       "reportRate": 8000
@@ -15074,7 +15074,7 @@
           "min": 0,
           "max": 1,
           "step": 0.01,
-          "default": 0.3
+          "default": 0.0
         }
       },
       "reportRate": 8000
@@ -15555,7 +15555,7 @@
           "min": 0,
           "max": 1,
           "step": 0.1,
-          "default": 0.3
+          "default": 0.0
         }
       },
       "reportRate": 8000
@@ -17210,7 +17210,7 @@
           "min": 0,
           "max": 1,
           "step": 0.01,
-          "default": 0.3
+          "default": 0.0
         }
       },
       "reportRate": 8000
@@ -18163,7 +18163,7 @@
         "deadzone": {
           "min": 0,
           "max": 1,
-          "default": 0.3,
+          "default": 0.0,
           "step": 0.02
         },
         "firePress": {
@@ -18295,7 +18295,7 @@
         "deadzone": {
           "min": 0,
           "max": 1,
-          "default": 0.3,
+          "default": 0.0,
           "step": 0.02
         },
         "firePress": {
@@ -20219,7 +20219,7 @@
         "deadzone": {
           "min": 0,
           "max": 1,
-          "default": 0.3,
+          "default": 0.0,
           "step": 0.01
         }
       },
@@ -23688,7 +23688,7 @@
         "deadzone": {
           "min": 0,
           "max": 1,
-          "default": 0.3,
+          "default": 0.0,
           "step": 0.01
         },
         "firePress": {
@@ -23903,7 +23903,7 @@
           "min": 0,
           "max": 1,
           "step": 0.005,
-          "default": 0.3
+          "default": 0.0
         }
       },
       "reportRate": 8000
@@ -23995,7 +23995,7 @@
           "min": 0,
           "max": 1,
           "step": 0.005,
-          "default": 0.3
+          "default": 0.0
         }
       },
       "reportRate": 8000
@@ -24344,7 +24344,7 @@
           "min": 0,
           "max": 1,
           "step": 0.005,
-          "default": 0.3
+          "default": 0.0
         }
       },
       "reportRate": 8000
@@ -24461,7 +24461,7 @@
           "min": 0,
           "max": 1,
           "step": 0.005,
-          "default": 0.3
+          "default": 0.0
         }
       },
       "reportRate": 8000
@@ -24533,7 +24533,7 @@
           "min": 0,
           "max": 1,
           "step": 0.005,
-          "default": 0.3
+          "default": 0.0
         }
       },
       "reportRate": 8000

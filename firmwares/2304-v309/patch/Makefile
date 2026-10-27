@@ -1,9 +1,19 @@
+HAVE_ARM_GCC := $(shell which arm-none-eabi-gcc 2>/dev/null)
+
+ifeq ($(HAVE_ARM_GCC),)
+CC      := clang --target=thumbv7em-none-eabi
+AS      := clang --target=thumbv7em-none-eabi
+LD      := ld.lld
+OBJCOPY := llvm-objcopy
+OBJDUMP := llvm-objdump
+else
 PREFIX  := arm-none-eabi-
 CC      := $(PREFIX)gcc
 AS      := $(PREFIX)gcc
 LD      := $(PREFIX)ld
 OBJCOPY := $(PREFIX)objcopy
 OBJDUMP := $(PREFIX)objdump
+endif
 
 SHARED  := ../../../patch
 CFLAGS  := -mcpu=cortex-m4 -mthumb -mfloat-abi=hard -mfpu=fpv4-sp-d16 \

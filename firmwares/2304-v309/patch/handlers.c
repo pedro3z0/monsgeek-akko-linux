@@ -51,6 +51,9 @@ static uint8_t g_rt_flavour;
 #define RT_ACTU_OFF       0x1Au   /* u16: actuation threshold */
 #define RT_CUMUL_OFF      0x1Cu   /* u32: cumulative displacement */
 
+/* Active pressed keys bitmask: state_base + 0x818 */
+#define ACTIVE_MASK_OFF   0x818u
+
 /* Armed bitmask: state_base + 0x834 */
 #define ARMED_MASK_OFF    0x834u
 
@@ -64,15 +67,15 @@ static inline void clear_armed(uint32_t state_base, uint32_t key_idx) {
     *mask &= ~(1u << key_idx);
 }
 
+static inline void clear_active(uint32_t state_base, uint32_t key_idx) {
+    volatile uint32_t *mask = (volatile uint32_t *)(state_base + ACTIVE_MASK_OFF);
+    *mask &= ~(1u << key_idx);
+}
+
 int handle_rt_eval(uint32_t ctx, uint32_t key_idx) {
     if (!patch_initialized) {
         zero_patch_bss();
         patch_initialized = 1;
-    }
-
-    /* If user configured continuous RT, pass through to stock CRT */
-    if (g_rt_flavour != 0) {
-        return 0;
     }
 
     uint32_t state_base = *(volatile uint32_t *)ctx;
@@ -81,14 +84,28 @@ int handle_rt_eval(uint32_t ctx, uint32_t key_idx) {
     uint16_t d   = *(uint16_t *)(s + RT_DEPTH_OFF);
     uint16_t act = *(uint16_t *)(s + RT_ACTU_OFF);
 
-    /* Standard RT: dis-arm if key has risen above actuation point */
-    if (d < act) {
-        clear_armed(state_base, key_idx);
-        *(uint32_t *)(s + RT_CUMUL_OFF) = 0;
-        return 1;   /* intercepted — skip stock CRT re-fire */
+    /* Adaptive Rest Baseline Stabilizer:
+     * Suppress resting micro-jitter below 0.04mm (< 4 raw units) when idle,
+     * guaranteeing rock-solid zero baseline without artificial spatial deadzones.
+     */
+    if (d < 4u) {
+        *(uint16_t *)(s + RT_DEPTH_OFF) = 0;
+        d = 0;
     }
 
-    return 0;   /* pass through to stock for normal downward movement */
+    /* Standard RT / Strict Actuation Range:
+     * Disarm immediately when key travel rises above actuation setpoint (d < act).
+     */
+    if (g_rt_flavour == 0) {
+        if (d < act) {
+            clear_armed(state_base, key_idx);
+            clear_active(state_base, key_idx);
+            *(uint32_t *)(s + RT_CUMUL_OFF) = 0;
+            return 1;   /* Intercepted: skip stock CRT re-fire logic */
+        }
+    }
+
+    return 0;   /* Pass through to stock for normal downward movement */
 }
 
 /* Turbo Mode state:
@@ -108,9 +125,6 @@ static uint8_t g_turbo_mode;
 /* Telemetry state */
 static uint8_t g_bench_enabled;     /* 0 = disabled (ZERO overhead), 1 = active profiling */
 static uint32_t g_last_scan_start;
-static uint32_t g_scan_time_min;
-static uint32_t g_scan_time_max;
-static uint32_t g_scan_time_last;
 static uint32_t g_scan_cycles_acc;
 static uint32_t g_loop_time_min;
 static uint32_t g_loop_time_max;
@@ -124,9 +138,6 @@ static void dwt_init(void) {
 }
 
 static void bench_reset(void) {
-    g_scan_time_min = 0xFFFFFFFFu;
-    g_scan_time_max = 0;
-    g_scan_time_last = 0;
     g_scan_cycles_acc = 0;
     g_loop_time_min = 0xFFFFFFFFu;
     g_loop_time_max = 0;
@@ -346,6 +357,33 @@ int handle_vendor_cmd(void) {
 
         cmd_buf[0] = 0;   /* mark command handled */
         return 1;         /* intercepted */
+    }
+
+    case 0x65: {
+        /* SET_MULTI_MAGNETISM
+         * Sub-command 0xFB (TOP_DEADZONE) causes out-of-bounds table indexing in stock v309.
+         * Intercept it here to absorb safely and prevent RAM corruption.
+         */
+        if (cmd_buf[3] == 0xFBu) {
+            cmd_buf[0] = 0;   /* mark command handled */
+            return 1;         /* intercepted */
+        }
+        return 0;             /* passthrough to stock handler for other sub-commands */
+    }
+
+    case 0xE5: {
+        /* GET_MULTI_MAGNETISM
+         * Sub-command 0xFB (TOP_DEADZONE) reads out-of-bounds garbage in stock v309.
+         * Return clean zero (0.00mm) top deadzone across all keys.
+         */
+        if (cmd_buf[3] == 0xFBu) {
+            for (int i = 0; i < 56; i++) {
+                cmd_buf[4 + i] = 0;
+            }
+            cmd_buf[0] = 0;   /* mark command handled */
+            return 1;         /* intercepted */
+        }
+        return 0;             /* passthrough to stock handler for other sub-commands */
     }
 
     default:

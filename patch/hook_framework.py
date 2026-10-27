@@ -31,12 +31,20 @@ Usage:
 
 from __future__ import annotations
 
+import shutil
 import struct
 import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple
+
+
+def _find_bin(candidates: list[str]) -> str:
+    for name in candidates:
+        if shutil.which(name):
+            return name
+    return candidates[0]
 
 
 # ── Thumb-2 instruction analysis ─────────────────────────────────────────────
@@ -860,8 +868,9 @@ class PatchProject:
         """Read all symbol addresses from hook.elf via nm."""
         if not self.elf_path.exists():
             return {}
+        nm_bin = _find_bin(['arm-none-eabi-nm', 'llvm-nm', 'nm'])
         result = subprocess.run(
-            ['arm-none-eabi-nm', str(self.elf_path)],
+            [nm_bin, str(self.elf_path)],
             capture_output=True, text=True,
         )
         if result.returncode != 0:
@@ -878,12 +887,13 @@ class PatchProject:
         if not self.elf_path.exists():
             return "  (no ELF — run make first)"
 
+        size_bin = _find_bin(['arm-none-eabi-size', 'llvm-size', 'size'])
         result = subprocess.run(
-            ['arm-none-eabi-size', '-A', str(self.elf_path)],
+            [size_bin, '-A', str(self.elf_path)],
             capture_output=True, text=True,
         )
         if result.returncode != 0:
-            return f"  (arm-none-eabi-size failed: {result.stderr.strip()})"
+            return f"  ({size_bin} failed: {result.stderr.strip()})"
 
         # Parse section sizes from `size -A` output
         flash_sections: dict[str, int] = {}
@@ -1082,11 +1092,12 @@ class PatchProject:
         return None
 
     def _elf_section_sizes(self) -> dict[str, tuple[int, int]]:
-        """Read section names → (size, addr) from ELF via arm-none-eabi-size -A."""
+        """Read section names → (size, addr) from ELF via size -A."""
         if not self.elf_path.exists():
             return {}
+        size_bin = _find_bin(['arm-none-eabi-size', 'llvm-size', 'size'])
         result = subprocess.run(
-            ['arm-none-eabi-size', '-A', str(self.elf_path)],
+            [size_bin, '-A', str(self.elf_path)],
             capture_output=True, text=True,
         )
         if result.returncode != 0:
