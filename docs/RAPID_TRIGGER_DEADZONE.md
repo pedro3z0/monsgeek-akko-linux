@@ -45,10 +45,14 @@ flowchart TD
     H -->|Normal Travel| J["blo Exact Boundary Evaluation"]
 ```
 
-1. **Adaptive Rest Baseline Stabilizer**:
-   - Replaces artificial spatial deadzones with velocity-aware noise suppression:
-     - When the switch is idle near rest ($d < 0.04\text{mm}$ / $< 4$ raw counts), depth is anchored firmly at `0.00mm`.
-     - The moment deliberate physical movement begins ($d \ge 0.04\text{mm}$), the stabilizer disengages with zero hysteresis and 1-sample speed.
+1. **Dynamic Per-Key Rest Baseline Tracker (EMA Auto-Tare)**:
+   - Eliminates the need for artificial spatial deadzones and prevents chatter from switch rest-offset drift:
+     - Each key dynamically learns its physical rest offset using a two-stage integer exponential moving average (EMA):
+       - Fast bootstrap phase ($\alpha = 1/4$, first 16 idle samples): quickly tracks true rest position in $<200\text{ms}$ upon power-on or post-flash config wipe.
+       - Settled phase ($\alpha = 1/32$): continuously tracks long-term thermal drift.
+     - Protected against mid-stroke re-zeroing via armed state lockout and a $+0.20\text{mm}$ guard band.
+     - Calibrated travel $d_{cal} = d_{raw} - rest$ is written back to switch state, guaranteeing true physical travel from $0.00\text{mm}$ without group delay.
+     - Residual idle micro-jitter ($d_{cal} < 0.04\text{mm}$ / $< 4$ raw counts) is clamped to exact `0.00mm`.
    - This provides a **true 0.0mm deadzone** with zero risk of resting misfires.
 2. **Bottom-Out Bounce Guard**:
    - The driver and firmware default to `0.00mm` bottom deadzone (allowing active tracking down to the physical bottom).
@@ -98,7 +102,7 @@ flowchart TD
 
 | Component | Target File | Status | Description |
 | :--- | :--- | :--- | :--- |
-| **Firmware Hook** | `firmwares/2304-v309/patch/handlers.c` | **DONE** | Added Standard RT active mask disarm (`0x818`), adaptive rest stabilizer ($d < 0.04\text{mm}$), and safe `0xFB` interception. |
+| **Firmware Hook** | `firmwares/2304-v309/patch/handlers.c` | **DONE** | Added Standard RT active mask disarm (`0x818`), dynamic per-key EMA rest baseline tracker, adaptive residual stabilizer ($d < 0.04\text{mm}$), and safe `0xFB` interception. |
 | **Hook Framework** | `patch/hook_framework.py` | **DONE** | Added multi-toolchain support (`arm-none-eabi-*`, `llvm-*`, and host binutils). |
 | **Firmware Build** | `firmwares/2304-v309/patch/Makefile` | **DONE** | Added automatic detection of Clang/LLD/LLVM tools when GCC cross-compiler is absent. |
 | **Firmware Patch** | `firmwares/2304-v309/fw_at32_patched.bin` | **DONE** | Recompiled and spliced with all hooks and zero-deadzone routines. |
@@ -131,4 +135,4 @@ iot_driver rt-flavour continuous
 # Run on-device 144MHz hardware cycle profiling
 iot_driver bench
 ```
-Confirm the scan loop executes at $\sim 6,000\text{ Hz}$ ($\sim 170\mu\text{s}$ per sweep) with zero jitter.
+Confirm the scan loop executes at $\sim 13,300\text{ Hz}$ ($\sim 75\mu\text{s}$ per sweep).
