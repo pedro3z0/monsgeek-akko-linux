@@ -134,11 +134,7 @@ measure polling on this board. What the setting most plausibly gates is the
 internal scan pipeline (analog sampling and debounce feeding EP1 and the EP2
 travel reports), and neither observable channel moved with it.
 
-**Bottom line.** The setting is stored and round-trips; no wire effect has been
-demonstrated on fw v309. Leave it at 8000 Hz — the advertised maximum, and
-harmless — but treat the number as unverified firmware configuration rather
-than a measured rate. The levers that demonstrably matter on this board are
-debounce (already 0 ms) and RT sensitivity.
+**Bottom line.** Disassembly of `fw_at32.bin` confirms `SET_REPORT` (`0x03`, `0x08011DD0`) only writes the rate code (`0` = 8000 Hz, default post-flash/reset) to `0x20005EAA` (`[0x20005EA8 + 2]`) and `GET_REPORT` (`0x83`, `0x08011D24`) reads it back — no timer, scanner, or USB EP setup reads `0x20005EAA`. Meanwhile, live `lsusb -v` confirms USB 2.0 High-Speed with `bInterval = 1` (125 µs microframes = 8000 Hz) on `0x81`/`0x82`/`0x83`. Leave it at `0` (8000 Hz, already the default), and treat the setting as a stored metadata byte rather than a wire/scan divider. The levers that demonstrably matter on this board are debounce (already 0 ms) and RT sensitivity.
 
 **If this is ever retried:** hold one key *perfectly still* for the whole window
 and compare the measured rate with the OS repeat rate. If the measured value
@@ -147,34 +143,17 @@ records means the board streams nothing (change-only); hundreds or thousands
 per second would be a real device stream, and only then does a `--rate`
 comparison mean anything.
 
-**3.5 Turbo Mode and Hardware Scan Pipeline.** In the *stock* vendor protocol,
+**3.5 Scan Pipeline & MONSMOD Patch Notes (Updated).** In the *stock* vendor protocol,
 there is no native turbo command — stock levers are limited to polling rate, debounce (0x06),
 and the RT stability gate.
 
-However, in the **MONSMOD** custom firmware patch (`firmwares/2304-v309/patch/`):
-- **Raw ADC fast-path (Patch `0x08005C10`)**: NOPs the 8-sample boxcar and 2-sample EMA filters,
-  reading raw 1-sample ADC conversions directly (~6,000 Hz matrix scan rate, ~170 µs full board sweep).
-- **Turbo Mode (`0x20` SET / `0xA0` GET)**: Natively locks the main loop tick to zero and blanks
-  RGB backlighting at the firmware level (`*0x20005EAC |= (1 << 4)`). This clears the WS2812 frame buffer
-  with `0xC0` and suppresses SPI DMA push overhead, eliminating LED transmission jitter.
-- **Caps Lock / Win Lock Indicator Bypass (Patch `0x0801488C`)**: Silences indicator LED overwrites
-  that previously bypassed backlighting disable and caused white Caps Lock LED bleed.
-- **LED Frame & Memcpy Bypass (Patch `0x08014286`)**: Skips the 1,464-byte LED DMA `memcpy` and
-  per-frame color calculations entirely when backlight is disabled, eliminating memory bus contention.
-- **Main loop wireless check bypass (Patch `0x0801424A`)**: Bypasses the 25 µs wireless RF sleep checks
-  and dummy function calls on wired keyboards.
-- **Unconditional USB Report Dispatch (Patch `0x08014234`)**: Removes state-check gating
-  (`cmp r0, #6`) in the main loop, servicing USB HID packet queues every pass without delay.
-- **Rapid Trigger Sensitivity Boundary Match (Patch `0x08002058`)**: Changes `bls` to `blo`
-  in downward RT re-fire evaluation, allowing exact stroke boundary registration for maximum input accuracy.
-- **Hardware Telemetry Profiler (`0x22` SET / `0xA2` GET)**: Uses ARM Cortex-M4 DWT cycle counter
-  (`0xE0001004` @ 144 MHz) for zero-overhead, on-demand benchmarking of sweep periods and loop jitter.
-- **Hardware MUX Constraints & Priority Scan Retirement**: The board routes Hall effect sensors through
-  analog multiplexers that require sequential column progression ($0 \to 1 \to \dots \to 13$) with 5 µs
-  settling delays (`0x080133B4`). The MUX hardware primes column $N+1$ at the end of column $N$.
-  Attempts to skip or reorder columns (Priority Scan) desynchronize the physical MUX settling pipeline,
-  causing all even columns (`2, 4, 6, 0, h, k, z, c, b, m`) to drop. As such, Priority Scan was retired
-  in favor of whole-matrix Turbo scanning.
+Disassembly of `firmwares/2304-v309/fw_at32.bin` established important corrections to earlier assumptions about the `v309` binary and `firmwares/2304-v309/patch/`:
+- **`0x08001FE8` / `0x08002058` are inside the RY Bootloader (`< 0x08005000`):** Disassembly confirmed `0x08001FE8` is `usbd_tx_fifo_empty_write()` in the bootloader's OTGHS driver (`0x818 = DAINT`, `0x834 = DIEPEMPMSK`, 44-byte endpoint structs), never called by application code. Earlier patches hooking `0x08001FE8` were stripped by `ry-flash` (never active in normal mode) and broke `502A` if flashed via `dfu-util` at `0x08000000`. Both were removed.
+- **Real Mode 0 / Rapid Trigger engine (`0x0800E26C`):** Called from `0x0800E560` (invoked by `0x0800DC64` when depth `>= 20` or transitioning below `20`). `handle_rt_eval(row, col)` now hooks `0x0800E26C` via `mode="filter"` (`r0-r3, r12, lr` preserved; returns `0` to continue into stock evaluation), reading `0x200028BC` (mode), `0x200028C0` (act), `0x200028C4` (rel), `0x200047B8` (depth), `0x2000201C + col*12 + row*2 + 0x2B4` (`rt_armed`), and `0x20005E3C` (pressed bitmap).
+- **Stock ADC filter (`0x08005C10`) & main loop (`0x08014234`, `0x0801424A`) restored:** Bypassing the 8-sample boxcar + 2-sample EMA ADC filter (`0x08005C10` NOP) caused external noise / double key tapping on raw single-sample MUX sweeps. Restoring the stock filter (`CAP_FAST_SCAN` removed; capabilities = `[standard_rt, turbo]`), `cmp r0, #6` USB gating (`0x08014234`), and periodic loop (`0x0801424A`) keeps sweep rate at **`12,401 Hz`** (`80.64 µs` avg via DWT `bench`).
+- **Turbo Mode (`0x20` SET / `0xA0` GET) & Indicator LED Wrapper (`0x0801429A`):** Blanks RGB at `*0x20005EAC |= (1 << 4)` and gates `0x08014880` via `handle_indicator_led`.
+- **Hardware Telemetry Profiler (`0x22` SET / `0xA2` GET):** Uses ARM Cortex-M4 DWT cycle counter (`0xE0001004` @ 144 MHz).
+- **Priority Scan retired:** Sequential MUX progression (`0x080133B4`) requires whole-matrix sweeps to keep even columns from dropping.
 
 ## 4. Simple settings (all verified)
 
@@ -241,10 +220,12 @@ Read: `[0xE5, sub, 0x01, page]` → 64 raw bytes per page.
 - **Standard Rapid Trigger (Wooting-style) vs Continuous RT:**
   Stock firmware implements Rapid Trigger as continuous RT (CRT): the armed flag is only cleared when travel drops below the release floor (`d <= rel`), so once actuated, any relative lift/press cycle re-fires the key anywhere in the stroke.
 
-  The standard-RT binary patch in `firmwares/2304-v309/patch/` implements true Standard Rapid Trigger at the firmware layer:
-  - Intercepts `rt_eval_per_key` (`0x08001FE8`) and disarms the key whenever switch depth rises above the actuation threshold (`d < actuation`).
-  - Actuation and release points can be configured normally and similarly at any desired depth (e.g., 0.5 mm actuation, 0.5 mm release, 0.2 mm sensitivity) through either the CLI (`akko set-rt standard <act> <sens> [rel]`) or the official MonsGeek web app.
-  - The patch also exposes a runtime flavour switch (`0x1F`/`0x9F`): `akko rt-flavour traditional` (standard RT) or `akko rt-flavour continuous` (stock CRT).
+  The standard-RT binary patch in `firmwares/2304-v309/patch/` implements Standard Rapid Trigger at the firmware layer:
+  - Hooks the real Mode 0 / RT per-key evaluation (`0x0800E26C`) and clears `rt_armed` (`0x2000201C + col*12 + row*2 + 0x2B4`) when the key is released (`is_pressed == 0`) and travel rises above `disarm_floor` (`rel` when `0 < rel < act`, else `act - 0.05mm` clamped `>= 0.10mm`).
+  - **Live testing notes (2026-11-27 / 2026-11-29):**
+    - **Case B (Resolved):** Missed single normal keypresses initially reported after flashing `fw_at32_patched.bin` were caused by uncalibrated post-`ry-flash` state (`ry-flash` wipes config/calibration); running `iot_driver calibrate` / `calibrate --rest-only` after flashing resolved them cleanly.
+    - **Case A (Open):** Requiring `is_pressed == 0` before disarming prevents `act`-boundary double-taps, but means shallow taps that cross `act` and lift back above `act` by less than `rt_release` keep the key pressed until `rt_release` (or `< 0.10mm`) is reached.
+    - **Turbo Mode limitations (Open):** `SET_TURBO` (`0x20`) sets `*0x20005EAC |= 0x10` (full `0xC0` RGB blackout rather than Wooting-style dimmed static RGB) and gates the indicator overlay `0x08014880`; it does not persist across reboot, does not block Caps Lock keypresses (`HID 0x39`), and the main loop still executes the `0x5B8`-byte LED copy + `0x08007460` pass when enabled.
 
   **Getting the firmware.** The image the vendor serves is **DEFLATE-compressed,
   not encrypted** (49,431 -> 124,668 bytes; an earlier note here calling it
@@ -299,8 +280,8 @@ gap is visible rather than implied.
 | Control offered below the 0x0400 gate, per 3.1 | `("MonsGeek", 2304)` in `POLLING_RATE_NO_VERSION_GATE` (`iot_driver_linux/src/device_loader.rs`) | yes |
 | KBOPTION layout, including 25 ms RT-stability steps | `KeyboardOptions` (`monsgeek-keyboard/src/settings.rs`) | yes |
 | This model's board facts | `data/devices.json` / `data/device_matrices.json`: id 2304, 61 keys, 4 layers, magnetism, 8000 Hz, matrix `ry5088_akko_fun60pro_1m_8k` | yes |
-| Standard RT armed + active mask clear | Stock CRT only clears `0x834` (armed); the active pressed key bit at `0x818` was never cleared on disarm. **MONSMOD patch** `handle_rt_eval` clears both `0x834` (armed) and `0x818` (active) via `clear_armed()` + `clear_active()` when `d < act` (Strict Actuation Range). | yes |
-| Adaptive rest baseline stabilizer | Raw ADC at rest drifts ±1–3 counts due to thermal noise and finger tremor. **MONSMOD patch** clamps depths below 4 counts (<0.04mm) to exactly 0 in `handle_rt_eval`, eliminating idle chatter without spatial deadzone latency. | yes |
+| Standard RT armed mask disarm | Stock CRT (`0x0800E26C`) only clears `rt_armed` when `d < 10` (`0.10mm`). Current `MONSMOD` (`v1 [standard_rt, turbo]`) hooks `0x0800E26C` via `handle_rt_eval(row, col)`, clearing `rt_armed` (`0x2000201C + col*12 + row*2 + 0x2B4`) when `is_pressed == 0` and `d < disarm_floor`. *(Updated from the earlier misidentified `0x08001FE8` bootloader hook; see §3.5 / §6 for open live-testing issue.)* | partial |
+| Stock ADC filter & main loop stability | Restored stock 8-sample boxcar + 2-sample EMA (`0x08005C10`), USB configured check (`0x08014234`), and periodic loop (`0x0801424A`) to eliminate raw-ADC double tapping; `CAP_FAST_SCAN` omitted. | yes |
 | Default bottom deadzone | Stock driver default was 0.3mm. Changed to 0.0mm in `TravelSettings::default()` (`iot_driver_linux/src/profile/types.rs`) and auto-applied by `set-rt standard` (`triggers.rs`). | yes |
 
 ## 9. Rules for not bricking it

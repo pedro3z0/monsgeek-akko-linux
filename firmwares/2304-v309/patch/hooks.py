@@ -35,10 +35,10 @@ SCRIPT_DIR = Path(__file__).parent
 HOOKS = [
     Hook(
         name="rt_eval",
-        target=0x08001FE8,       # rt_eval_per_key
+        target=0x0800E26C,       # mode 0 / Rapid Trigger per-key evaluation (in app flash)
         handler="handle_rt_eval",
-        mode="filter",
-        displace=4,              # stmdb sp!,{r4-r10,lr} — 4-byte Thumb2, safe
+        mode="filter",           # preserves r0-r3, r12, lr; returns 0 to continue to original
+        displace=4,              # push.w {r4-fp, lr} — 4-byte Thumb2, safe
     ),
     Hook(
         name="vendor_dispatch",
@@ -57,36 +57,15 @@ HOOKS = [
 ]
 
 BINARY_PATCHES = [
-    BinaryPatch(
-        0x08005C10,
-        b'\x40\xd0',  # beq.n 0x8005c94
-        b'\x00\xbf',  # nop
-        "ADC scan: bypass 8-sample boxcar & 2-sample EMA filter (raw 1-sample fast path)",
-    ),
-    BinaryPatch(
-        0x0801424A,
-        b'\x06\xd3',  # blo.n 0x801425a
-        b'\x06\xe0',  # b.n   0x801425a
-        "Main loop: bypass wireless check and dummy function calls on wired board",
-    ),
+    # NOTE: Keep stock 0x08005C10 (8-sample boxcar + 2-sample EMA ADC filter),
+    # stock 0x08014234 (USB configured state check), and stock 0x0801424A (periodic loop)
+    # intact for noise immunity, stability, and zero double-tapping.
     BinaryPatch(
         0x0801429A,
         b'\x00\xf0\xf1\xfa',  # bl 0x8014880 (original indicator call)
         b'',                   # replaced by BL to handle_indicator_led in patch zone
         "Main loop: gate indicator LED call on turbo mode (turbo ON → skip caps/win overlay)",
         bl_symbol="handle_indicator_led",
-    ),
-    BinaryPatch(
-        0x08014234,
-        b'\xa0\x7e\x06\x28\x03\xd1',  # ldrb r0,[r4,#0x1a]; cmp r0,#6; bne 0x8014242
-        b'\x00\xbf\x00\xbf\x00\xbf',  # 3x nop
-        "Main loop: unconditional USB HID report dispatch (eliminates state-gating latency)",
-    ),
-    BinaryPatch(
-        0x08002058,
-        b'\x06\xd9',  # bls 0x8002068 (drops travel deltas equal to quantized threshold)
-        b'\x06\xd3',  # blo 0x8002068 (accepts exact match, improving stroke boundary accuracy)
-        "Rapid Trigger: allow exact sensitivity boundary match in downward RT re-fire evaluation",
     ),
 ]
 

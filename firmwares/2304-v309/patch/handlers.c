@@ -43,69 +43,85 @@ static uint8_t g_rt_flavour;
 
 /* ── Firmware Constants ─────────────────────────────────────────────────── */
 
-/* RT state struct: ctx + 12 + key_idx * 44 (stride confirmed from 0x1FF4) */
-#define RT_STATE_OFFSET   12u
-#define RT_STATE_STRIDE   44u
+/* Real FUN60 Pro v309 Mode 0 / Rapid Trigger engine (confirmed at 0x0800E26C / 0x0800E560):
+ *   0x200028BC (u8):  current key mode byte (0x80 bit = RT enabled, low 3 bits = base mode)
+ *   0x200028C0 (u32): current key actuation (press) threshold
+ *   0x200028C4 (u32): current key release threshold
+ *   0x200047B8 (u32): current key travel depth d (0..400, 0.01mm/unit)
+ *   0x2000201C + col*12 + row*2 + 0x2B4 (u16): per-key RT armed state (0=disarmed, 1=armed)
+ *   0x20005E3C[col] & (1 << row): per-key active pressed state
+ */
+#define KEY_MODE_ADDR       ((volatile uint8_t  *)0x200028BCu)
+#define KEY_ACT_ADDR        ((volatile uint32_t *)0x200028C0u)
+#define KEY_REL_ADDR        ((volatile uint32_t *)0x200028C4u)
+#define KEY_DEPTH_ADDR      ((volatile uint32_t *)0x200047B8u)
+#define RT_SLOT_BASE        0x2000201Cu
+#define RT_ARMED_OFF        0x2B4u
+#define KEY_PRESSED_BITMAP  ((volatile uint8_t  *)0x20005E3Cu)
 
-#define RT_DEPTH_OFF      0x18u   /* u16: current travel depth d */
-#define RT_ACTU_OFF       0x1Au   /* u16: actuation threshold */
-#define RT_CUMUL_OFF      0x1Cu   /* u32: cumulative displacement */
-
-/* Active pressed keys bitmask: state_base + 0x818 */
-#define ACTIVE_MASK_OFF   0x818u
-
-/* Armed bitmask: state_base + 0x834 */
-#define ARMED_MASK_OFF    0x834u
+/* Anti-chatter hysteresis below actuation when release >= actuation (0.05mm = 5 counts) */
+#define STD_RT_HYST_COUNTS  5u
+#define STD_RT_MIN_FLOOR    10u
 
 /* Vendor command buffer in SRAM (confirmed from literal pool at 0x08011FF8) */
-#define VENDOR_CMD_BUF    ((volatile uint8_t *)0x20006d14)
+#define VENDOR_CMD_BUF      ((volatile uint8_t *)0x20006d14)
 
 /* ── Rapid Trigger Evaluation Hook ───────────────────────────────────────── */
 
-static inline void clear_armed(uint32_t state_base, uint32_t key_idx) {
-    volatile uint32_t *mask = (volatile uint32_t *)(state_base + ARMED_MASK_OFF);
-    *mask &= ~(1u << key_idx);
-}
-
-static inline void clear_active(uint32_t state_base, uint32_t key_idx) {
-    volatile uint32_t *mask = (volatile uint32_t *)(state_base + ACTIVE_MASK_OFF);
-    *mask &= ~(1u << key_idx);
-}
-
-int handle_rt_eval(uint32_t ctx, uint32_t key_idx) {
+int handle_rt_eval(uint32_t row, uint32_t col) {
     if (!patch_initialized) {
         zero_patch_bss();
         patch_initialized = 1;
     }
 
-    uint32_t state_base = *(volatile uint32_t *)ctx;
-    uint8_t *s = (uint8_t *)(ctx + RT_STATE_OFFSET + key_idx * RT_STATE_STRIDE);
-
-    uint16_t d   = *(uint16_t *)(s + RT_DEPTH_OFF);
-    uint16_t act = *(uint16_t *)(s + RT_ACTU_OFF);
-
-    /* Adaptive Rest Baseline Stabilizer:
-     * Suppress resting micro-jitter below 0.04mm (< 4 raw units) when idle,
-     * guaranteeing rock-solid zero baseline without artificial spatial deadzones.
-     */
-    if (d < 4u) {
-        *(uint16_t *)(s + RT_DEPTH_OFF) = 0;
-        d = 0;
+    if (g_rt_flavour != 0u) {
+        return 0;   /* Continuous RT: stock firmware CRT behavior unmodified */
     }
 
-    /* Standard RT / Strict Actuation Range:
-     * Disarm immediately when key travel rises above actuation setpoint (d < act).
-     */
-    if (g_rt_flavour == 0) {
-        if (d < act) {
-            clear_armed(state_base, key_idx);
-            clear_active(state_base, key_idx);
-            *(uint32_t *)(s + RT_CUMUL_OFF) = 0;
-            return 1;   /* Intercepted: skip stock CRT re-fire logic */
-        }
+    if (row >= 8u || col >= 16u) {
+        return 0;
     }
 
-    return 0;   /* Pass through to stock for normal downward movement */
+    /* Only apply Standard RT disarm to Normal base mode with RT flag (0x80) enabled */
+    uint8_t mode = *KEY_MODE_ADDR;
+    if ((mode & 0x87u) != 0x80u) {
+        return 0;
+    }
+
+    uint32_t slot_off = (col * 12u) + (row * 2u);
+    volatile uint16_t *rt_armed_ptr =
+        (volatile uint16_t *)(RT_SLOT_BASE + slot_off + RT_ARMED_OFF);
+
+    if (*rt_armed_ptr == 0u) {
+        return 0;
+    }
+
+    /* Never disarm while the key is still held down: require stock rt_release
+     * (or top reset floor) to release the key cleanly first. This prevents
+     * micro-noise at the actuation threshold from releasing & double-tapping. */
+    uint8_t is_pressed = (uint8_t)((KEY_PRESSED_BITMAP[col] >> row) & 1u);
+    if (is_pressed != 0u) {
+        return 0;
+    }
+
+    uint32_t d   = *KEY_DEPTH_ADDR;
+    uint32_t act = *KEY_ACT_ADDR;
+    uint32_t rel = *KEY_REL_ADDR;
+
+    uint32_t disarm_floor;
+    if (rel > 0u && rel < act) {
+        disarm_floor = rel;
+    } else {
+        disarm_floor = (act > (STD_RT_MIN_FLOOR + STD_RT_HYST_COUNTS))
+                           ? (act - STD_RT_HYST_COUNTS)
+                           : STD_RT_MIN_FLOOR;
+    }
+
+    if (d < disarm_floor) {
+        *rt_armed_ptr = 0u;
+    }
+
+    return 0;   /* Always continue into original 0x0800E26C with registers intact */
 }
 
 /* Turbo Mode state:
@@ -210,13 +226,12 @@ void handle_indicator_led(void) {
 
 /* Capabilities:
  *   bit 7: standard_rt
- *   bit 8: fast_scan (raw 1-sample 0.25ms ADC scan)
  *   bit 9: turbo (zero-jitter tight loop)
+ *   (fast_scan intentionally omitted: stock 8-sample boxcar + 2-sample EMA kept active)
  */
 #define CAP_STANDARD_RT   (1u << 7)
-#define CAP_FAST_SCAN     (1u << 8)
 #define CAP_TURBO         (1u << 9)
-#define CAPABILITIES      (CAP_STANDARD_RT | CAP_FAST_SCAN | CAP_TURBO)
+#define CAPABILITIES      (CAP_STANDARD_RT | CAP_TURBO)
 
 int handle_vendor_cmd(void) {
     if (!patch_initialized) {

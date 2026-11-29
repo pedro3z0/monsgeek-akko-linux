@@ -63,63 +63,55 @@ flowchart TD
 
 ## 3. Firmware Hook Implementation (`firmwares/2304-v309/patch/`)
 
-### Hook Points
+### Hook Points (Corrected & Noise-Hardened Build)
 
-1. **`rt_eval` (`0x08001FE8`)**:
-   - Intercepts `rt_eval_per_key`.
-   - In Standard RT mode (`g_rt_flavour == 0`):
-     - When $d < act$:
-       ```c
-       clear_armed(state_base, key_idx);   /* Clear bit in state_base + 0x834 */
-       clear_active(state_base, key_idx);  /* Clear bit in state_base + 0x818 */
-       *(uint32_t *)(s + RT_CUMUL_OFF) = 0;
-       return 1; /* Skip stock CRT evaluation */
-       ```
-     - When $d < 4u$ (0.04mm): Stabilize rest baseline to 0.
-   - In Continuous RT mode (`g_rt_flavour == 1`): Passes through to stock directional extrema tracking.
+1. **`rt_eval` (`0x0800E26C`, `mode="filter"`)**:
+   - Hooks the real Mode 0 / Rapid Trigger per-key evaluator in application flash (replacing the earlier misidentified `0x08001FE8` bootloader address).
+   - Preserves `r0-r3, r12, lr` (`row`, `col`) and always returns `0` to run stock `0x0800E26C` afterward.
+   - In Standard RT mode (`g_rt_flavour == 0`, key mode `(mode & 0x87) == 0x80`):
+     - Reads `d` (`0x200047B8`), `act` (`0x200028C0`), `rel` (`0x200028C4`), `rt_armed` (`0x2000201C + col*12 + row*2 + 0x2B4`), and `is_pressed` (`0x20005E3C[col] >> row & 1`).
+     - Leaves `rt_armed` untouched while `is_pressed != 0`, and clears `rt_armed = 0` once released and `d < disarm_floor` (`rel` if `0 < rel < act`, else `act - 0.05mm` clamped `>= 0.10mm`).
+   - In Continuous RT mode (`g_rt_flavour == 1`): Passes through untouched.
 
 2. **`vendor_dispatch` (`0x08011BF8`)**:
-   - `0xE7`: `GET_PATCH_INFO` (Magic `0xCAFE`, version 1, capabilities bitmask).
+   - `0xE7`: `GET_PATCH_INFO` (Magic `0xCAFE`, version 1, capabilities `standard_rt | turbo`; `fast_scan` omitted).
    - `0x1F` / `0x9F`: `SET_RTMODE` / `GET_RTMODE` (0 = traditional/standard, 1 = continuous).
-   - `0x20` / `0xA0`: `SET_TURBO` / `GET_TURBO` (Firmware-level RGB blanking with `0xC0`, zero-jitter scan loop).
+   - `0x20` / `0xA0`: `SET_TURBO` / `GET_TURBO` (Firmware-level RGB blanking with `0xC0`).
    - `0x22` / `0xA2`: `SET_BENCH` / `GET_BENCH` (ARM Cortex-M4 DWT 144MHz hardware cycle profiler).
    - `0x65` / `0xE5` (sub-command `0xFB`): Safe Top Deadzone interception.
 
-3. **Binary Patches (`hooks.py`)**:
-   - `0x08005C10`: Raw 1-sample ADC fast-path (bypasses 8-sample boxcar + 2-sample EMA filters for ~170µs latency).
-   - `0x08002058`: Rapid Trigger sensitivity boundary match (`bls` $\to$ `blo`).
-   - `0x08014234`: Unconditional USB HID report dispatch (eliminates `cmp r0, #6` state-gating).
-   - `0x0801424A`: Wireless loop check bypass on wired board.
-   - `0x0801429A`: Indicator LED wrapper during Turbo Mode.
+3. **`matrix_scan` (`0x08005774`) & Binary Patches (`hooks.py`)**:
+   - `0x0801429A`: Indicator LED wrapper (`handle_indicator_led`) during Turbo Mode.
+   - **Restored to stock (removed from `hooks.py`):** `0x08005C10` (stock 8-sample boxcar + 2-sample EMA ADC filter restored to eliminate raw ADC noise / double-tapping), `0x08002058` (was inside RY bootloader), `0x08014234` (USB `cmp r0, #6` configured check), and `0x0801424A` (periodic loop).
 
 ---
 
-## 4. Record of Planned and Done Changes
+## 4. Record of Changes & Open Findings
 
 | Component | Target File | Status | Description |
 | :--- | :--- | :--- | :--- |
-| **Firmware Hook** | `firmwares/2304-v309/patch/handlers.c` | **DONE** | Added Standard RT active mask disarm (`0x818`), adaptive rest stabilizer ($d < 0.04\text{mm}$), and safe `0xFB` interception. |
-| **Hook Framework** | `patch/hook_framework.py` | **DONE** | Added multi-toolchain support (`arm-none-eabi-*`, `llvm-*`, and host binutils). |
-| **Firmware Build** | `firmwares/2304-v309/patch/Makefile` | **DONE** | Added automatic detection of Clang/LLD/LLVM tools when GCC cross-compiler is absent. |
-| **Firmware Patch** | `firmwares/2304-v309/fw_at32_patched.bin` | **DONE** | Recompiled and spliced with all hooks and zero-deadzone routines. |
+| **Firmware Hooks Config** | `firmwares/2304-v309/patch/hooks.py` | **DONE** | Moved `rt_eval` from bootloader `0x08001FE8` to real app RT engine `0x0800E26C` (`mode="filter"`). Removed `0x08005C10` (ADC filter bypass), `0x08002058`, `0x08014234`, and `0x0801424A` binary patches; kept `0x0801429A` indicator LED wrapper. |
+| **Firmware Hook Handlers** | `firmwares/2304-v309/patch/handlers.c` | **DONE** | Rewrote `handle_rt_eval(row, col)` for `0x0800E26C` SRAM layout with `is_pressed` gate and `0.05mm` `disarm_floor` hysteresis; dropped `CAP_FAST_SCAN` (`[standard_rt, turbo]`). |
+| **Hook Framework** | `patch/hook_framework.py` | **DONE** | Multi-toolchain support (`arm-none-eabi-*`, `llvm-*`, host binutils). |
+| **Firmware Build** | `firmwares/2304-v309/patch/Makefile` | **DONE** | Clang/LLD/LLVM fallback detection when `arm-none-eabi-gcc` is absent. |
+| **Firmware Patch** | `firmwares/2304-v309/fw_at32_patched.bin` | **DONE** | Rebuilt (`126,072` B, `1144` B flash / `29` B SRAM, 0 bootloader diffs), flashed cleanly via `ry-flash` (`12,401 Hz` / `12,545.7 Hz` in `bench`). Initial post-flash missed normal keypresses (Case B) were resolved by calibrating (`iot_driver calibrate --rest-only`). Known limitation: `is_pressed != 0` gating prevents releasing shallow taps that lift above `act` by `< rt_release` (Case A). |
 | **Driver Profile** | `iot_driver_linux/src/profile/types.rs` | **DONE** | Changed default deadzone from `0.3mm` to `0.0mm`. |
 | **Driver Trigger** | `iot_driver_linux/src/commands/triggers.rs` | **DONE** | Made `set-rt standard` automatically configure `0.00mm` bottom deadzone and display formatted depth values. |
 | **Device Library** | `iot_driver_linux/monsgeek-keyboard/src/lib.rs` | **DONE** | Guarded top deadzone transactions against stock unpatched v309 firmware corruption. |
 | **Device Database**| `data/devices.json` | **DONE** | Updated default deadzone from `0.3` to `0.0` across 36 magnetic keyboard entries. |
-| **Documentation**  | `docs/RAPID_TRIGGER_DEADZONE.md` | **DONE** | Created comprehensive architectural guide and change record. |
+| **Documentation**  | `docs/RECOVERY.md`, `docs/FUN60_PRO.md`, `docs/RAPID_TRIGGER_DEADZONE.md` | **DONE** | Documented PCB `BOOT1`↔`J1` Pin 1 (`3.3V`) Artery DFU recovery, corrected hook analysis, noise-hardening changes, and open missed-input report. |
 
 ---
 
 ## 5. Usage & Verification Guide
 
-### Configuring Standard Rapid Trigger with Zero Deadzones
+### Configuring Standard Rapid Trigger
 ```bash
+# Run calibration first after flashing (flashing resets config)
+iot_driver calibrate --rest-only
+
 # Set Standard RT: 0.50mm actuation, 0.20mm sensitivity, 0.50mm release
 iot_driver set-rt standard 0.5 0.2 0.5
-
-# Verify deadzones are at absolute zero (0.00mm)
-iot_driver get-bottom-deadzone
-iot_driver get-top-deadzone
 
 # Toggle between Standard RT (traditional) and Continuous RT (stock CRT)
 iot_driver rt-flavour traditional
@@ -131,4 +123,4 @@ iot_driver rt-flavour continuous
 # Run on-device 144MHz hardware cycle profiling
 iot_driver bench
 ```
-Confirm the scan loop executes at $\sim 6,000\text{ Hz}$ ($\sim 170\mu\text{s}$ per sweep) with zero jitter.
+Verified on hardware (`MONSMOD v1 [standard_rt, turbo]`): `12,401.0 Hz` effective scan rate (`80.64 µs` average sweep period).
