@@ -116,6 +116,89 @@ pub fn reset_key(
     }
 }
 
+/// Hardware `Fn + W/A/S/D → Up/Left/Down/Right` arrow layer mappings (`hid` usages).
+pub const WASD_ARROW_BINDINGS: [(&str, u8); 4] = [
+    ("W", 0x52), // Up
+    ("A", 0x50), // Left
+    ("S", 0x51), // Down
+    ("D", 0x4F), // Right
+];
+
+/// Aggregate state of `Fn + W/A/S/D` bindings on the active profile's Fn layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FnArrowsState {
+    /// All four `W/A/S/D` slots on the Fn layer are empty / transparent.
+    Off,
+    /// `Fn+W/A/S/D` are mapped to `Up/Left/Down/Right`.
+    On,
+    /// At least one of `W/A/S/D` has a different or partial Fn-layer binding.
+    Custom,
+}
+
+/// Classify raw Fn-layer 4-byte config slices for the four WASD positions.
+pub fn classify_fn_wasd_entries(entries: [[u8; 4]; 4]) -> FnArrowsState {
+    let mut all_arrows = true;
+    let mut all_empty = true;
+    for (bytes, (_, expected_hid)) in entries.into_iter().zip(WASD_ARROW_BINDINGS) {
+        let action = KeyAction::from_config_bytes(bytes);
+        if action != KeyAction::Disabled {
+            all_empty = false;
+        }
+        if action != KeyAction::Key(HidUsage::new(expected_hid)) {
+            all_arrows = false;
+        }
+    }
+    if all_arrows {
+        FnArrowsState::On
+    } else if all_empty {
+        FnArrowsState::Off
+    } else {
+        FnArrowsState::Custom
+    }
+}
+
+fn resolve_wasd_positions(kb: &KeyboardInterface) -> Result<[(&'static str, MatrixPos, u8); 4], KeyboardError> {
+    let mut out = [("W", MatrixPos::new(0), 0x52); 4];
+    for (slot, (name, hid_code)) in out.iter_mut().zip(WASD_ARROW_BINDINGS) {
+        let idx = kb.matrix_key_index(name).ok_or_else(|| {
+            KeyboardError::InvalidParameter(format!(
+                "key '{name}' is not in this board's matrix layout"
+            ))
+        })?;
+        *slot = (name, MatrixPos::new(idx), hid_code);
+    }
+    Ok(out)
+}
+
+/// Read the current `Fn + W/A/S/D` arrow state from the active profile's Fn layer (`sys = 0`).
+pub fn fn_wasd_arrows_state(kb: &KeyboardInterface) -> Result<FnArrowsState, KeyboardError> {
+    let slots = resolve_wasd_positions(kb)?;
+    let max_idx = slots.iter().map(|(_, p, _)| usize::from(p.get())).max().unwrap_or(0);
+    let pages = (max_idx * 4 / 64 + 1).min(KEYMATRIX_PAGES);
+    let fn_data = kb.get_fn_keymatrix(kb.active_profile(), 0, pages)?;
+    let mut entries = [[0u8; 4]; 4];
+    for (dst, (_, pos, _)) in entries.iter_mut().zip(slots) {
+        let off = usize::from(pos.get()) * 4;
+        if let Some(slice) = fn_data.get(off..off + 4) {
+            dst.copy_from_slice(slice);
+        }
+    }
+    Ok(classify_fn_wasd_entries(entries))
+}
+
+/// Enable (`true`) or clear (`false`) `Fn + W/A/S/D → Up/Left/Down/Right` in the Fn layer (`sys = 0`).
+pub fn set_fn_wasd_arrows(kb: &KeyboardInterface, enable: bool) -> Result<(), KeyboardError> {
+    let slots = resolve_wasd_positions(kb)?;
+    for (_, pos, hid_code) in slots {
+        if enable {
+            set_key(kb, pos, Layer::Fn, &KeyAction::Key(HidUsage::new(hid_code)))?;
+        } else {
+            reset_key(kb, pos, Layer::Fn)?;
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // KeyRow — unified per-key config (keymatrix + magnetism), for the Key Mapping tab
 // ---------------------------------------------------------------------------
@@ -642,5 +725,17 @@ mod tests {
     #[test]
     fn remap_detection_chord() {
         assert!(is_user_remap(&[0, 0xE0, 0x06, 0], HidUsage::new(0x06)));
+    }
+
+    #[test]
+    fn fn_wasd_arrow_classification() {
+        let off = [[0u8; 4]; 4];
+        assert_eq!(classify_fn_wasd_entries(off), FnArrowsState::Off);
+
+        let on = [[0, 0, 0x52, 0], [0, 0, 0x50, 0], [0, 0, 0x51, 0], [0, 0, 0x4F, 0]];
+        assert_eq!(classify_fn_wasd_entries(on), FnArrowsState::On);
+
+        let partial = [[0, 0, 0x52, 0], [0, 0, 0, 0], [0, 0, 0x51, 0], [0, 0, 0x4F, 0]];
+        assert_eq!(classify_fn_wasd_entries(partial), FnArrowsState::Custom);
     }
 }

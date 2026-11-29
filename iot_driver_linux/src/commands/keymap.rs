@@ -181,6 +181,59 @@ pub fn keymatrix(
     Ok(())
 }
 
+/// Get or set hardware `Fn + WASD → Arrow keys` on the active profile's Fn layer.
+pub fn fn_arrows(keyboard: &KeyboardInterface, mode: Option<&str>) -> CommandResult {
+    use keymap::FnArrowsState;
+
+    match mode {
+        None => {
+            let state = keymap::fn_wasd_arrows_state(keyboard)?;
+            println!(
+                "Fn+WASD arrows: {} (profile {})",
+                match state {
+                    FnArrowsState::On => "on (Fn+W=Up, Fn+A=Left, Fn+S=Down, Fn+D=Right)",
+                    FnArrowsState::Off => "off (default fall-through)",
+                    FnArrowsState::Custom => "custom (partial or non-arrow Fn+WASD bindings)",
+                },
+                keyboard.active_profile().get() + 1,
+            );
+        }
+        Some(m) => {
+            let enable = match m.to_lowercase().as_str() {
+                "1" | "on" | "enable" | "enabled" | "true" | "yes" => true,
+                "0" | "off" | "disable" | "disabled" | "false" | "no" => false,
+                other => {
+                    return Err(format!(
+                        "unknown mode {other:?} — use 'on' or 'off'"
+                    )
+                    .into());
+                }
+            };
+            keymap::set_fn_wasd_arrows(keyboard, enable)?;
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            let verify = keymap::fn_wasd_arrows_state(keyboard)?;
+            if enable {
+                println!(
+                    "Fn+WASD arrows enabled on profile {} (Fn+W=Up, Fn+A=Left, Fn+S=Down, Fn+D=Right)",
+                    keyboard.active_profile().get() + 1
+                );
+                if verify != FnArrowsState::On {
+                    println!("  warning: read-back reported {verify:?}");
+                }
+            } else {
+                println!(
+                    "Fn+WASD arrows disabled on profile {} (Fn+W/A/S/D reset to fall-through)",
+                    keyboard.active_profile().get() + 1
+                );
+                if verify != FnArrowsState::Off {
+                    println!("  warning: read-back reported {verify:?}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Progress line for the paged reads behind a full key-matrix load.
 ///
 /// Reading every table is ~70 round trips, and on BLE each carries a 150 ms settle

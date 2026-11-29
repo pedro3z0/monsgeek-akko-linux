@@ -158,6 +158,7 @@ Disassembly of `firmwares/2304-v309/fw_at32.bin` established important correctio
   - Note on the `~200 µs` max sweep latency in `bench`: disassembly of `matrix_scan` (`0x08005774..0x0800640E`) shows each call scans **1 column per call** (`col 0..13`, looping `row 0..5`) and skips unpopulated matrix slots immediately at `0x08005898`. Thus empty/sparse columns finish in `2.85–7.47 µs`, typical columns average `~80 µs`, and dense 6-key columns (MUX settle + ADC poll + filter + `sdiv` interpolation + RT eval) plus USB OTGHS / timer IRQs / periodic housekeeping hit `~190–213 µs` — not the `~5 µs` LED `memset`/`memcpy`.
 - **Hardware Telemetry Profiler (`0x22` SET / `0xA2` GET):** Uses ARM Cortex-M4 DWT cycle counter (`0xE0001004` @ 144 MHz).
 - **Priority Scan retired:** Sequential MUX progression (`0x080133B4`) requires whole-matrix sweeps to keep even columns from dropping.
+- **Default 8 kHz Polling Rate (`0x0801C276`):** The ROM factory config struct (`0x0801C274`, `0xEC` bytes loaded by `0x08011144` after flash wipes or factory resets) stores `0x01` (`4000 Hz`) at byte offset `+2`. `hooks.py` patches `0x0801C276` to `0x00` (`8000 Hz`) so fresh flashes boot directly at 8 kHz.
 
 ## 4. Simple settings (all verified)
 
@@ -168,7 +169,7 @@ Disassembly of `firmwares/2304-v309/fw_at32.bin` established important correctio
 | Debounce | 0x86 / 0x06 | frame[1], ms | currently 0 |
 | LED on/off | 0x85 / 0x05 | frame[1] | polarity looks inverted (0 = on); WRITE polarity unconfirmed, needs a see-it-with-your-eyes test |
 | LED params | 0x87 / 0x07 (Bit8) | `[mode, speed_raw, brightness, option, r, g, b]` | user speed = `4 - speed_raw`; current mode 1 (constant), rgb ≈ white |
-| KBOPTION | 0x89 / 0x09 | `[os, fn_layer, anti_mistouch, rt_stability, wasd_swap]` | all zero on this board |
+| KBOPTION | 0x89 / 0x09 | `[os, fn_layer, anti_mistouch, rt_stability, wasd_swap]` | `v309` firmware reads/writes only the first 4 bytes (`wasd_swap` at byte 5 is ignored on this 61-key layout; use `iot_driver fn-arrows on` to bind `Fn+W/A/S/D` → arrows in the Fn layer) |
 
 - Two LED readings are open questions on v309: brightness reads 0 while the
   board is clearly lit, and the option low nibble reads `0x07` ("dazzle" in the

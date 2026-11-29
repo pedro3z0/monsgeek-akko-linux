@@ -56,6 +56,7 @@ pub(in crate::tui) enum InfoTag {
     OsMode,
     FnLayer,
     WasdSwap,
+    FnWasdArrows,
     AntiMistouch,
     RtFlavour,
     RtStability,
@@ -194,6 +195,17 @@ impl App {
             tokio::spawn(async move {
                 let result = kb.get_kb_options().map_err(|e| e.to_string());
                 tx.send(AsyncResult::KbOptions(result));
+            });
+        }
+
+        // Fn+WASD arrow layer state
+        {
+            let kb = keyboard.clone();
+            let tx = tx.clone();
+            self.loading.fn_arrows = LoadState::Loading;
+            tokio::spawn(async move {
+                let result = crate::keymap::fn_wasd_arrows_state(&kb).map_err(|e| e.to_string());
+                tx.send(AsyncResult::FnArrows(result));
             });
         }
 
@@ -744,6 +756,30 @@ impl App {
         self.status_msg = format!("WASD swap: {}", if new_val { "ON" } else { "OFF" });
     }
 
+    pub(in crate::tui) fn toggle_fn_wasd_arrows(&mut self) {
+        use crate::keymap::FnArrowsState;
+        let enable = self.fn_arrows != Some(FnArrowsState::On);
+        let Some(ref keyboard) = self.keyboard else {
+            return;
+        };
+        let kb = keyboard.clone();
+        let tx = self.gen_sender();
+        self.fn_arrows = Some(if enable {
+            FnArrowsState::On
+        } else {
+            FnArrowsState::Off
+        });
+        self.loading.key_mapping = LoadState::NotLoaded;
+        self.status_msg = format!(
+            "Fn+WASD arrows: {}",
+            if enable { "ON (Up/Left/Down/Right)" } else { "OFF" }
+        );
+        tokio::spawn(async move {
+            let res = crate::keymap::set_fn_wasd_arrows(&kb, enable).map_err(|e| e.to_string());
+            tx.send(AsyncResult::SetComplete("Fn+WASD arrows".to_string(), res));
+        });
+    }
+
     pub(in crate::tui) fn toggle_anti_mistouch(&mut self) {
         let new_val = self
             .options
@@ -1253,6 +1289,28 @@ pub(in crate::tui) fn render_device_info(f: &mut Frame, app: &mut App, area: Rec
                 ),
             ])),
         ));
+        {
+            use crate::keymap::FnArrowsState;
+            let (label, color) = match app.fn_arrows {
+                Some(FnArrowsState::On) => ("< ON (WASD→Arrows) >".to_string(), Color::Green),
+                Some(FnArrowsState::Off) => ("< OFF >".to_string(), Color::Gray),
+                Some(FnArrowsState::Custom) => ("< CUSTOM >".to_string(), Color::Yellow),
+                None => (
+                    match loading.fn_arrows {
+                        LoadState::Loading => format!("< {} >", spinner),
+                        _ => "< ? >".to_string(),
+                    },
+                    Color::Yellow,
+                ),
+            };
+            items.push((
+                InfoTag::FnWasdArrows,
+                ListItem::new(Line::from(vec![
+                    Span::raw("Fn+WASD Arrows: "),
+                    Span::styled(label, Style::default().fg(color)),
+                ])),
+            ));
+        }
         items.push((
             InfoTag::AntiMistouch,
             ListItem::new(Line::from(vec![

@@ -470,6 +470,20 @@ iot_driver swap A S
 iot_driver swap CapsLock Escape -l 0
 ```
 
+### fn-arrows
+
+Bind (or clear) hardware `Fn + W/A/S/D` to `Up/Left/Down/Right` in the active
+profile's Fn layer (works persistently on hardware without any daemon running):
+
+```bash
+iot_driver fn-arrows          # Show current Fn+WASD binding state
+iot_driver fn-arrows on       # Map Fn+W/A/S/D -> Up/Left/Down/Right
+iot_driver fn-arrows off      # Reset Fn+W/A/S/D to fall-through
+```
+
+**Aliases:** `wasd-arrows`, `fn-wasd`
+```
+
 ### keymatrix
 
 Show key matrix mappings.

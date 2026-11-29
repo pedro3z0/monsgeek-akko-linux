@@ -265,6 +265,7 @@ pub(crate) struct LoadingStates {
     pub led_params: LoadState, // all main LED fields
     pub side_led_params: LoadState,
     pub kb_options_info: LoadState, // fn_layer + wasd_swap for info display
+    pub fn_arrows: LoadState,
     pub precision: LoadState,
     pub sleep_time: LoadState,
     pub patch_info: LoadState,
@@ -291,6 +292,7 @@ pub(crate) enum AsyncResult {
     LedParams(Result<LedParams, String>),
     SideLedParams(Result<LedParams, String>),
     KbOptions(Result<KbOptions, String>),
+    FnArrows(Result<crate::keymap::FnArrowsState, String>),
     Precision(Result<Precision, String>),
     SleepTime(Result<SleepTimeSettings, String>),
     PatchInfo(Result<PatchInfoData, String>),

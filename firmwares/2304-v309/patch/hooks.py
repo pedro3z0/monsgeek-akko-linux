@@ -88,6 +88,12 @@ BINARY_PATCHES = [
         "Main loop: skip redundant 1464B LED DMA memcpy once frame latched in Turbo mode",
         bl_symbol="handle_led_dma_copy",
     ),
+    BinaryPatch(
+        0x0801C276,
+        b'\x01',               # 0x0801C274+2 in ROM factory config struct: 1 = 4000Hz
+        b'\x00',               # 0 = 8000Hz default on wipe / factory reset
+        "Factory defaults table (0x0801C274+2): default polling rate 8000Hz (0) instead of 4000Hz (1)",
+    ),
 ]
 
 project = PatchProject(

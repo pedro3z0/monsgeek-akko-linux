@@ -215,7 +215,7 @@ pub enum Commands {
         #[arg(long, value_parser = clap::value_parser!(u16).range(0..126))]
         rt_stability: Option<u16>,
 
-        /// WASD/arrow swap (on/off) - the same toggle as Fn+W
+        /// Hardware WASD/arrow key swap (on/off) on boards with physical arrow keys (ignored on FUN60 Pro v309; use `fn-arrows` for Fn+WASD)
         #[arg(long, value_parser = clap::builder::BoolishValueParser::new())]
         wasd_swap: Option<bool>,
     },
@@ -511,6 +511,17 @@ pub enum Commands {
         /// Append the raw 4-byte config to each row
         #[arg(long)]
         raw: bool,
+    },
+
+    /// Map or clear hardware Fn+WASD → Arrow keys (Up/Left/Down/Right)
+    ///
+    /// Writes to the keyboard's persistent Fn layer (works at all polling rates
+    /// without software running; unlike `wasd_swap`, which swaps W/A/S/D with
+    /// physical arrow keys on boards that support option byte 5).
+    #[command(visible_aliases = ["wasd-arrows", "fn-wasd"])]
+    FnArrows {
+        /// "on" | "off" (omit to read current Fn+WASD bindings)
+        mode: Option<String>,
     },
 
     // === Macro Commands ===

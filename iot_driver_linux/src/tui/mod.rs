@@ -123,6 +123,8 @@ struct App {
     rt_flavour: Option<u8>,
     // Current Priority scan preset (None = not loaded / not supported, Some(0=off, 1=fps, 2=moba))
     priority_scan: Option<u8>,
+    // Current Fn+WASD → Arrow keys layer mapping state
+    fn_arrows: Option<crate::keymap::FnArrowsState>,
     // Dongle patch info (custom dongle firmware capabilities)
     dongle_patch_info: Option<PatchInfoData>,
     // Dongle info (for 2.4GHz dongle)
@@ -244,6 +246,7 @@ impl App {
             turbo_mode: None,
             rt_flavour: None,
             priority_scan: None,
+            fn_arrows: None,
             dongle_patch_info: None,
             // Dongle info
             dongle_info: None,
@@ -679,6 +682,7 @@ impl App {
                 self.turbo_mode = None;
                 self.rt_flavour = None;
                 self.priority_scan = None;
+                self.fn_arrows = None;
                 self.dongle_patch_info = None;
                 self.firmware_check = None;
                 self.anim_snapshot = None;
@@ -906,6 +910,13 @@ impl App {
             AsyncResult::Options(Err(_)) => {
                 self.loading.options = LoadState::Error;
                 self.status_msg = "Failed to load options".to_string();
+            }
+            AsyncResult::FnArrows(Ok(state)) => {
+                self.fn_arrows = Some(state);
+                self.loading.fn_arrows = LoadState::Loaded;
+            }
+            AsyncResult::FnArrows(Err(_)) => {
+                self.loading.fn_arrows = LoadState::Error;
             }
             AsyncResult::KeyRowsStage(stage) => {
                 self.key_rows_progress = Some(stage);
@@ -1485,6 +1496,7 @@ pub async fn run(device_selector: Option<String>) -> io::Result<()> {
                                     InfoTag::OsMode => { if let Some(ref opts) = app.options.clone() { app.set_os_mode(OS_MODE_SPINNER.decrement_u8(opts.os_mode, coarse)); } }
                                     InfoTag::FnLayer => { if let Some(ref opts) = app.options.clone() { app.set_fn_layer(FN_LAYER_SPINNER.decrement_u8(opts.fn_layer, coarse)); } }
                                     InfoTag::WasdSwap => app.toggle_wasd_swap(),
+                                    InfoTag::FnWasdArrows => app.toggle_fn_wasd_arrows(),
                                     InfoTag::AntiMistouch => app.toggle_anti_mistouch(),
                                     InfoTag::RtFlavour => {
                                         let cur = app.rt_flavour.unwrap_or(0);
@@ -1565,6 +1577,7 @@ pub async fn run(device_selector: Option<String>) -> io::Result<()> {
                                     InfoTag::OsMode => { if let Some(ref opts) = app.options.clone() { app.set_os_mode(OS_MODE_SPINNER.increment_u8(opts.os_mode, coarse)); } }
                                     InfoTag::FnLayer => { if let Some(ref opts) = app.options.clone() { app.set_fn_layer(FN_LAYER_SPINNER.increment_u8(opts.fn_layer, coarse)); } }
                                     InfoTag::WasdSwap => app.toggle_wasd_swap(),
+                                    InfoTag::FnWasdArrows => app.toggle_fn_wasd_arrows(),
                                     InfoTag::AntiMistouch => app.toggle_anti_mistouch(),
                                     InfoTag::RtFlavour => {
                                         let cur = app.rt_flavour.unwrap_or(0);

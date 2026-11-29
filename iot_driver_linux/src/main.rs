@@ -290,6 +290,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 commands::keymap::keymatrix(kb, &layer, unset, &keys, sys, raw)
             })?;
         }
+        Some(Commands::FnArrows { mode }) => {
+            commands::with_keyboard_on_profile(&ctx, |kb| {
+                commands::keymap::fn_arrows(kb, mode.as_deref())
+            })?;
+        }
 
         // === Macro Commands ===
         Some(Commands::Macro { key }) => {
