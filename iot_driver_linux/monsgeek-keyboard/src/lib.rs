@@ -1888,15 +1888,18 @@ impl KeyboardInterface {
     /// Write a key's 4-byte config to the Fn layer (SET_FN, 0x10).
     ///
     /// The Fn layer is a separate store from the keymatrix; an all-zero entry there
-    /// is transparent fall-through rather than silence.
+    /// is transparent fall-through rather than silence. Every `SET_FN` marks the
+    /// config dirty for flash persistence, so settle before returning.
     pub fn set_fn_config(
         &self,
         profile: Profile,
         key_index: u8,
         config: [u8; 4],
     ) -> Result<(), KeyboardError> {
-        self.transport
-            .send(&SetFnData::new(0, profile.get(), key_index, config)?)?;
+        self.transport.send_with_delay(
+            &SetFnData::new(0, profile.get(), key_index, config)?,
+            MAGNETISM_SETTLE_MS,
+        )?;
         Ok(())
     }
 
