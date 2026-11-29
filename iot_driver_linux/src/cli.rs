@@ -273,14 +273,15 @@ pub enum Commands {
         mode: Option<String>,
     },
 
-    /// Get or set competitive Turbo Mode (pure on/off zero-jitter toggle):
-    ///   "off" (0) - Standard scan rate with full RGB lighting and animations
-    ///   "on" (1)  - Zero-jitter tight scan loop, background tick suppressed
+    /// Get or set competitive Turbo Mode:
+    ///   "off" (0) - Standard scan rate with full RGB lighting and Caps Lock active
+    ///   "on"  (1) - Zero-jitter loop: RGB blanked, LED DMA copies gated, Caps Lock locked
+    ///   "dim" (2) - Tachyon-style static 1/4 brightness RGB, LED DMA copies gated, Caps Lock locked
     /// Priority scan is a separate orthogonal control (see `priority`).
     /// With no argument it reads the current setting.
     #[command(visible_aliases = ["turbomode", "turbo-mode", "tachyon"])]
     Turbo {
-        /// "off" | "on" (omit to read)
+        /// "off" | "on" | "dim" (omit to read)
         mode: Option<String>,
     },
 

@@ -932,9 +932,10 @@ pub fn rt_flavour(keyboard: &KeyboardInterface, mode: Option<&str>) -> CommandRe
 
 /// Query or configure competitive Turbo Mode (pure on/off).
 ///
-/// Turbo and priority scan are orthogonal and compose freely:
-/// - `off` (0): Stock matrix scanning rate with RGB animations and normal housekeeping.
-/// - `on` (1): Zero-jitter tight scan loop; main loop background housekeeping tick is suppressed.
+/// Get or set competitive Turbo Mode:
+/// - `off` (0): Stock matrix scanning rate with RGB animations and Caps Lock active.
+/// - `on`  (1): Zero-jitter blackout; LED DMA copies gated and Caps Lock suppressed.
+/// - `dim` (2): Tachyon-style low static brightness; LED DMA copies gated and Caps Lock suppressed.
 ///
 /// Priority clusters (`fps`/`moba`/custom) are controlled separately via
 /// [`priority`]; turbo does not imply any scan cluster.
@@ -952,7 +953,10 @@ pub fn turbo(keyboard: &KeyboardInterface, mode: Option<&str>) -> CommandResult 
             }
             match keyboard.get_turbo_mode() {
                 Ok(0) => println!("Turbo mode: off (normal scan rate + full RGB)"),
-                Ok(1) => println!("Turbo mode: on (zero-jitter tight loop, tick suppressed)"),
+                Ok(1) => println!("Turbo mode: on (blackout, Caps Lock locked, LED DMA gated)"),
+                Ok(2) => println!(
+                    "Turbo mode: dim (Tachyon static RGB, Caps Lock locked, LED DMA gated)"
+                ),
                 Ok(other) => println!("Turbo mode: unknown ({other})"),
                 Err(e) => return Err(format!("Failed to read turbo mode: {e}").into()),
             }
@@ -965,25 +969,37 @@ pub fn turbo(keyboard: &KeyboardInterface, mode: Option<&str>) -> CommandResult 
             }
             let val = match m.to_lowercase().as_str() {
                 "0" | "off" | "disable" | "disabled" | "normal" => 0,
-                "1" | "on" | "turbo" | "enable" | "enabled" => 1,
+                "1" | "on" | "turbo" | "enable" | "enabled" | "blackout" => 1,
+                "2" | "dim" | "tachyon" | "static" => 2,
                 other => {
                     return Err(format!(
-                        "unknown turbo mode {other:?} — use 'off' (0) or 'on' (1); priority clusters live under the 'priority' command"
+                        "unknown turbo mode {other:?} — use 'off' (0), 'on' (1), or 'dim' (2); priority clusters live under the 'priority' command"
                     )
                     .into());
                 }
             };
-            // Build LED off/on params using raw option=0x00.
+            // Build LED off/dim params using raw option=0x00.
             // DAZZLE_OFF=0x08 (sent by set_led/set_led_params when dazzle=false) triggers
             // a cyan palette fallback on this firmware when brightness=0.
-            // option=0x00 cuts all PWM output cleanly.
+            // option=0x00 sets solid color cleanly without rainbow fallback.
 
-            if val != 0 {
-                // Blank before enabling turbo so hardware latches black before tick suppression.
+            if val == 1 {
+                // Blank before enabling turbo blackout so hardware latches black before copy gating.
                 let _ = keyboard.set_led_raw_option(1, 0, 0, 0, 0, 0, 0x00);
-                // Allow the firmware main loop one full frame cycle (~2-5ms minimum, 60ms safe)
-                // to push the black frame through the DMA / WS2812 shift register chain
-                // before tick suppression halts the LED pipeline.
+                std::thread::sleep(std::time::Duration::from_millis(60));
+            } else if val == 2 {
+                // Preserve current color if non-black; fall back to neutral #B4B4B4 at 1/4 brightness.
+                let (r, g, b) = keyboard
+                    .get_led_params()
+                    .map(|p| {
+                        if p.color.r == 0 && p.color.g == 0 && p.color.b == 0 {
+                            (180, 180, 180)
+                        } else {
+                            (p.color.r, p.color.g, p.color.b)
+                        }
+                    })
+                    .unwrap_or((180, 180, 180));
+                let _ = keyboard.set_led_raw_option(1, 1, 2, r, g, b, 0x00);
                 std::thread::sleep(std::time::Duration::from_millis(60));
             }
 
@@ -1007,7 +1023,8 @@ pub fn turbo(keyboard: &KeyboardInterface, mode: Option<&str>) -> CommandResult 
                 "Turbo mode set to {}",
                 match val {
                     0 => "off (normal scan rate + full RGB)",
-                    1 => "on (zero-jitter tight loop)",
+                    1 => "on (blackout, Caps Lock locked, LED DMA gated)",
+                    2 => "dim (Tachyon static 1/4 RGB, Caps Lock locked, LED DMA gated)",
                     _ => "unknown",
                 }
             );
@@ -1025,7 +1042,14 @@ pub fn benchmark(keyboard: &KeyboardInterface, duration_secs: f64) -> CommandRes
     let turbo_state = keyboard.get_turbo_mode().unwrap_or(0);
 
     println!("Starting objective hardware benchmark ({dur:.1}s sample window)...");
-    println!("  Keyboard mode: {}", if turbo_state != 0 { "Turbo ON (Zero-Jitter, LED Blanked)" } else { "Turbo OFF (Stock scan rate, RGB Active)" });
+    println!(
+        "  Keyboard mode: {}",
+        match turbo_state {
+            1 => "Turbo ON (Blackout, Caps Lock Locked, LED DMA Gated)",
+            2 => "Turbo DIM (Tachyon Static, Caps Lock Locked, LED DMA Gated)",
+            _ => "Turbo OFF (Stock scan rate, RGB Active)",
+        }
+    );
     println!("  Enabling in-firmware DWT cycle telemetry (144 MHz hardware counter)...");
 
     // Enable telemetry and reset accumulators

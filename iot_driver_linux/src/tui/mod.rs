@@ -1493,7 +1493,7 @@ pub async fn run(device_selector: Option<String>) -> io::Result<()> {
                                     InfoTag::RtStability => { if let Some(ref opts) = app.options.clone() { app.set_rt_stability(RT_STABILITY_SPINNER.decrement_u8(opts.rt_stability, coarse)); } }
                                     InfoTag::TurboMode => {
                                         let cur = app.turbo_mode.unwrap_or(0);
-                                        app.set_turbo_mode_tui(1 - cur);
+                                        app.set_turbo_mode_tui((cur + 2) % 3);
                                     }
                                     InfoTag::PriorityScan => {
                                         let cur = app.priority_scan.unwrap_or(0);
@@ -1573,7 +1573,7 @@ pub async fn run(device_selector: Option<String>) -> io::Result<()> {
                                     InfoTag::RtStability => { if let Some(ref opts) = app.options.clone() { app.set_rt_stability(RT_STABILITY_SPINNER.increment_u8(opts.rt_stability, coarse)); } }
                                     InfoTag::TurboMode => {
                                         let cur = app.turbo_mode.unwrap_or(0);
-                                        app.set_turbo_mode_tui(1 - cur);
+                                        app.set_turbo_mode_tui((cur + 1) % 3);
                                     }
                                     InfoTag::PriorityScan => {
                                         let cur = app.priority_scan.unwrap_or(0);

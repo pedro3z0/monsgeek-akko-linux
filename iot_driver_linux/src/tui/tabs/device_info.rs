@@ -391,6 +391,7 @@ impl App {
         self.loading.firmware_check = LoadState::Loading;
         self.status_msg = "Checking for firmware updates...".to_string();
 
+        #[cfg(feature = "firmware-api-async")]
         tokio::spawn(async move {
             use crate::firmware_api::{ApiError, check_firmware};
 
@@ -410,6 +411,16 @@ impl App {
 
             tx.send(AsyncResult::FirmwareCheck(result));
         });
+        #[cfg(not(feature = "firmware-api-async"))]
+        {
+            let _ = (device_id, local_version);
+            tx.send(AsyncResult::FirmwareCheck(FirmwareCheckResult {
+                server_version: None,
+                has_update: false,
+                download_path: None,
+                message: "Disabled (built without firmware-api feature)".to_string(),
+            }));
+        }
     }
 
     /// Send current main LED params to keyboard
@@ -759,12 +770,7 @@ impl App {
         );
     }
 
-    /// Set turbo mode (0 = off, 1 = on / zero-jitter tight loop).
-    ///
-    /// Turbo and priority scan are orthogonal: this never touches the priority
-    /// mask. Only available when the patched firmware advertises CAP_TURBO. Blanks the
-    /// LED when entering turbo (option=0x00 avoids the cyan fallback artifact) and
-    /// restores solid white when returning to normal.
+    /// Set turbo mode (0 = off, 1 = on/blackout, 2 = dim/Tachyon static).
     pub(in crate::tui) fn set_turbo_mode_tui(&mut self, val: u8) {
         let has_turbo = self
             .patch_info
@@ -777,12 +783,18 @@ impl App {
         }
         if let Some(ref keyboard) = self.keyboard {
             let kb = keyboard.clone();
+            let (r, g, b) = if self.info.led_r == 0 && self.info.led_g == 0 && self.info.led_b == 0 {
+                (180, 180, 180)
+            } else {
+                (self.info.led_r, self.info.led_g, self.info.led_b)
+            };
             self.turbo_mode = Some(val);
             self.status_msg = format!(
                 "Turbo: {}",
                 match val {
                     0 => "off (normal scan rate + full RGB)",
-                    1 => "on (zero-jitter tight loop)",
+                    1 => "on (blackout, Caps Lock locked)",
+                    2 => "dim (Tachyon 1/4 RGB, Caps Lock locked)",
                     _ => "?",
                 }
             );
@@ -792,8 +804,11 @@ impl App {
             }
 
             tokio::spawn(async move {
-                if val != 0 {
+                if val == 1 {
                     let _ = kb.set_led_raw_option(1, 0, 0, 0, 0, 0, 0x00);
+                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                } else if val == 2 {
+                    let _ = kb.set_led_raw_option(1, 1, 2, r, g, b, 0x00);
                     tokio::time::sleep(std::time::Duration::from_millis(60)).await;
                 }
                 let _ = kb.set_turbo_mode(val);
@@ -1315,7 +1330,8 @@ pub(in crate::tui) fn render_device_info(f: &mut Frame, app: &mut App, area: Rec
                     Color::Yellow,
                 ),
                 Some(0) => ("< OFF >".to_string(), Color::Green),
-                Some(1) => ("< ON (zero-jitter) >".to_string(), Color::Red),
+                Some(1) => ("< ON (blackout + CapsLock lock) >".to_string(), Color::Red),
+                Some(2) => ("< DIM (tachyon + CapsLock lock) >".to_string(), Color::Yellow),
                 Some(n) => (format!("< {n} >"), Color::DarkGray),
             };
             items.push((

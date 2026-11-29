@@ -126,7 +126,8 @@ int handle_rt_eval(uint32_t row, uint32_t col) {
 
 /* Turbo Mode state:
  *   0 = Normal (housekeeping, Caps Lock, and RGB tick active) [DEFAULT]
- *   1 = Turbo / Zero-Jitter (Caps Lock blocked, LED DMA copy & memset gated after latch)
+ *   1 = Turbo / Blackout (Caps Lock blocked, LED blanked 0xC0, DMA copy gated)
+ *   2 = Turbo / Dim (Tachyon static low brightness, Caps Lock blocked, DMA copy gated)
  */
 static uint8_t g_turbo_mode;
 static uint8_t g_turbo_latch_frames;
@@ -345,17 +346,23 @@ int handle_vendor_cmd(void) {
 
     case 0x20: {
         /* SET_TURBO (global zero-jitter toggle)
-         * Request: cmd_buf[3] = mode (0 = off, 1 = on)
+         * Request: cmd_buf[3] = mode (0 = off, 1 = blackout, 2 = dim static)
          */
-        g_turbo_mode = cmd_buf[3] & 1;
-        if (g_turbo_mode != 0) {
+        uint8_t mode = cmd_buf[3];
+        g_turbo_mode = (mode <= 2u) ? mode : 1u;
+        if (g_turbo_mode == 1u) {
             /* Latch blanked 0xC0 frame through DMA for 4 passes before gating copies,
              * and set backlight disable flag (bit 4 of 0x20005EAC). */
-            g_turbo_latch_frames = 4;
+            g_turbo_latch_frames = 4u;
             *LED_CONFIG_FLAGS |= LED_FLAG_DISABLE;
+        } else if (g_turbo_mode == 2u) {
+            /* Tachyon-style static dim: allow host-configured low brightness RGB to
+             * latch through DMA for 4 passes, then freeze copies/indicator/Caps Lock. */
+            g_turbo_latch_frames = 4u;
+            *LED_CONFIG_FLAGS &= ~LED_FLAG_DISABLE;
         } else {
             /* Restore backlight when Turbo is disabled */
-            g_turbo_latch_frames = 0;
+            g_turbo_latch_frames = 0u;
             *LED_CONFIG_FLAGS &= ~LED_FLAG_DISABLE;
         }
         cmd_buf[0]   = 0;  /* mark command handled */

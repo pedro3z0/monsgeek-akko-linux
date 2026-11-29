@@ -1676,28 +1676,27 @@ impl KeyboardInterface {
         Ok(())
     }
 
-    /// Read the current Turbo mode: `0` = off (normal scan + RGB), `1` = on (zero-jitter).
+    /// Read the current Turbo mode: `0` = off (normal scan + RGB), `1` = on (blackout), `2` = dim (Tachyon static).
     ///
     /// Turbo and priority scan are orthogonal: either, both, or neither may be
-    /// active. Values outside 0/1 are rejected so a stale mode-2 can never sneak
-    /// back in through the old combined meaning.
+    /// active.
     pub fn get_turbo_mode(&self) -> Result<u8, KeyboardError> {
         let resp = self
             .transport
             .query_command(TURBO_MODE_GET, &[], ChecksumType::Bit7)?;
         match resp.get(1).copied().unwrap_or(0) {
-            0 | 1 => Ok(resp[1]),
+            0 | 1 | 2 => Ok(resp[1]),
             other => Err(KeyboardError::UnexpectedResponse(format!(
                 "turbo mode out of range: {other}"
             ))),
         }
     }
 
-    /// Set Turbo mode: `0` = off, `1` = on (zero-jitter tight loop).
+    /// Set Turbo mode: `0` = off, `1` = on (blackout + Caps Lock locked), `2` = dim (static 1/4 RGB + Caps Lock locked).
     pub fn set_turbo_mode(&self, mode: u8) -> Result<(), KeyboardError> {
-        if mode > 1 {
+        if mode > 2 {
             return Err(KeyboardError::InvalidParameter(format!(
-                "turbo mode must be 0 (off) or 1 (on), got {mode} — use the priority command for scan clusters"
+                "turbo mode must be 0 (off), 1 (on/blackout), or 2 (dim), got {mode} — use the priority command for scan clusters"
             )));
         }
         let data = [mode];

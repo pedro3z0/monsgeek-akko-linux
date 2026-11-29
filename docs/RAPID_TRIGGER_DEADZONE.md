@@ -76,7 +76,7 @@ flowchart TD
 2. **`vendor_dispatch` (`0x08011BF8`)**:
    - `0xE7`: `GET_PATCH_INFO` (Magic `0xCAFE`, version 1, capabilities `standard_rt | turbo`; `fast_scan` omitted).
    - `0x1F` / `0x9F`: `SET_RTMODE` / `GET_RTMODE` (0 = traditional/standard, 1 = continuous).
-   - `0x20` / `0xA0`: `SET_TURBO` / `GET_TURBO` (Firmware-level RGB blanking with `0xC0`).
+   - `0x20` / `0xA0`: `SET_TURBO` / `GET_TURBO` (`0` = off, `1` = blackout via `0xC0`, `2` = Wooting Tachyon-style static `1/4` RGB with LED DMA copy gated).
    - `0x22` / `0xA2`: `SET_BENCH` / `GET_BENCH` (ARM Cortex-M4 DWT 144MHz hardware cycle profiler).
    - `0x65` / `0xE5` (sub-command `0xFB`): Safe Top Deadzone interception.
 
@@ -92,13 +92,13 @@ flowchart TD
 | Component | Target File | Status | Description |
 | :--- | :--- | :--- | :--- |
 | **Firmware Hooks Config** | `firmwares/2304-v309/patch/hooks.py` | **DONE** | Moved `rt_eval` to `0x0800E26C` (`mode="filter"`), added `press_hid_key` (`0x080078FC`, `displace=6`) Caps Lock lock in Turbo Mode, and added `0x08014292`/`0x0801429A`/`0x080142B2` Turbo LED `memset`/`indicator`/`DMA memcpy` wrappers. Restored `0x08005C10`, `0x08002058`, `0x08014234`, `0x0801424A`. |
-| **Firmware Hook Handlers** | `firmwares/2304-v309/patch/handlers.c` | **DONE** | `handle_rt_eval(row, col)` with `is_pressed` gate and `0.05mm` `disarm_floor` hysteresis; `handle_press_hid_key` Caps Lock block + `handle_led_memset`/`handle_led_dma_copy` Turbo latching; `[standard_rt, turbo]`. |
+| **Firmware Hook Handlers** | `firmwares/2304-v309/patch/handlers.c` | **DONE** | `handle_rt_eval(row, col)` with `is_pressed` gate and `0.05mm` `disarm_floor` hysteresis; `handle_press_hid_key` Caps Lock block + `handle_led_memset`/`handle_led_dma_copy` Turbo latching for `on` (`1`) and `dim` (`2`); `[standard_rt, turbo]`. |
 | **Hook Framework** | `patch/hook_framework.py` | **DONE** | Multi-toolchain support (`arm-none-eabi-*`, `llvm-*`, host binutils). |
 | **Firmware Build** | `firmwares/2304-v309/patch/Makefile` | **DONE** | Clang/LLD/LLVM fallback detection when `arm-none-eabi-gcc` is absent. |
-| **Firmware Patch** | `firmwares/2304-v309/fw_at32_patched.bin` | **DONE** | Rebuilt (`126,420` B, `1492` B flash / `30` B SRAM, 0 bootloader diffs), flashed cleanly via `ry-flash` (`12,502.2 Hz` / `79.99 µs` avg sweep in `bench` with Turbo ON). Case B resolved via `calibrate`. Known limitation: `is_pressed != 0` gating prevents releasing shallow taps that lift above `act` by `< rt_release` (Case A). |
+| **Firmware Patch** | `firmwares/2304-v309/fw_at32_patched.bin` | **DONE** | Rebuilt (`126,454` B, `1,526` B flash / `30` B SRAM, 0 bootloader diffs), flashed cleanly via `ry-flash` (`12,509.8 Hz` / `79.94 µs` avg in `turbo dim`; `12,493.5 Hz` / `80.04 µs` avg in `turbo off`). Case B resolved via `calibrate`. Known limitation: `is_pressed != 0` gating prevents releasing shallow taps that lift above `act` by `< rt_release` (Case A). |
 | **Driver Profile** | `iot_driver_linux/src/profile/types.rs` | **DONE** | Changed default deadzone from `0.3mm` to `0.0mm`. |
-| **Driver Trigger** | `iot_driver_linux/src/commands/triggers.rs` | **DONE** | Made `set-rt standard` automatically configure `0.00mm` bottom deadzone and display formatted depth values. |
-| **Device Library** | `iot_driver_linux/monsgeek-keyboard/src/lib.rs` | **DONE** | Guarded top deadzone transactions against stock unpatched v309 firmware corruption. |
+| **Driver Trigger & Turbo** | `iot_driver_linux/src/commands/triggers.rs`, `src/cli.rs`, `src/tui/tabs/device_info.rs`, `src/tui/mod.rs` | **DONE** | `set-rt standard` configures `0.00mm` bottom deadzone; `turbo off|on|dim` CLI & TUI support all 3 firmware Turbo states (`--no-default-features --features notify`). |
+| **Device Library** | `iot_driver_linux/monsgeek-keyboard/src/lib.rs` | **DONE** | Guarded top deadzone transactions against stock unpatched v309 firmware corruption; added `0..=2` Turbo mode validation. |
 | **Device Database**| `data/devices.json` | **DONE** | Updated default deadzone from `0.3` to `0.0` across 36 magnetic keyboard entries. |
 | **Documentation**  | `docs/RECOVERY.md`, `docs/FUN60_PRO.md`, `docs/RAPID_TRIGGER_DEADZONE.md` | **DONE** | Documented PCB `BOOT1`↔`J1` Pin 1 (`3.3V`) Artery DFU recovery, corrected hook analysis, noise-hardening changes, and open missed-input report. |
 
