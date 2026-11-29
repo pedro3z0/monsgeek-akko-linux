@@ -54,6 +54,13 @@ HOOKS = [
         mode="filter",
         displace=4,              # stmdb sp!,{r4-r10,fp,ip,lr} — 4-byte Thumb2, safe
     ),
+    Hook(
+        name="press_hid_key",
+        target=0x080078FC,       # press_hid_key(uint8_t keycode)
+        handler="handle_press_hid_key",
+        mode="filter",
+        displace=6,              # push {r4} (2B) + sub.w r2, r0, #0xe0 (4B) — 6 bytes, safe
+    ),
 ]
 
 BINARY_PATCHES = [
@@ -61,11 +68,25 @@ BINARY_PATCHES = [
     # stock 0x08014234 (USB configured state check), and stock 0x0801424A (periodic loop)
     # intact for noise immunity, stability, and zero double-tapping.
     BinaryPatch(
+        0x08014292,
+        b'\xf1\xf7\xe8\xf9',  # bl 0x8005666 (__aeabi_memset on led_buf)
+        b'',                   # replaced by BL to handle_led_memset in patch zone
+        "Main loop: skip redundant 1464B LED memset once blank frame latched in Turbo mode",
+        bl_symbol="handle_led_memset",
+    ),
+    BinaryPatch(
         0x0801429A,
         b'\x00\xf0\xf1\xfa',  # bl 0x8014880 (original indicator call)
         b'',                   # replaced by BL to handle_indicator_led in patch zone
         "Main loop: gate indicator LED call on turbo mode (turbo ON → skip caps/win overlay)",
         bl_symbol="handle_indicator_led",
+    ),
+    BinaryPatch(
+        0x080142B2,
+        b'\xf1\xf7\x61\xf9',  # bl 0x8005578 (memcpy led_buf -> dma_buf)
+        b'',                   # replaced by BL to handle_led_dma_copy in patch zone
+        "Main loop: skip redundant 1464B LED DMA memcpy once frame latched in Turbo mode",
+        bl_symbol="handle_led_dma_copy",
     ),
 ]
 

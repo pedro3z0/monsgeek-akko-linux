@@ -125,10 +125,11 @@ int handle_rt_eval(uint32_t row, uint32_t col) {
 }
 
 /* Turbo Mode state:
- *   0 = Normal (housekeeping and RGB tick active) [DEFAULT]
- *   1 = Turbo / Zero-Jitter (firmware-level RGB blanking & locked tick)
+ *   0 = Normal (housekeeping, Caps Lock, and RGB tick active) [DEFAULT]
+ *   1 = Turbo / Zero-Jitter (Caps Lock blocked, LED DMA copy & memset gated after latch)
  */
 static uint8_t g_turbo_mode;
+static uint8_t g_turbo_latch_frames;
 
 /* ── Benchmark / Telemetry Profiler (Disabled by default) ─────────────────── */
 /* DWT (Data Watchpoint and Trace) Cycle Counter Registers */
@@ -205,7 +206,38 @@ int handle_matrix_scan(void) {
  * encode a BL from 0x0801429A to the address of this function in the patch zone.
  */
 typedef void (*fn_void_t)(void);
-#define FN_08014880  ((fn_void_t)0x08014881)   /* +1 = Thumb bit */
+typedef void (*fn_memset_t)(void *, uint32_t, uint32_t);
+typedef void (*fn_memcpy_t)(void *, const void *, uint32_t);
+#define FN_08014880  ((fn_void_t)0x08014881)     /* +1 = Thumb bit */
+#define FN_MEMSET    ((fn_memset_t)0x08005667)   /* __aeabi_memset(dst, len, val) */
+#define FN_MEMCPY    ((fn_memcpy_t)0x08005579)   /* memcpy(dst, src, len) */
+
+void handle_led_memset(void *dst, uint32_t len, uint32_t val) {
+    if (!patch_initialized) {
+        zero_patch_bss();
+        patch_initialized = 1;
+    }
+
+    if (g_turbo_mode != 0u && g_turbo_latch_frames == 0u)
+        return;
+
+    FN_MEMSET(dst, len, val);
+}
+
+void handle_led_dma_copy(void *dst, const void *src, uint32_t len) {
+    if (!patch_initialized) {
+        zero_patch_bss();
+        patch_initialized = 1;
+    }
+
+    if (g_turbo_mode != 0u) {
+        if (g_turbo_latch_frames == 0u)
+            return;
+        g_turbo_latch_frames--;
+    }
+
+    FN_MEMCPY(dst, src, len);
+}
 
 void handle_indicator_led(void) {
     if (!patch_initialized) {
@@ -220,6 +252,21 @@ void handle_indicator_led(void) {
 
     /* Pass through to original Caps Lock / Win Lock indicator function */
     FN_08014880();
+}
+
+int handle_press_hid_key(uint32_t keycode) {
+    if (!patch_initialized) {
+        zero_patch_bss();
+        patch_initialized = 1;
+    }
+
+    /* While Turbo mode is active, prevent accidental Caps Lock activation
+     * (HID usage 0x39). Releases still run through fn_08007840 cleanly. */
+    if (g_turbo_mode != 0u && (keycode & 0xFFu) == 0x39u) {
+        return 1;
+    }
+
+    return 0;
 }
 
 /* ── Vendor Command Hook ─────────────────────────────────────────────────── */
@@ -302,13 +349,13 @@ int handle_vendor_cmd(void) {
          */
         g_turbo_mode = cmd_buf[3] & 1;
         if (g_turbo_mode != 0) {
-            /* Firmware-level RGB disable: set backlight disable flag (bit 4 of 0x20005EAC).
-             * This immediately blanks the LED frame buffer with 0xC0 (black) and suppresses
-             * SPI DMA transmissions, eliminating all LED latency and jitter.
-             */
+            /* Latch blanked 0xC0 frame through DMA for 4 passes before gating copies,
+             * and set backlight disable flag (bit 4 of 0x20005EAC). */
+            g_turbo_latch_frames = 4;
             *LED_CONFIG_FLAGS |= LED_FLAG_DISABLE;
         } else {
             /* Restore backlight when Turbo is disabled */
+            g_turbo_latch_frames = 0;
             *LED_CONFIG_FLAGS &= ~LED_FLAG_DISABLE;
         }
         cmd_buf[0]   = 0;  /* mark command handled */

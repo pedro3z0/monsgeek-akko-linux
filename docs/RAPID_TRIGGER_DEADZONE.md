@@ -80,8 +80,9 @@ flowchart TD
    - `0x22` / `0xA2`: `SET_BENCH` / `GET_BENCH` (ARM Cortex-M4 DWT 144MHz hardware cycle profiler).
    - `0x65` / `0xE5` (sub-command `0xFB`): Safe Top Deadzone interception.
 
-3. **`matrix_scan` (`0x08005774`) & Binary Patches (`hooks.py`)**:
-   - `0x0801429A`: Indicator LED wrapper (`handle_indicator_led`) during Turbo Mode.
+3. **`matrix_scan` (`0x08005774`), `press_hid_key` (`0x080078FC`), & Binary Patches (`hooks.py`)**:
+   - `0x080078FC` (`press_hid_key`, `mode="filter"`, `displace=6`): Suppresses new Caps Lock (`HID 0x39`) key presses while `g_turbo_mode != 0`, while allowing releases (`0x08007840`) to clear cleanly.
+   - `0x08014292` / `0x0801429A` / `0x080142B2`: Wraps LED `memset` (`handle_led_memset`), indicator overlay (`handle_indicator_led`), and `1,464B` DMA copy (`handle_led_dma_copy`) during Turbo Mode after latching 4 frames.
    - **Restored to stock (removed from `hooks.py`):** `0x08005C10` (stock 8-sample boxcar + 2-sample EMA ADC filter restored to eliminate raw ADC noise / double-tapping), `0x08002058` (was inside RY bootloader), `0x08014234` (USB `cmp r0, #6` configured check), and `0x0801424A` (periodic loop).
 
 ---
@@ -90,11 +91,11 @@ flowchart TD
 
 | Component | Target File | Status | Description |
 | :--- | :--- | :--- | :--- |
-| **Firmware Hooks Config** | `firmwares/2304-v309/patch/hooks.py` | **DONE** | Moved `rt_eval` from bootloader `0x08001FE8` to real app RT engine `0x0800E26C` (`mode="filter"`). Removed `0x08005C10` (ADC filter bypass), `0x08002058`, `0x08014234`, and `0x0801424A` binary patches; kept `0x0801429A` indicator LED wrapper. |
-| **Firmware Hook Handlers** | `firmwares/2304-v309/patch/handlers.c` | **DONE** | Rewrote `handle_rt_eval(row, col)` for `0x0800E26C` SRAM layout with `is_pressed` gate and `0.05mm` `disarm_floor` hysteresis; dropped `CAP_FAST_SCAN` (`[standard_rt, turbo]`). |
+| **Firmware Hooks Config** | `firmwares/2304-v309/patch/hooks.py` | **DONE** | Moved `rt_eval` to `0x0800E26C` (`mode="filter"`), added `press_hid_key` (`0x080078FC`, `displace=6`) Caps Lock lock in Turbo Mode, and added `0x08014292`/`0x0801429A`/`0x080142B2` Turbo LED `memset`/`indicator`/`DMA memcpy` wrappers. Restored `0x08005C10`, `0x08002058`, `0x08014234`, `0x0801424A`. |
+| **Firmware Hook Handlers** | `firmwares/2304-v309/patch/handlers.c` | **DONE** | `handle_rt_eval(row, col)` with `is_pressed` gate and `0.05mm` `disarm_floor` hysteresis; `handle_press_hid_key` Caps Lock block + `handle_led_memset`/`handle_led_dma_copy` Turbo latching; `[standard_rt, turbo]`. |
 | **Hook Framework** | `patch/hook_framework.py` | **DONE** | Multi-toolchain support (`arm-none-eabi-*`, `llvm-*`, host binutils). |
 | **Firmware Build** | `firmwares/2304-v309/patch/Makefile` | **DONE** | Clang/LLD/LLVM fallback detection when `arm-none-eabi-gcc` is absent. |
-| **Firmware Patch** | `firmwares/2304-v309/fw_at32_patched.bin` | **DONE** | Rebuilt (`126,072` B, `1144` B flash / `29` B SRAM, 0 bootloader diffs), flashed cleanly via `ry-flash` (`12,401 Hz` / `12,545.7 Hz` in `bench`). Initial post-flash missed normal keypresses (Case B) were resolved by calibrating (`iot_driver calibrate --rest-only`). Known limitation: `is_pressed != 0` gating prevents releasing shallow taps that lift above `act` by `< rt_release` (Case A). |
+| **Firmware Patch** | `firmwares/2304-v309/fw_at32_patched.bin` | **DONE** | Rebuilt (`126,420` B, `1492` B flash / `30` B SRAM, 0 bootloader diffs), flashed cleanly via `ry-flash` (`12,502.2 Hz` / `79.99 µs` avg sweep in `bench` with Turbo ON). Case B resolved via `calibrate`. Known limitation: `is_pressed != 0` gating prevents releasing shallow taps that lift above `act` by `< rt_release` (Case A). |
 | **Driver Profile** | `iot_driver_linux/src/profile/types.rs` | **DONE** | Changed default deadzone from `0.3mm` to `0.0mm`. |
 | **Driver Trigger** | `iot_driver_linux/src/commands/triggers.rs` | **DONE** | Made `set-rt standard` automatically configure `0.00mm` bottom deadzone and display formatted depth values. |
 | **Device Library** | `iot_driver_linux/monsgeek-keyboard/src/lib.rs` | **DONE** | Guarded top deadzone transactions against stock unpatched v309 firmware corruption. |
