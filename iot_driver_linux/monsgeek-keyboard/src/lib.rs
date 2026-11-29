@@ -1676,7 +1676,7 @@ impl KeyboardInterface {
         Ok(())
     }
 
-    /// Read the current Turbo mode: `0` = off (normal scan + RGB), `1` = on (blackout), `2` = dim (Tachyon static).
+    /// Read the current Turbo mode: `0` = off (normal scan + RGB), `1` = on (blackout), `2` = dim (static 1/4 RGB).
     ///
     /// Turbo and priority scan are orthogonal: either, both, or neither may be
     /// active.

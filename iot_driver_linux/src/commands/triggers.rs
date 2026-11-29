@@ -935,7 +935,7 @@ pub fn rt_flavour(keyboard: &KeyboardInterface, mode: Option<&str>) -> CommandRe
 /// Get or set competitive Turbo Mode:
 /// - `off` (0): Stock matrix scanning rate with RGB animations and Caps Lock active.
 /// - `on`  (1): Zero-jitter blackout; LED DMA copies gated and Caps Lock suppressed.
-/// - `dim` (2): Tachyon-style low static brightness; LED DMA copies gated and Caps Lock suppressed.
+/// - `dim` (2): Static 1/4 brightness RGB; LED DMA copies gated and Caps Lock suppressed.
 ///
 /// Priority clusters (`fps`/`moba`/custom) are controlled separately via
 /// [`priority`]; turbo does not imply any scan cluster.
@@ -955,7 +955,7 @@ pub fn turbo(keyboard: &KeyboardInterface, mode: Option<&str>) -> CommandResult 
                 Ok(0) => println!("Turbo mode: off (normal scan rate + full RGB)"),
                 Ok(1) => println!("Turbo mode: on (blackout, Caps Lock locked, LED DMA gated)"),
                 Ok(2) => println!(
-                    "Turbo mode: dim (Tachyon static RGB, Caps Lock locked, LED DMA gated)"
+                    "Turbo mode: dim (static 1/4 RGB, Caps Lock locked, LED DMA gated)"
                 ),
                 Ok(other) => println!("Turbo mode: unknown ({other})"),
                 Err(e) => return Err(format!("Failed to read turbo mode: {e}").into()),
@@ -970,7 +970,7 @@ pub fn turbo(keyboard: &KeyboardInterface, mode: Option<&str>) -> CommandResult 
             let val = match m.to_lowercase().as_str() {
                 "0" | "off" | "disable" | "disabled" | "normal" => 0,
                 "1" | "on" | "turbo" | "enable" | "enabled" | "blackout" => 1,
-                "2" | "dim" | "tachyon" | "static" => 2,
+                "2" | "dim" | "static" => 2,
                 other => {
                     return Err(format!(
                         "unknown turbo mode {other:?} — use 'off' (0), 'on' (1), or 'dim' (2); priority clusters live under the 'priority' command"
@@ -1024,7 +1024,7 @@ pub fn turbo(keyboard: &KeyboardInterface, mode: Option<&str>) -> CommandResult 
                 match val {
                     0 => "off (normal scan rate + full RGB)",
                     1 => "on (blackout, Caps Lock locked, LED DMA gated)",
-                    2 => "dim (Tachyon static 1/4 RGB, Caps Lock locked, LED DMA gated)",
+                    2 => "dim (static 1/4 RGB, Caps Lock locked, LED DMA gated)",
                     _ => "unknown",
                 }
             );
@@ -1046,7 +1046,7 @@ pub fn benchmark(keyboard: &KeyboardInterface, duration_secs: f64) -> CommandRes
         "  Keyboard mode: {}",
         match turbo_state {
             1 => "Turbo ON (Blackout, Caps Lock Locked, LED DMA Gated)",
-            2 => "Turbo DIM (Tachyon Static, Caps Lock Locked, LED DMA Gated)",
+            2 => "Turbo DIM (Static 1/4 RGB, Caps Lock Locked, LED DMA Gated)",
             _ => "Turbo OFF (Stock scan rate, RGB Active)",
         }
     );

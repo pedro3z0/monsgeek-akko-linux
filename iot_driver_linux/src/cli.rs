@@ -245,7 +245,7 @@ pub enum Commands {
 
     /// Enable/disable Rapid Trigger or set sensitivity
     ///
-    /// "standard" writes a Wooting-style mapping: the release point is set to
+    /// "standard" writes a traditional RT mapping: the release point is set to
     /// actuation minus sensitivity, so the key fully un-arms before it can
     /// re-fire.
     #[command(visible_aliases = ["rapid-trigger", "rt"])]
@@ -276,10 +276,10 @@ pub enum Commands {
     /// Get or set competitive Turbo Mode:
     ///   "off" (0) - Standard scan rate with full RGB lighting and Caps Lock active
     ///   "on"  (1) - Zero-jitter loop: RGB blanked, LED DMA copies gated, Caps Lock locked
-    ///   "dim" (2) - Tachyon-style static 1/4 brightness RGB, LED DMA copies gated, Caps Lock locked
+    ///   "dim" (2) - Static 1/4 brightness RGB, LED DMA copies gated, Caps Lock locked
     /// Priority scan is a separate orthogonal control (see `priority`).
     /// With no argument it reads the current setting.
-    #[command(visible_aliases = ["turbomode", "turbo-mode", "tachyon"])]
+    #[command(visible_aliases = ["turbomode", "turbo-mode"])]
     Turbo {
         /// "off" | "on" | "dim" (omit to read)
         mode: Option<String>,

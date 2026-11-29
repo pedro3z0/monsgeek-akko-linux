@@ -770,7 +770,7 @@ impl App {
         );
     }
 
-    /// Set turbo mode (0 = off, 1 = on/blackout, 2 = dim/Tachyon static).
+    /// Set turbo mode (0 = off, 1 = on/blackout, 2 = dim/static 1/4 RGB).
     pub(in crate::tui) fn set_turbo_mode_tui(&mut self, val: u8) {
         let has_turbo = self
             .patch_info
@@ -794,7 +794,7 @@ impl App {
                 match val {
                     0 => "off (normal scan rate + full RGB)",
                     1 => "on (blackout, Caps Lock locked)",
-                    2 => "dim (Tachyon 1/4 RGB, Caps Lock locked)",
+                    2 => "dim (static 1/4 RGB, Caps Lock locked)",
                     _ => "?",
                 }
             );
@@ -1331,7 +1331,7 @@ pub(in crate::tui) fn render_device_info(f: &mut Frame, app: &mut App, area: Rec
                 ),
                 Some(0) => ("< OFF >".to_string(), Color::Green),
                 Some(1) => ("< ON (blackout + CapsLock lock) >".to_string(), Color::Red),
-                Some(2) => ("< DIM (tachyon + CapsLock lock) >".to_string(), Color::Yellow),
+                Some(2) => ("< DIM (1/4 RGB + CapsLock lock) >".to_string(), Color::Yellow),
                 Some(n) => (format!("< {n} >"), Color::DarkGray),
             };
             items.push((

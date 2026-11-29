@@ -59,6 +59,9 @@ static uint8_t g_rt_flavour;
 #define RT_ARMED_OFF        0x2B4u
 #define KEY_PRESSED_BITMAP  ((volatile uint8_t  *)0x20005E3Cu)
 
+typedef void (*fn_key_event_t)(uint8_t col, uint32_t row, uint32_t zero, uint32_t pressed);
+#define FN_KEY_EVENT        ((fn_key_event_t)0x08010A45u)   /* +1 = Thumb bit */
+
 /* Anti-chatter hysteresis below actuation when release >= actuation (0.05mm = 5 counts) */
 #define STD_RT_HYST_COUNTS  5u
 #define STD_RT_MIN_FLOOR    10u
@@ -96,14 +99,6 @@ int handle_rt_eval(uint32_t row, uint32_t col) {
         return 0;
     }
 
-    /* Never disarm while the key is still held down: require stock rt_release
-     * (or top reset floor) to release the key cleanly first. This prevents
-     * micro-noise at the actuation threshold from releasing & double-tapping. */
-    uint8_t is_pressed = (uint8_t)((KEY_PRESSED_BITMAP[col] >> row) & 1u);
-    if (is_pressed != 0u) {
-        return 0;
-    }
-
     uint32_t d   = *KEY_DEPTH_ADDR;
     uint32_t act = *KEY_ACT_ADDR;
     uint32_t rel = *KEY_REL_ADDR;
@@ -117,7 +112,14 @@ int handle_rt_eval(uint32_t row, uint32_t col) {
                            : STD_RT_MIN_FLOOR;
     }
 
+    /* Once travel rises above disarm_floor, immediately release the key if still
+     * active (fixing shallow taps whose lift < rt_release) and disarm RT. */
     if (d < disarm_floor) {
+        uint8_t is_pressed = (uint8_t)((KEY_PRESSED_BITMAP[col] >> row) & 1u);
+        if (is_pressed != 0u) {
+            KEY_PRESSED_BITMAP[col] &= (uint8_t)~(1u << row);
+            FN_KEY_EVENT((uint8_t)col, row, 0u, 0u);
+        }
         *rt_armed_ptr = 0u;
     }
 
@@ -127,7 +129,7 @@ int handle_rt_eval(uint32_t row, uint32_t col) {
 /* Turbo Mode state:
  *   0 = Normal (housekeeping, Caps Lock, and RGB tick active) [DEFAULT]
  *   1 = Turbo / Blackout (Caps Lock blocked, LED blanked 0xC0, DMA copy gated)
- *   2 = Turbo / Dim (Tachyon static low brightness, Caps Lock blocked, DMA copy gated)
+ *   2 = Turbo / Dim (static 1/4 brightness RGB, Caps Lock blocked, DMA copy gated)
  */
 static uint8_t g_turbo_mode;
 static uint8_t g_turbo_latch_frames;
@@ -356,7 +358,7 @@ int handle_vendor_cmd(void) {
             g_turbo_latch_frames = 4u;
             *LED_CONFIG_FLAGS |= LED_FLAG_DISABLE;
         } else if (g_turbo_mode == 2u) {
-            /* Tachyon-style static dim: allow host-configured low brightness RGB to
+            /* Static dim mode: allow host-configured 1/4 brightness RGB to
              * latch through DMA for 4 passes, then freeze copies/indicator/Caps Lock. */
             g_turbo_latch_frames = 4u;
             *LED_CONFIG_FLAGS &= ~LED_FLAG_DISABLE;

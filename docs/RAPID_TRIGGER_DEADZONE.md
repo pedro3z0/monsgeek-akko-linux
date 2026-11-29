@@ -69,14 +69,14 @@ flowchart TD
    - Hooks the real Mode 0 / Rapid Trigger per-key evaluator in application flash (replacing the earlier misidentified `0x08001FE8` bootloader address).
    - Preserves `r0-r3, r12, lr` (`row`, `col`) and always returns `0` to run stock `0x0800E26C` afterward.
    - In Standard RT mode (`g_rt_flavour == 0`, key mode `(mode & 0x87) == 0x80`):
-     - Reads `d` (`0x200047B8`), `act` (`0x200028C0`), `rel` (`0x200028C4`), `rt_armed` (`0x2000201C + col*12 + row*2 + 0x2B4`), and `is_pressed` (`0x20005E3C[col] >> row & 1`).
-     - Leaves `rt_armed` untouched while `is_pressed != 0`, and clears `rt_armed = 0` once released and `d < disarm_floor` (`rel` if `0 < rel < act`, else `act - 0.05mm` clamped `>= 0.10mm`).
+     - Reads `d` (`0x200047B8`), `act` (`0x200028C0`), `rel` (`0x200028C4`), `rt_armed` (`0x2000201C + col*12 + row*2 + 0x2B4`), and `KEY_PRESSED_BITMAP` (`0x20005E3C`).
+     - When `d < disarm_floor` (`rel` if `0 < rel < act`, else `act - 0.05mm` clamped `>= 0.10mm`), clears `KEY_PRESSED_BITMAP` and invokes `0x08010A44(col, row, 0, 0)` if still pressed, then sets `rt_armed = 0`.
    - In Continuous RT mode (`g_rt_flavour == 1`): Passes through untouched.
 
 2. **`vendor_dispatch` (`0x08011BF8`)**:
    - `0xE7`: `GET_PATCH_INFO` (Magic `0xCAFE`, version 1, capabilities `standard_rt | turbo`; `fast_scan` omitted).
    - `0x1F` / `0x9F`: `SET_RTMODE` / `GET_RTMODE` (0 = traditional/standard, 1 = continuous).
-   - `0x20` / `0xA0`: `SET_TURBO` / `GET_TURBO` (`0` = off, `1` = blackout via `0xC0`, `2` = Wooting Tachyon-style static `1/4` RGB with LED DMA copy gated).
+   - `0x20` / `0xA0`: `SET_TURBO` / `GET_TURBO` (`0` = off, `1` = blackout via `0xC0`, `2` = static `1/4` RGB with LED DMA copy gated).
    - `0x22` / `0xA2`: `SET_BENCH` / `GET_BENCH` (ARM Cortex-M4 DWT 144MHz hardware cycle profiler).
    - `0x65` / `0xE5` (sub-command `0xFB`): Safe Top Deadzone interception.
 
@@ -92,10 +92,10 @@ flowchart TD
 | Component | Target File | Status | Description |
 | :--- | :--- | :--- | :--- |
 | **Firmware Hooks Config** | `firmwares/2304-v309/patch/hooks.py` | **DONE** | Moved `rt_eval` to `0x0800E26C` (`mode="filter"`), added `press_hid_key` (`0x080078FC`, `displace=6`) Caps Lock lock in Turbo Mode, and added `0x08014292`/`0x0801429A`/`0x080142B2` Turbo LED `memset`/`indicator`/`DMA memcpy` wrappers. Restored `0x08005C10`, `0x08002058`, `0x08014234`, `0x0801424A`. |
-| **Firmware Hook Handlers** | `firmwares/2304-v309/patch/handlers.c` | **DONE** | `handle_rt_eval(row, col)` with `is_pressed` gate and `0.05mm` `disarm_floor` hysteresis; `handle_press_hid_key` Caps Lock block + `handle_led_memset`/`handle_led_dma_copy` Turbo latching for `on` (`1`) and `dim` (`2`); `[standard_rt, turbo]`. |
+| **Firmware Hook Handlers** | `firmwares/2304-v309/patch/handlers.c` | **DONE** | `handle_rt_eval(row, col)` releases via `0x08010A44` and disarms `rt_armed` below `disarm_floor` (`0.05mm` hysteresis); `handle_press_hid_key` Caps Lock block + `handle_led_memset`/`handle_led_dma_copy` Turbo latching for `on` (`1`) and `dim` (`2`); `[standard_rt, turbo]`. |
 | **Hook Framework** | `patch/hook_framework.py` | **DONE** | Multi-toolchain support (`arm-none-eabi-*`, `llvm-*`, host binutils). |
 | **Firmware Build** | `firmwares/2304-v309/patch/Makefile` | **DONE** | Clang/LLD/LLVM fallback detection when `arm-none-eabi-gcc` is absent. |
-| **Firmware Patch** | `firmwares/2304-v309/fw_at32_patched.bin` | **DONE** | Rebuilt (`126,454` B, `1,526` B flash / `30` B SRAM, 0 bootloader diffs), flashed cleanly via `ry-flash` (`12,509.8 Hz` / `79.94 µs` avg in `turbo dim`; `12,493.5 Hz` / `80.04 µs` avg in `turbo off`). Case B resolved via `calibrate`. Known limitation: `is_pressed != 0` gating prevents releasing shallow taps that lift above `act` by `< rt_release` (Case A). |
+| **Firmware Patch** | `firmwares/2304-v309/fw_at32_patched.bin` | **DONE** | Rebuilt (`0` bootloader diffs), flashed cleanly via `ry-flash` (`12,509.8 Hz` / `79.94 µs` avg in `turbo dim`; `12,493.5 Hz` / `80.04 µs` avg in `turbo off`). Case A (immediate release + disarm below `disarm_floor`) and Case B (`calibrate`) resolved. |
 | **Driver Profile** | `iot_driver_linux/src/profile/types.rs` | **DONE** | Changed default deadzone from `0.3mm` to `0.0mm`. |
 | **Driver Trigger & Turbo** | `iot_driver_linux/src/commands/triggers.rs`, `src/cli.rs`, `src/tui/tabs/device_info.rs`, `src/tui/mod.rs` | **DONE** | `set-rt standard` configures `0.00mm` bottom deadzone; `turbo off|on|dim` CLI & TUI support all 3 firmware Turbo states (`--no-default-features --features notify`). |
 | **Device Library** | `iot_driver_linux/monsgeek-keyboard/src/lib.rs` | **DONE** | Guarded top deadzone transactions against stock unpatched v309 firmware corruption; added `0..=2` Turbo mode validation. |

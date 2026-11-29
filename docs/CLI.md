@@ -311,7 +311,7 @@ iot_driver set-rt off                       # Disable Rapid Trigger
 iot_driver set-rt standard 1.5 0.4          # Standard RT: see below
 ```
 
-**`standard <actuation-mm> <sensitivity-mm>`** writes a Wooting-style mapping
+**`standard <actuation-mm> <sensitivity-mm>`** writes a traditional RT mapping
 for every key: the release point is set to *actuation − sensitivity* (1.50/0.40
 → release 1.10), so the key fully un-arms and needs a real return before it can
 re-fire. The vendor presets instead leave a much lower release point (1.50/0.50
@@ -344,7 +344,7 @@ silently drops is not used. Only keys that differ are touched, and the write
 is read back after the firmware's ~2 s commit settle, so the report is the
 table the board actually serves.
 
-For true Standard Rapid Trigger (Wooting-style), the keyboard can run the
+For true Standard Rapid Trigger (traditional bounded trigger zone), the keyboard can run the
 patched firmware (`firmwares/2304-v309/patch/`), which disarms RT whenever travel
 rises above actuation. See [docs/FUN60_PRO.md](FUN60_PRO.md) §6.
 
