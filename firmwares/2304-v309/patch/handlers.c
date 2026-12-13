@@ -472,6 +472,12 @@ int handle_rt_eval(uint32_t row, uint32_t col) {
     uint32_t d = *KEY_DEPTH_ADDR;
     uint32_t act = *KEY_ACT_ADDR;
 
+    /* Top deadzone in depth units (the ADC hook sees raw ADC counts, not
+     * depth). Below it the key reads as rest. */
+    if (d <= g_top_dz[idx]) {
+        d = 0u;
+    }
+
     /* True rest: forget the cycle. (Rest often reads a few counts above zero
      * because the very light Glare spring sits depressed under finger weight,
      * so this is deliberately only a floor, not the re-arm condition.) */
@@ -547,6 +553,10 @@ int handle_snaptap_eval(uint32_t row, uint32_t col) {
 
     uint32_t d = *KEY_DEPTH_ADDR;
     uint32_t act = *KEY_ACT_ADDR;
+    uint32_t key_idx = (col * 6u) + row;
+    if (d <= g_top_dz[key_idx]) {
+        d = 0u;
+    }
     uint32_t h = std_rt_hysteresis(act, *KEY_REL_ADDR, *KEY_RTL_ADDR);
     uint32_t disarm_floor = (act > h) ? (act - h) : 1u;
 
