@@ -1129,6 +1129,18 @@
 
         <div class="setting-row">
           <div>
+            <div class="slider-label">Top Deadzone (all keys)</div>
+            <div class="slider-desc">Ignores travel this close to rest. Raise it if shallow actuation (0.1–0.2 mm) fires on its own.</div>
+          </div>
+          <div class="slider-ctrl">
+            <input type="range" id="topDzRange" min="0" max="1" step="0.01" value="0" />
+            <input type="number" id="topDz" min="0" max="1" step="0.01" value="0" />
+            <span class="sub">mm</span>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div>
             <div class="slider-label">Swap WASD &amp; Arrow Keys</div>
             <div class="slider-desc">Hardware swap of W/A/S/D with arrows.</div>
           </div>
@@ -1462,6 +1474,7 @@ linkRangeAndNumber("kBdzRange", "kBdz");
 linkRangeAndNumber("kRtPressRange", "kRtPress");
 linkRangeAndNumber("kRtLiftRange", "kRtLift");
 linkRangeAndNumber("kRelRange", "kRel");
+linkRangeAndNumber("topDzRange", "topDz");
 linkRangeAndNumber("gpDeadzoneRange", "gpDeadzone");
 linkRangeAndNumber("gpCurveRange", "gpCurve");
 linkRangeAndNumber("gpCurveMixRange", "gpCurveMix");
@@ -1609,6 +1622,8 @@ function renderStatus(snap) {
   document.getElementById("rtStabSel").value = String(snap.options.rt_stability);
   document.getElementById("antiMistouchChk").checked = !!snap.options.anti_mistouch;
   document.getElementById("wasdSwapChk").checked = !!snap.options.wasd_swap;
+  document.getElementById("topDz").value = Number(snap.top_deadzone_mm ?? 0).toFixed(2);
+  document.getElementById("topDzRange").value = snap.top_deadzone_mm ?? 0;
   if (snap.led) {
     const modeEl = document.getElementById("ledModeSel");
     if ([...modeEl.options].some(o => Number(o.value) === snap.led.mode)) {
@@ -3137,6 +3152,9 @@ document.getElementById("saveOptsBtn").onclick = async () => {
       s.options.anti_mistouch = r.anti_mistouch;
       s.options.wasd_swap = r.wasd_swap;
     });
+    const dz = Number(document.getElementById("topDz").value) || 0;
+    const r2 = await api("/api/top-deadzone", "POST", { mm: dz });
+    patchSnap(s => { s.top_deadzone_mm = r2.mm; });
     toast("Settings saved");
   } catch (err) { toast(err.message, true); }
   finally { state.mutating = false; }

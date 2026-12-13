@@ -239,6 +239,13 @@ pub fn build_plan(
     precision: Precision,
 ) -> Result<ImportPlan, String> {
     let data = doc.get("data").unwrap_or(doc);
+    // Position-based data uses the 60HE layout table, so it is only safe for
+    // profiles from that model.
+    let is_60he = data
+        .get("target")
+        .and_then(|t| t.get("device"))
+        .and_then(Value::as_u64)
+        == Some(9);
     let remap = data
         .get("remap")
         .and_then(|layers| layers.get(0))
@@ -273,6 +280,15 @@ pub fn build_plan(
         .and_then(Value::as_f64)
         .unwrap_or(0.15) as f32;
     let sensitivity = round2(sensitivity.clamp(0.05, 0.50));
+    // Current per-key values: used to derive release and to avoid rewriting
+    // keys that already match the profile.
+    let current = kb.get_all_triggers().ok();
+    let current_actuation = |index: u8| -> Option<f32> {
+        current
+            .as_ref()
+            .and_then(|all| all.press_travel.get(index as usize))
+            .map(|&raw| TravelDepth::from_raw(raw).to_mm(precision))
+    };
     let mut keys: BTreeMap<u8, ImportKey> = BTreeMap::new();
     let mut skipped_positions = 0usize;
     let ensure = |keys: &mut BTreeMap<u8, ImportKey>, index: u8, kb: &KeyboardInterface| {
@@ -303,22 +319,40 @@ pub fn build_plan(
         }
     }
 
+    // Wooting stores one global actuation for every key without a custom
+    // value; importing it keeps the rest of the board at the profile's feel.
+    let mut global_actuation = None;
+    if is_60he
+        && let Some(point) = analog.and_then(|a| a.get("actPoint")).and_then(Value::as_f64)
+    {
+        let target = round2((point as f32).clamp(0.10, max_travel));
+        let mut added = 0usize;
+        for &(_, _, name) in WOOTING_POSITIONS {
+            let Some(index) = kb.matrix_key_index(name) else {
+                continue;
+            };
+            if keys.contains_key(&index) {
+                continue;
+            }
+            if current_actuation(index).is_some_and(|v| (v - target).abs() < 0.005) {
+                continue;
+            }
+            ensure(&mut keys, index, kb);
+            if let Some(key) = keys.get_mut(&index) {
+                key.actuation_mm = Some(target);
+                added += 1;
+            }
+        }
+        if added > 0 {
+            global_actuation = Some(target);
+        }
+    }
+
     let mut per_key_rt_seen = false;
     // Release is the RT hysteresis floor in this firmware: the band is
     // actuation - release. Wooting has no release field, so it is derived from
     // the imported actuation and the RT sensitivity instead of left at the
     // board default (which is above actuation and therefore ignored).
-    let current = if rapid_trigger_enabled {
-        kb.get_all_triggers().ok()
-    } else {
-        None
-    };
-    let current_actuation = |index: u8| -> Option<f32> {
-        current
-            .as_ref()
-            .and_then(|all| all.press_travel.get(index as usize))
-            .map(|&raw| TravelDepth::from_raw(raw).to_mm(precision))
-    };
     if let Some(list) = analog
         .and_then(|a| a.get("perKeyRapidTrigger"))
         .and_then(Value::as_array)
@@ -354,13 +388,6 @@ pub fn build_plan(
 
     // Key remap: only entries that differ from this board's factory keycode,
     // so importing a profile does not rewrite keys it left alone.
-    // The position table is the 60HE layout; other Wooting models use
-    // different coordinates, so position-based data is only imported for it.
-    let is_60he = data
-        .get("target")
-        .and_then(|t| t.get("device"))
-        .and_then(Value::as_u64)
-        == Some(9);
     let mut remap_out = Vec::new();
     let mut remap_seen = std::collections::BTreeSet::new();
     let mut remap_unknown_default = 0usize;
@@ -475,6 +502,11 @@ pub fn build_plan(
     if remap_unknown_default > 0 {
         notes.push(format!(
             "{remap_unknown_default} remap position(s) skipped: this board's factory keycode is unknown."
+        ));
+    }
+    if let Some(point) = global_actuation {
+        notes.push(format!(
+            "Global Wooting actuation {point:.2} mm applied to keys without a custom value."
         ));
     }
     if !is_60he {

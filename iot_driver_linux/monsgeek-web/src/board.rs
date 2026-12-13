@@ -185,6 +185,8 @@ pub struct StatusSnapshot {
     pub priority_cols: Vec<u8>,
     pub patch: Option<PatchSnapshot>,
     pub options: OptionsSnapshot,
+    /// Global top deadzone: travel this close to rest is ignored.
+    pub top_deadzone_mm: f32,
     pub keys: Vec<KeySnapshot>,
     /// Actuation ceiling for this board (3.4 mm on the FUN60 Pro).
     pub max_travel_mm: f32,
@@ -897,6 +899,10 @@ pub fn read_snapshot(ctx: &BoardContext) -> Result<StatusSnapshot, KeyboardError
         priority_keys,
         priority_cols,
         max_travel_mm: ctx.max_travel_mm,
+        top_deadzone_mm: TravelDepth::from_raw(
+            all.top_deadzone.iter().copied().max().unwrap_or(0),
+        )
+        .to_mm(prec),
         patch: patch.map(|p| {
             let standard_rt = p.capabilities & (1 << 7) != 0;
             let turbo = p.has_turbo();
@@ -1303,6 +1309,14 @@ pub fn apply_modtap(
             .map_err(|e| e.to_string())?;
     }
     Ok(applied)
+}
+
+pub fn apply_top_deadzone(ctx: &BoardContext, mm: f32) -> Result<f32, String> {
+    let mm = mm.clamp(0.0, ctx.max_travel_mm);
+    ctx.kb
+        .set_top_deadzone_all(TravelDepth::from_mm(mm, ctx.precision))
+        .map_err(|e| e.to_string())?;
+    Ok(mm)
 }
 
 pub fn apply_rate(ctx: &BoardContext, hz: u16) -> Result<(), String> {
