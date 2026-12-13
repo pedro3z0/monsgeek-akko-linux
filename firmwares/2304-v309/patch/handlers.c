@@ -679,6 +679,9 @@ static void stuck_key_watchdog(void) {
                 KEY_PRESSED_BITMAP[col] &= (uint8_t)~(1u << row);
                 FN_KEY_EVENT((uint8_t)col, row, 0u, 0u);
                 *(volatile uint16_t *)(0x2000201Cu + (col * 12u) + (row * 2u) + 0x2B4u) = 0u;
+                /* Same latch the SnapTap hook uses (partner bookkeeping):
+                 * leaving it set would block the partner from re-engaging. */
+                *(volatile uint8_t *)(0x2000101Cu + idx + 0x14ACu) = 0u;
                 g_rt_state[idx] = 0u;
                 g_stuck_count[idx] = 0u;
             }
