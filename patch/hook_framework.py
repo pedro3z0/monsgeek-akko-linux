@@ -907,7 +907,9 @@ class PatchProject:
                 continue
             if addr_s >= 0x20000000:
                 sram_sections[name] = size_s
-            elif addr_s >= engine.patch_zone_start:
+            elif engine.patch_zone_start <= addr_s <= engine.patch_zone_end:
+                # Extra code regions beyond the main patch zone (e.g. .text2)
+                # are reported separately, not against this zone's budget.
                 flash_sections[name] = size_s
 
         flash_total = sum(flash_sections.values())

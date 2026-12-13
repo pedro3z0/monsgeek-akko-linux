@@ -65,25 +65,35 @@ flowchart TD
 
 ### Hook Points (Corrected & Noise-Hardened Build)
 
-1. **`rt_eval` (`0x0800E26C`, `mode="filter"`)**:
-   - Hooks the real Mode 0 / Rapid Trigger per-key evaluator in application flash (replacing the earlier misidentified `0x08001FE8` bootloader address).
-   - Preserves `r0-r3, r12, lr` (`row`, `col`) and always returns `0` to run stock `0x0800E26C` afterward.
-   - In Standard RT mode (`g_rt_flavour == 0`, key mode `(mode & 0x87) == 0x80`):
+1. **`rt_eval` (`0x0800E26C`, `mode="filter"`) & `snaptap_eval` (`0x0800F1BC`, `mode="filter"`)**:
+   - Hooks both Mode 0 (`rt_eval`) and Mode 7 (`snaptap_eval`, with partner-key restoration `[0x4AC/0x5A8/0x52A/0x14AC]`) in application flash.
+   - Preserves `r0-r3, r12, lr` (`row`, `col`) and always returns `0` to run stock evaluation afterward.
+   - In Standard RT mode (`g_rt_flavour == 0`, key mode `(mode & 0x87) == 0x80` or `0x87`):
      - Reads `d` (`0x200047B8`), `act` (`0x200028C0`), `rel` (`0x200028C4`), `rt_armed` (`0x2000201C + col*12 + row*2 + 0x2B4`), and `KEY_PRESSED_BITMAP` (`0x20005E3C`).
-     - When `d < disarm_floor` (`rel` if `0 < rel < act`, else `act - 0.05mm` clamped `>= 0.10mm`), clears `KEY_PRESSED_BITMAP` and invokes `0x08010A44(col, row, 0, 0)` if still pressed, then sets `rt_armed = 0`.
+     - When `d < disarm_floor` (`rel` if `0 < rel < act`, else `act - 0.05mm` clamped `>= 0.10mm`), clears `KEY_PRESSED_BITMAP`, invokes `0x08010A44(col, row, 0, 0)` if still pressed (restoring any silent held SnapTap partner for `0x87`), then sets `rt_armed = 0`.
    - In Continuous RT mode (`g_rt_flavour == 1`): Passes through untouched.
 
 2. **`vendor_dispatch` (`0x08011BF8`)**:
-   - `0xE7`: `GET_PATCH_INFO` (Magic `0xCAFE`, version 1, capabilities `standard_rt | turbo`; `fast_scan` omitted).
+   - `0xE7`: `GET_PATCH_INFO` (Magic `0xCAFE`, version 1, capabilities `standard_rt | turbo | priority_scan | cal_latch`, i.e. `0x0E80`; `fast_scan` omitted).
    - `0x1F` / `0x9F`: `SET_RTMODE` / `GET_RTMODE` (0 = traditional/standard, 1 = continuous).
    - `0x20` / `0xA0`: `SET_TURBO` / `GET_TURBO` (`0` = off, `1` = blackout via `0xC0`, `2` = static `1/4` RGB with LED DMA copy gated).
+   - `0x21` / `0xA1`: `SET_PRIORITY_MASK` / `GET_PRIORITY_MASK` (mode byte + 8-byte LE key list or 64-bit mask, persisted to patch NVS).
    - `0x22` / `0xA2`: `SET_BENCH` / `GET_BENCH` (ARM Cortex-M4 DWT 144MHz hardware cycle profiler).
+   - `0x1E`: `SET_MAGNETISM_MAX_CAL` — passthrough to stock, but resets the calibration latch when the sweep starts.
+   - `0xA3`: `GET_CAL_LATCH` - paged latched max-travel table (32 keys/page, 64 bytes at `cmd_buf[2]`), added so a progress meter survives key release; stock `0xFE` semantics stay untouched for the vendor app.
+   - `0xA4`: `GET_RAW_ADC` - newest 8 raw ADC ring samples for one key (`[col, row]` -> 8 LE u16). Read-only diagnostic for noise/baseline work, exposed by `monsgeek-web raw-adc <key> --repeat N`.
    - `0x65` / `0xE5` (sub-command `0xFB`): Safe Top Deadzone interception.
 
 3. **`matrix_scan` (`0x08005774`), `press_hid_key` (`0x080078FC`), & Binary Patches (`hooks.py`)**:
+   - `0x08005C94..0x08005CA1` (`handle_adc_filter`): Replaces stock 8-sample boxcar + fixed 2-EMA (`0x08005C94..0x08005E28`, `~5.1 ms` group delay) with an adaptive 4-sample trimmed-mean (drops min and max of the 4 newest samples, averaging the middle 2 to reject isolated 1-sample MUX/EMI spikes) + three-speed EMA (`1/8` IIR for `|delta| <= 4` counts, `1/2` EMA for `4 < |delta| <= 12`, `3/4` EMA for larger edges), cutting fast press/release edge lag while preserving steady-state stability.
+   - `0x0800DF10` / `0x0800DF22` / `0x0800DF5A` (`0x14 -> 0x0A`): Lowers the depth-evaluation entry/exit gate and `0x1B` depth telemetry threshold from `0.20mm` to `0.10mm` to match `rt_eval`'s `0.10mm` (`0x0A`) floor while keeping `0.00–0.09mm` rest jitter clamped to `0`.
+   - `0x0800DFC0` (`0x1E -> 0x08`): Restricts dynamic rest-baseline re-zeroing (`[r4, #0x3E0]`) to true mechanical rest `<= 0.08mm` instead of `0.30mm`, preventing baseline creep while feathering a finger at `0.10–0.30mm`.
+   - `0x0800E7A0..0x0800E7A7` (`nop` x4): Honors `--anti-mistouch false` consistently across multi-key holds (`>= 2` keys past `0.30mm`) instead of silently overriding actuation/RT floors.
+   - `0x08010F34` / `0x0801255A` (`0x0A -> 0x04`): Lowers `rt_stability == 0` direction-reversal hold floor from `0.10mm` to `0.04mm` (above the resting jitter floor, without stalling micro-lifts across reversals).
    - `0x080078FC` (`press_hid_key`, `mode="filter"`, `displace=6`): Suppresses new Caps Lock (`HID 0x39`) key presses while `g_turbo_mode != 0`, while allowing releases (`0x08007840`) to clear cleanly.
    - `0x08014292` / `0x0801429A` / `0x080142B2`: Wraps LED `memset` (`handle_led_memset`), indicator overlay (`handle_indicator_led`), and `1,464B` DMA copy (`handle_led_dma_copy`) during Turbo Mode after latching 4 frames.
-   - **Restored to stock (removed from `hooks.py`):** `0x08005C10` (stock 8-sample boxcar + 2-sample EMA ADC filter restored to eliminate raw ADC noise / double-tapping), `0x08002058` (was inside RY bootloader), `0x08014234` (USB `cmp r0, #6` configured check), and `0x0801424A` (periodic loop).
+   - **Restored to stock (removed from `hooks.py`):** raw 1-sample bypass (`0x08005C10` NOP), `0x08002058` (inside RY bootloader), `0x08014234` (USB `cmp r0, #6` configured check), and `0x0801424A` (periodic loop).
+   - **Section budget:** the added code lives in stock-flash holes, so cold handlers were moved out of `.text` to make room for the calibration latch — LED effect/memset into `.cold_adc`/`.dead_exit`, indicator overlay and `put_le32` into a new `.dead2` (`0x08005784`, 108 B). `hooks.py` validates every section's size before splicing.
 
 ---
 
@@ -100,6 +110,10 @@ flowchart TD
 | **Driver Trigger & Turbo** | `iot_driver_linux/src/commands/triggers.rs`, `src/cli.rs`, `src/tui/tabs/device_info.rs`, `src/tui/mod.rs` | **DONE** | `set-rt standard` configures `0.00mm` bottom deadzone; `turbo off|on|dim` CLI & TUI support all 3 firmware Turbo states (`--no-default-features --features notify`). |
 | **Device Library** | `iot_driver_linux/monsgeek-keyboard/src/lib.rs` | **DONE** | Guarded top deadzone transactions against stock unpatched v309 firmware corruption; added `0..=2` Turbo mode validation. |
 | **Device Database**| `data/devices.json` | **DONE** | Updated default deadzone from `0.3` to `0.0` across 36 magnetic keyboard entries. |
+| **Calibration Latch (firmware)** | `firmwares/2304-v309/patch/handlers.c`, `hooks.py`, `patch.ld`, `Makefile` | **FLASHED** | `0x1E` resets a mirror of the stock progress table (`0x200020D8`) and samples it on every scan exit while max-cal is active; `0xA3` serves the latched peaks (32 keys/page) so released keys keep their achieved travel. Capability bit 11 `cal_latch`. Cold handlers moved to `.cold_adc`/`.dead_exit`/`.dead2` for space. `hooks.py validate` passes; flashed 2026-12-12 via `ry-flash` and the device now reports `caps=0x0E80`. A live max sweep with the latch is still to be validated on hardware. |
+| **Calibration Latch (driver)** | `iot_driver_linux/monsgeek-keyboard/src/lib.rs`, `monsgeek-web/src/board.rs` | **DONE** | `get_cal_latch_progress(page)`, `PatchInfo::has_cal_latch()`, `CMD 0xA3`; the web poller uses the latch when present and falls back to stock `0xFE` otherwise. Completion stays a host heuristic (`CAL_DONE_DEPTH_RAW = 300` / 3.00 mm). |
+| **Web UI** | `iot_driver_linux/monsgeek-web/src/ui.html`, `server.rs` | **DONE** | Monochrome redesign, per-key calibration matrix with peak fill, optimistic setting apply + deferred reconcile read (no more 2 s save-then-freeze), auto multi-select with Select All/Deselect All, scoped priority picker, phantom SnapTap validation, and a `[write]` audit log for persistent changes. |
+| **ADC filter synthetic study** | `scripts/adc_filter_sim.py` | **FLASHED** | Models the filter as a pure function of the per-sweep sample stream. Keeping the 4-sample trimmed mean but raising the rest-state EMA from `1/4` to `1/8` cut synthetic threshold crossings from ~113 to ~4 at σ=2 ADC counts and from ~206 to ~29 at σ=3, while depth-at-0.80mm-crossing for slow/mid/fast presses (86/98/111 counts) and single-spike rejection (0 overshoot) were unchanged. `1/16` and a wider rest band add little. Flashed 2026-12-12; a physical single-key chatter test is still pending. |
 | **Documentation**  | `docs/RECOVERY.md`, `docs/FUN60_PRO.md`, `docs/RAPID_TRIGGER_DEADZONE.md` | **DONE** | Documented PCB `BOOT1`↔`J1` Pin 1 (`3.3V`) Artery DFU recovery, corrected hook analysis, noise-hardening changes, and open missed-input report. |
 
 ---
@@ -125,3 +139,26 @@ iot_driver rt-flavour continuous
 iot_driver bench
 ```
 Verified on hardware (`MONSMOD v1 [standard_rt, turbo]`): `12,401.0 Hz` effective scan rate (`80.64 µs` average sweep period).
+
+---
+
+## 6. Engine state (December 2026)
+
+- **Three RT flavours** via `0x1F`/`0x9F`:
+  - `0` bounded (default): `IDLE → PRESSED → HELD`. Release when travel leaves
+    the actuation band (`act − hyst`), then keep RT disarmed until a real
+    re-press past actuation. Hysteresis is the configured sensitivity clamped
+    to 0.05–0.50 mm.
+  - `1` continuous: stock CRT, unchanged.
+  - `2` relative: tracks the last peak while pressed (release at
+    `peak − sensitivity`) and the last valley after release, with a Schmitt
+    re-arm requiring a return to the previous peak. This avoids the
+    release/re-fire oscillation a plain "re-arm at actuation" produced while a
+    key was held.
+- **Second code region**: large/cold handlers can live at `0x08020000`
+  (`.text2`), inside the app region the bootloader erases and before config at
+  `0x08028000`. This removed the 4 KB patch-hole ceiling.
+- **ADC filter tier** follows accumulated movement: slow deliberate presses
+  reach the faster EMA tiers instead of being smoothed as noise.
+- **NVS writes are deferred** to an idle pass, removing the flash-erase input
+  stall when changing Turbo / RT flavour / Priority Scan.

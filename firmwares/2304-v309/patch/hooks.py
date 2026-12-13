@@ -55,18 +55,145 @@ HOOKS = [
         displace=4,              # stmdb sp!,{r4-r10,fp,ip,lr} — 4-byte Thumb2, safe
     ),
     Hook(
-        name="press_hid_key",
-        target=0x080078FC,       # press_hid_key(uint8_t keycode)
-        handler="handle_press_hid_key",
+        name="snaptap_eval",
+        target=0x0800F1BC,       # mode 7 / SnapTap+RT per-key evaluation
+        handler="handle_snaptap_eval",
         mode="filter",
-        displace=6,              # push {r4} (2B) + sub.w r2, r0, #0xe0 (4B) — 6 bytes, safe
+        displace=4,              # push.w {r4-fp, lr} — 4-byte Thumb2, safe
     ),
 ]
 
 BINARY_PATCHES = [
-    # NOTE: Keep stock 0x08005C10 (8-sample boxcar + 2-sample EMA ADC filter),
-    # stock 0x08014234 (USB configured state check), and stock 0x0801424A (periodic loop)
-    # intact for noise immunity, stability, and zero double-tapping.
+    # Skip stock active6 held-key re-scan (0x08005784..0x080057F0 -> 0x080057F2):
+    # stock active6 locks slot0 on the last touched key (~18us wasted even at idle),
+    # stalls +18us per held key, and runs stock 8-boxcar over our 4-sample trimmed-mean filter.
+    BinaryPatch(
+        0x08005782,
+        b'\x06\x28',          # cmp r0, #6
+        b'\x36\xe0',          # b #0x080057F2
+        "matrix_scan: bypass stock active6 8-boxcar rescan loop",
+    ),
+    # Replace stock bitbanged entry column shift register (up to 48 BL calls) with direct GPIO writes:
+    BinaryPatch(
+        0x080057F2,
+        b'\x94\xf8\x09\x89',  # ldrb.w r8, [r4, #0x909]
+        b'',                   # replaced by BL to handle_entry_shift
+        "matrix_scan entry: direct AHB1 GPIO column shift + row mux reset",
+        bl_symbol="handle_entry_shift",
+    ),
+    BinaryPatch(
+        0x080057F6,
+        b'\xdf\xf8\x80\x93\x10\x21',  # ldr.w sb,[pc,#0x380]; movs r1,#0x10
+        b'\xdf\xf8\x84\x73\x30\xe0',  # ldr.w r7,[pc,#0x384] (=GPIOC); b #0x0800585E (delay_us(5))
+        "matrix_scan entry: restore GPIOC r7 and branch to delay_us(5)",
+    ),
+    # Replace stock 0x08005C94..0x08005E28 8-sample boxcar+EMA with adaptive 4-sample trimmed-mean+EMA:
+    BinaryPatch(
+        0x08005884,
+        b'\x94\xf8\x08\x09',  # ldrb.w r0, [r4, #0x908]
+        b'',                   # replaced by BL to handle_row_gate
+        "matrix_scan row gate: skip disabled or non-priority rows & load per-key ring cbc",
+        bl_symbol="handle_row_gate",
+    ),
+    BinaryPatch(
+        0x08005888,
+        b'\x94\xf8\x09\x19\x28\x44\x01\xeb',  # 8B original instructions
+        b'\x00\x28\x40\xf0\x95\x85\x06\xe0',  # cmp r0,#0; bne.w 0x080063b8; b.n 0x0800589e
+        "matrix_scan row gate: skip row if r0 != 0 else continue row scan",
+    ),
+    BinaryPatch(
+        0x08005C94,
+        b'\x94\xf8\x08\x19',  # ldrb.w r1, [r4, #0x908]
+        b'\x94\xf8\x09\x09',  # ldrb.w r0, [r4, #0x909]  (arg0 = col)
+        "matrix_scan ADC filter callout arg0 (col)",
+    ),
+    BinaryPatch(
+        0x08005C98,
+        b'\x05\xeb\x40\x10',  # add.w r0, r5, r0, lsl #5
+        b'\x94\xf8\x08\x19',  # ldrb.w r1, [r4, #0x908]  (arg1 = row)
+        "matrix_scan ADC filter callout arg1 (row)",
+    ),
+    BinaryPatch(
+        0x08005C9C,
+        b'\x00\xeb\x01\x10',  # add.w r0, r0, r1, lsl #4
+        b'',                   # replaced by BL to handle_adc_filter in patch zone
+        "matrix_scan: call adaptive 4-sample trimmed-mean + dual-EMA ADC filter",
+        bl_symbol="handle_adc_filter",
+    ),
+    BinaryPatch(
+        0x08005CA0,
+        b'\x00\xf5',          # first 2B of add.w r0, r0, #0x1000
+        b'\xf0\xe7',          # b #0x08005C84 (proceed to key_analog_depth_calc)
+        "matrix_scan ADC filter callout return to depth_calc",
+    ),
+    # Replace matrix_scan exit / shift-out / next_col scheduler with direct GPIO flush
+    # and interleaved Priority Scan scheduler (per-col ring counter + ghost-free 14-col flush):
+    BinaryPatch(
+        0x080063CC,
+        b'\x94\xf8\x09\x09',  # ldrb.w r0, [r4, #0x909]
+        b'',                   # replaced by BL to handle_matrix_scan_exit
+        "matrix_scan exit: direct GPIO flush + Priority Scan scheduler",
+        bl_symbol="handle_matrix_scan_exit",
+    ),
+    BinaryPatch(
+        0x080063D0,
+        b'\x40\x1c',          # adds r0, r0, #1
+        b'\x5b\xe0',          # b.n #0x0800648A (pop + b.w 0x0800FB40)
+        "matrix_scan exit: jump to pop/post_scan",
+    ),
+    # Align depth_calc evaluation & 0x1B report gate with the 0.10mm (0x0A) RT floor:
+    BinaryPatch(
+        0x0800DF10,
+        b'\x14\x2a',          # cmp r2, #0x14 (0.20mm)
+        b'\x0a\x2a',          # cmp r2, #0x0a (0.10mm)
+        "depth_calc: lower key_eval_dispatch entry gate from 0.20mm to 0.10mm",
+    ),
+    BinaryPatch(
+        0x0800DF22,
+        b'\x14\x28',          # cmp r0, #0x14 (0.20mm)
+        b'\x0a\x28',          # cmp r0, #0x0a (0.10mm)
+        "depth_calc: lower key_eval_dispatch release-to-0 gate from 0.20mm to 0.10mm",
+    ),
+    BinaryPatch(
+        0x0800DF5A,
+        b'\x14\x29',          # cmp r1, #0x14 (0.20mm)
+        b'\x0a\x29',          # cmp r1, #0x0a (0.10mm)
+        "depth_calc: lower 0x1B depth telemetry active threshold from 0.20mm to 0.10mm",
+    ),
+    # Prevent mid-feather rest-baseline shifts when hovering at 0.10-0.30mm:
+    BinaryPatch(
+        0x0800DFC0,
+        b'\x1e\x29',          # cmp r1, #0x1e (0.30mm)
+        b'\x08\x29',          # cmp r1, #0x08 (0.08mm)
+        "depth_calc: restrict dynamic rest re-zeroing to true rest <= 0.08mm",
+    ),
+    # Honor user anti_mistouch=off consistently during multi-key strafes/holds:
+    BinaryPatch(
+        0x0800E7A0,
+        b'\x04\xbf\xb4\xf8\x24\x17\x00\x29',  # itt eq; ldrheq.w r1,[r4,#0x724]; cmpeq r1,#0
+        b'\x00\xbf\x00\xbf\x00\xbf\x00\xbf',  # 4x nop (keep user anti_mistouch gate only)
+        "key_eval_dispatch: do not silently clamp act/rt on multi-key hold when anti_mistouch is off",
+    ),
+    # Reduce hidden direction-reversal hold floor when rt_stability == 0 (0.10mm -> 0.04mm):
+    BinaryPatch(
+        0x08010F34,
+        b'\x0a\x21',          # movs r1, #0x0a (0.10mm)
+        b'\x04\x21',          # movs r1, #0x04 (0.04mm)
+        "KBOPTION init: lower rt_stability==0 reversal hold floor from 0.10mm to 0.04mm",
+    ),
+    BinaryPatch(
+        0x0801255A,
+        b'\x0a\x22',          # movs r2, #0x0a (0.10mm)
+        b'\x04\x22',          # movs r2, #0x04 (0.04mm)
+        "KBOPTION apply: lower rt_stability==0 reversal hold floor from 0.10mm to 0.04mm",
+    ),
+    BinaryPatch(
+        0x08014242,
+        b'\xf3\xf7\xbd\xfe',  # bl 0x8007fc0 (RGB animation effect tick)
+        b'',                   # replaced by BL to handle_led_effect in patch zone
+        "Main loop: skip RGB effect calculation once latched in Turbo mode (off/dim)",
+        bl_symbol="handle_led_effect",
+    ),
     BinaryPatch(
         0x08014292,
         b'\xf1\xf7\xe8\xf9',  # bl 0x8005666 (__aeabi_memset on led_buf)
@@ -106,8 +233,8 @@ project = PatchProject(
     build_dir=SCRIPT_DIR,
     engine_kwargs=dict(
         file_base=0x08000000,          # fw_at32.bin starts at flash 0x08000000
-        patch_zone_start=0x0801e800,   # first free 2KB sector after code
-        patch_zone_end=0x0801ffff,     # 6KB patch budget
+        patch_zone_start=0x0801e700,   # free tail after 0x0801e6fc + 4KB sector before NVS
+        patch_zone_end=0x0801f7ff,     # 4352B code budget (0x0801F800-0x0801FFFF reserved for NVS)
     ),
     flash_size=256 * 1024,    # AT32F405RCT7: 256KB flash
     sram_size=96 * 1024,      # 96KB SRAM (0x20000000-0x20017FFF)
@@ -115,3 +242,31 @@ project = PatchProject(
 
 if __name__ == '__main__':
     project.main()
+    if len(sys.argv) >= 2 and sys.argv[1] == "patch":
+        fw_path = SCRIPT_DIR / ".." / "fw_at32_patched.bin"
+        data = bytearray(fw_path.read_bytes())
+        changed = False
+        for fname, addr, limit, label in [
+            ("cold_adc.bin", 0x08005CA4, 388, "Cold section"),
+            ("dead_exit.bin", 0x080063D4, 180, "Dead-exit section"),
+            ("dead2.bin", 0x08005784, 108, "Dead2 section"),
+            # 32KB erased gap before config at 0x08028000 (see patch.ld).
+            ("text2.bin", 0x08020000, 32768, "Text2 section"),
+        ]:
+            p = SCRIPT_DIR / fname
+            if p.exists():
+                b = p.read_bytes()
+                if len(b) > limit:
+                    raise SystemExit(f"{fname} overflow: {len(b)} > {limit}")
+                if len(b) > 0:
+                    off = addr - 0x08000000
+                    # A slice assignment past the end is clamped to the end by
+                    # Python, which would append the section instead of placing
+                    # it. Pad erased flash (0xFF) up to the offset explicitly.
+                    if len(data) < off:
+                        data.extend(b'\xff' * (off - len(data)))
+                    data[off:off + len(b)] = b
+                    changed = True
+                    print(f"  {label}: {len(b)} / {limit} bytes at 0x{addr:08X}")
+        if changed:
+            fw_path.write_bytes(data)

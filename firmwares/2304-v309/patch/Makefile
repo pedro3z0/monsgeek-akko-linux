@@ -1,5 +1,9 @@
 HAVE_ARM_GCC := $(shell which arm-none-eabi-gcc 2>/dev/null)
 
+# Windows has no `python3` shim; prefer it where it exists and fall back to
+# `python`. Override on the command line if neither resolves (e.g. `py -3`).
+PYTHON ?= $(shell command -v python3 >/dev/null 2>&1 && echo python3 || echo python)
+
 ifeq ($(HAVE_ARM_GCC),)
 CC      := clang --target=thumbv7em-none-eabi
 AS      := clang --target=thumbv7em-none-eabi
@@ -34,7 +38,7 @@ all: hook.bin
 
 # Generate stubs from hook definitions
 hooks_gen.S: hooks.py $(SHARED)/hook_framework.py $(FIRMWARE)
-	python3 hooks.py generate
+	$(PYTHON) hooks.py generate
 
 %.o: %.S
 	$(AS) $(ASFLAGS) -c $< -o $@
@@ -47,17 +51,21 @@ hook.elf: $(HOOK_OBJS) $(LDSCRIPT)
 	$(LD) -T $(LDSCRIPT) $(HOOK_OBJS) -o $@
 
 hook.bin: hook.elf
-	$(OBJCOPY) -O binary $< $@
+	$(OBJCOPY) -O binary --only-section=.text --only-section=.rodata $< $@
+	$(OBJCOPY) -O binary --only-section=.cold_adc $< cold_adc.bin
+	$(OBJCOPY) -O binary --only-section=.dead_exit $< dead_exit.bin
+	$(OBJCOPY) -O binary --only-section=.dead2 $< dead2.bin
+	$(OBJCOPY) -O binary --only-section=.text2 $< text2.bin
 
 disasm: hook.elf
 	$(OBJDUMP) -d $<
 
 validate: $(FIRMWARE)
-	python3 hooks.py validate
+	$(PYTHON) hooks.py validate
 
 # Apply trampolines to firmware
 patch: hook.bin $(FIRMWARE)
-	python3 hooks.py patch
+	$(PYTHON) hooks.py patch
 
 clean:
-	rm -f $(HOOK_OBJS) hook.elf hook.bin hooks_gen.S ../fw_at32_patched.bin
+	$(PYTHON) -c "import os; [os.remove(f) for f in ['hooks_gen.o','handlers.o','hook.elf','hook.bin','cold_adc.bin','dead_exit.bin','dead2.bin','hooks_gen.S','../fw_at32_patched.bin'] if os.path.exists(f)]"

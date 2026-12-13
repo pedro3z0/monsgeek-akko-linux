@@ -13,9 +13,24 @@
  *
  *   2. handle_vendor_cmd (filter on vendor_command_dispatch @ 0x08011BF8):
  *      Intercepts vendor commands before the stock switch table:
- *        - 0xE7: GET_PATCH_INFO — returns magic 0xCAFE, version 1, capability standard_rt
+ *        - 0xE7: GET_PATCH_INFO — magic 0xCAFE, version 1, capability bitmask
+ *          (standard_rt | turbo | priority_scan | cal_latch)
  *        - 0x1F: SET_RTMODE     — sets g_rt_flavour (0 = traditional, 1 = continuous)
  *        - 0x9F: GET_RTMODE     — returns current g_rt_flavour in byte 1 of response payload
+ *        - 0x20: SET_TURBO      — persistent LED/turbo mode (0=off, 1=blackout, 2=dim)
+ *        - 0xA0: GET_TURBO      — returns g_turbo_mode
+ *        - 0x21: SET_PRIORITY_MASK — mode byte + 8-byte LE key list/mask (persisted)
+ *        - 0xA1: GET_PRIORITY_MASK — canonicalised mode + 8-byte LE payload
+ *        - 0x22: SET_BENCH      — DWT cycle profiler arm/disarm
+ *        - 0xA2: GET_BENCH      — min/max/last/avg cycles + sample count
+ *        - 0x1E: SET_MAGNETISM_MAX_CAL — passthrough, but resets the cal latch
+ *        - 0xA3: GET_CAL_LATCH  - paged latched max-travel table (32 keys/page)
+ *        - 0xA4: GET_RAW_ADC    - newest 8 raw ADC ring samples for one key
+ *        - 0x65 / 0xE5 sub 0xFB — absorb the stock out-of-bounds top-deadzone
+ *      Stock v309 has no handler for the extension opcodes (0x1F, 0x9F, 0x20,
+ *      0xA0, 0x21, 0xA1, 0x22, 0xA2, 0xA3), so they cannot collide with the
+ *      vendor app's own command set; 0x1E and 0x65/0xE5 exist in stock and are
+ *      only observed/absorbed here.
  *      All other commands return 0 (passthrough to original firmware dispatch).
  */
 
@@ -26,20 +41,321 @@
 extern uint8_t __patch_bss_start[];
 extern uint8_t __patch_bss_end[];
 
-static void zero_patch_bss(void) {
-    for (uint8_t *p = __patch_bss_start; p < __patch_bss_end; p++)
-        *p = 0;
-}
-
-/* ── Patch State (stored in PATCH_SRAM .bss) ─────────────────────────────── */
-
-static uint8_t patch_initialized;
+#define PATCH_INIT_MAGIC  0x5A3C96A5u
+static volatile uint32_t patch_magic;
 
 /* Rapid Trigger flavor:
  *   0 = traditional / standard RT (disarm when travel rises above actuation) [DEFAULT]
  *   1 = continuous RT (CRT: stock behavior)
  */
 static uint8_t g_rt_flavour;
+
+/* Turbo Mode state:
+ *   0 = Normal (housekeeping, RGB tick active)
+ *   1 = Turbo / Blackout (LED blanked 0xC0, DMA copy gated; all keys/modifiers active)
+ *   2 = Turbo / Dim (static 1/4 brightness RGB, DMA copy gated; all keys/modifiers active) [DEFAULT]
+ */
+static uint8_t  g_turbo_mode;
+static uint8_t  g_turbo_latch_frames;
+static uint16_t g_turbo_wait_frames;
+static uint8_t  g_prev_usb_active;
+
+/* Deferred NVS save: a 2KB page erase takes tens of milliseconds and runs with
+ * interrupts disabled, so doing it inside the SET command stalls the scan loop
+ * at the exact moment the user is configuring. Mark dirty instead and save from
+ * the scan loop once the keyboard has been idle for a moment. */
+static uint8_t  g_cfg_dirty;
+static uint32_t g_cfg_delay;
+
+/* Priority Scan state (2:1 interleave + row-filtered slots + per-key ring index):
+ *   0 = off (sequential 14-col full-matrix scan)
+ *   1 = FPS/WASD preset (W,A,S,D)
+ *   2 = MOBA preset (Q,W,E,R,Space)
+ *   3 = Custom per-key list (payload bytes 0..4 hold up to 5 key_idx values < 84, 0xFF = empty)
+ *   0xFF = legacy 64-bit key_idx bitmask (capped to first 5 keys)
+ */
+#define PRIO_MAX_KEYS      5u
+static uint8_t  g_prio_mode;
+static uint32_t g_prio_lo;         /* wire/NVS payload bytes 0..3 */
+static uint32_t g_prio_hi;         /* wire/NVS payload bytes 4..7 */
+static uint16_t g_prio_col_mask;   /* bits 0..13: columns with >= 1 priority key */
+static uint8_t  g_prio_row_mask[14]; /* per-col bitmask of prioritized rows 0..5 */
+static uint8_t  g_prio_keys[PRIO_MAX_KEYS];
+static uint8_t  g_prio_key_count;
+static uint8_t  g_prio_slot;
+static uint8_t  g_prio_cursor;
+static uint8_t  g_seq_cursor;
+static uint8_t  g_scan_is_prio_slot;
+static uint8_t  g_scanned_rows_mask;
+static uint8_t  g_key_cbc[84];     /* per-key 8-sample ring index 0..7 */
+static int8_t   g_adc_vel[84];     /* per-key movement accumulator for filter tier */
+
+/* ── Max-calibration progress latch ──────────────────────────────────────────
+ * Stock v309 exposes per-key travel depth through GET_MULTI_MAGNETISM sub-cmd
+ * 0xFE, but the table it reads (0x200020D8 + key*2) is cleared as soon as the
+ * key is released, so a calibration UI can only ever see keys that are held
+ * down at the exact poll instant.  We mirror the same table into patch SRAM
+ * while max-calibration is active and expose it with GET_CAL_LATCH (0xA3), so
+ * released keys keep their peak travel.
+ *
+ * The stock 0xFE path is deliberately left untouched: first-party software
+ * keeps seeing exactly the values it expects.
+ */
+#define CAL_PROGRESS_TABLE  ((const volatile uint16_t *)0x200020D8u)
+#define CAL_MAX_ACTIVE_ADDR ((volatile uint8_t *)0x20002919u)
+#define CAL_KEY_COUNT       84u
+
+static uint16_t g_cal_latch[CAL_KEY_COUNT];
+static uint8_t  g_cal_latch_seen;
+
+static void cal_latch_reset(void) {
+    volatile uint16_t *prog = (volatile uint16_t *)CAL_PROGRESS_TABLE;
+    for (uint32_t i = 0u; i < CAL_KEY_COUNT; i++) {
+        g_cal_latch[i] = 0u;
+        prog[i] = 0u;
+    }
+    g_cal_latch_seen = 1u;
+}
+
+static void cal_latch_sample(uint8_t col) {
+    /* col is already clamped to 0..13 by handle_matrix_scan_exit. */
+    if (g_cal_latch_seen == 0u) {
+        cal_latch_reset();
+    }
+    uint32_t base = (uint32_t)col * 6u;
+    for (uint32_t r = 0u; r < 6u; r++) {
+        uint16_t v = CAL_PROGRESS_TABLE[base + r];
+        if (v > g_cal_latch[base + r]) {
+            g_cal_latch[base + r] = v;
+        }
+    }
+}
+
+#define FPS_DEFAULT_LO   ((1u << 9) | (1u << 14) | (1u << 15) | (1u << 21))
+#define MOBA_DEFAULT_LO  ((1u << 8) | (1u << 14) | (1u << 20) | (1u << 26))
+#define MOBA_DEFAULT_HI  (1u << (41u - 32u)) /* Space = 41 */
+
+#define LED_CONFIG_FLAGS    ((volatile uint8_t *)0x20005EACu)
+#define LED_FLAG_DISABLE    (1u << 4)
+#define USB_SUSPENDED_ADDR  ((volatile uint8_t *)0x20004342u)
+#define USB_STATE_ADDR      ((volatile uint8_t *)0x20000482u)
+
+/* Dedicated 2 KB NVS sector at end of 6 KB patch zone (0x0801F800..0x0801FFFF)
+ * for append-only persistent config (Turbo + RT Flavour + Priority Scan). */
+#define TURBO_NVS_ADDR    0x0801F800u
+#define TURBO_NVS_SLOTS   512u
+#define TURBO_NVS_MAGIC   0xCAFE0000u
+#define CFG_NVS_MAGIC     0xCA5E0000u
+
+typedef void (*fn_flash_unlock_t)(void);
+typedef void (*fn_flash_lock_t)(void);
+typedef void (*fn_flash_erase_t)(uint32_t addr);
+typedef void (*fn_flash_prog_word_t)(uint32_t addr, uint32_t word);
+#define FN_FLASH_UNLOCK     ((fn_flash_unlock_t)0x08013D29u)
+#define FN_FLASH_LOCK       ((fn_flash_lock_t)0x08013ADDu)
+#define FN_FLASH_ERASE_PAGE ((fn_flash_erase_t)0x08013CFDu)
+#define FN_FLASH_PROG_WORD  ((fn_flash_prog_word_t)0x08013D41u)
+
+static void apply_turbo_state(uint8_t mode) {
+    g_turbo_mode = (mode <= 2u) ? mode : 2u;
+    if (g_turbo_mode == 1u) {
+        g_turbo_latch_frames = 24u;
+        g_turbo_wait_frames = 0u;
+        *LED_CONFIG_FLAGS |= LED_FLAG_DISABLE;
+    } else if (g_turbo_mode == 2u) {
+        g_turbo_latch_frames = 36u; /* ~72ms so 30-60Hz RGB tick draws before dim latch */
+        g_turbo_wait_frames = 150u; /* 150 * 2ms = 300ms budget before latching LEDs-off */
+        *LED_CONFIG_FLAGS &= (uint8_t)~LED_FLAG_DISABLE;
+    } else {
+        g_turbo_latch_frames = 0u;
+        g_turbo_wait_frames = 0u;
+        *LED_CONFIG_FLAGS &= (uint8_t)~LED_FLAG_DISABLE;
+    }
+}
+
+static void prio_add_key(uint8_t idx) {
+    if (idx >= 84u || g_prio_key_count >= PRIO_MAX_KEYS) {
+        return;
+    }
+    uint8_t col = idx / 6u;
+    uint8_t row = idx % 6u;
+    if ((g_prio_row_mask[col] >> row) & 1u) {
+        return; /* already added */
+    }
+    g_prio_keys[g_prio_key_count++] = idx;
+    g_prio_row_mask[col] |= (uint8_t)(1u << row);
+    g_prio_col_mask |= (uint16_t)(1u << col);
+}
+
+static void apply_priority_state(uint8_t mode, uint32_t lo, uint32_t hi) {
+    for (uint32_t i = 0u; i < 14u; i++) {
+        g_prio_row_mask[i] = 0u;
+    }
+    for (uint32_t i = 0u; i < PRIO_MAX_KEYS; i++) {
+        g_prio_keys[i] = 0xFFu;
+    }
+    g_prio_key_count = 0u;
+    g_prio_col_mask = 0u;
+    g_prio_lo = 0u;
+    g_prio_hi = 0u;
+
+    if (mode == 0u) {
+        g_prio_mode = 0u;
+        g_scan_is_prio_slot = 0u;
+        return;
+    }
+
+    if (mode == 3u) {
+        g_prio_mode = 3u;
+        for (uint32_t i = 0u; i < PRIO_MAX_KEYS; i++) {
+            uint8_t k = (uint8_t)((i < 4u ? lo >> (i * 8u) : hi >> ((i - 4u) * 8u)) & 0xFFu);
+            uint8_t prev = g_prio_key_count;
+            prio_add_key(k);
+            if (g_prio_key_count > prev) {
+                if (prev < 4u) g_prio_lo |= ((uint32_t)k << (prev * 8u));
+                else g_prio_hi |= ((uint32_t)k << ((prev - 4u) * 8u));
+            }
+        }
+        /* Pad the unused key-list bytes with 0xFF. The old code shifted by 32
+         * when the list was already full, which is undefined behaviour in C. */
+        if (g_prio_key_count < 4u) {
+            g_prio_lo |= (uint32_t)0xFFFFFFFFu << (g_prio_key_count * 8u);
+        }
+        g_prio_hi |= (g_prio_key_count >= 5u) ? 0xFFFFFF00u : 0xFFFFFFFFu;
+    } else {
+        if (lo == 0u && hi == 0u) {
+            if (mode == 1u) {
+                lo = FPS_DEFAULT_LO;
+            } else if (mode == 2u) {
+                lo = MOBA_DEFAULT_LO;
+                hi = MOBA_DEFAULT_HI;
+            }
+        }
+        g_prio_mode = (mode == 1u || mode == 2u) ? mode : 0xFFu;
+        for (uint32_t idx = 0u; idx < 64u && g_prio_key_count < PRIO_MAX_KEYS; idx++) {
+            uint32_t bit = (idx < 32u) ? ((lo >> idx) & 1u) : ((hi >> (idx - 32u)) & 1u);
+            if (bit != 0u) {
+                uint8_t prev = g_prio_key_count;
+                prio_add_key((uint8_t)idx);
+                if (g_prio_key_count > prev) {
+                    if (idx < 32u) g_prio_lo |= (1u << idx);
+                    else g_prio_hi |= (1u << (idx - 32u));
+                }
+            }
+        }
+    }
+
+    if (g_prio_key_count == 0u) {
+        g_prio_mode = 0u;
+        g_scan_is_prio_slot = 0u;
+    }
+}
+
+static uint32_t pack_cfg_ctrl(uint8_t turbo, uint8_t rt, uint8_t prio_mode) {
+    return CFG_NVS_MAGIC
+         | (((uint32_t)prio_mode & 0xFFu) << 8)
+         | (((uint32_t)(rt & 3u)) << 4)
+         | (uint32_t)(turbo & 3u);
+}
+
+/* Runs once at init; keep it out of the scarce cold hole so it may inline into
+ * patch_slow_init (the .text region has more headroom). */
+static void load_config_from_flash(uint8_t *out_turbo, uint8_t *out_rt,
+                                   uint8_t *out_prio_mode, uint32_t *out_lo, uint32_t *out_hi) {
+    const volatile uint32_t *nvs = (const volatile uint32_t *)TURBO_NVS_ADDR;
+    uint8_t turbo = 2u;   /* Default: Dim */
+    uint8_t rt = 0u;      /* Default: Standard RT */
+    uint8_t pm = 0u;      /* Default: Priority Scan Off */
+    uint32_t lo = 0u, hi = 0u;
+
+    for (uint32_t i = 0u; i < TURBO_NVS_SLOTS; ) {
+        uint32_t w = nvs[i];
+        if (w == 0xFFFFFFFFu) {
+            break;
+        }
+        if ((w & 0xFFFF0000u) == CFG_NVS_MAGIC && (i + 2u) < TURBO_NVS_SLOTS) {
+            uint8_t tv = (uint8_t)(w & 3u);
+            turbo = (tv <= 2u) ? tv : 2u;
+            rt = (uint8_t)((w >> 4) & 3u);
+            if (rt > 2u) rt = 0u;
+            pm = (uint8_t)((w >> 8) & 0xFFu);
+            lo = nvs[i + 1u];
+            hi = nvs[i + 2u];
+            i += 3u;
+        } else {
+            i += 1u;
+        }
+    }
+    *out_turbo = turbo;
+    *out_rt = rt;
+    *out_prio_mode = pm;
+    *out_lo = lo;
+    *out_hi = hi;
+}
+
+__attribute__((noinline, section(".cold_adc")))
+static void save_config_to_flash(void) {
+    uint8_t dt, dr, dpm;
+    uint32_t dlo, dhi;
+    load_config_from_flash(&dt, &dr, &dpm, &dlo, &dhi);
+    if (dt == g_turbo_mode && dr == g_rt_flavour &&
+        dpm == g_prio_mode && dlo == g_prio_lo && dhi == g_prio_hi) {
+        return;
+    }
+    const volatile uint32_t *nvs = (const volatile uint32_t *)TURBO_NVS_ADDR;
+    uint32_t slot = 0u;
+    while (slot < TURBO_NVS_SLOTS && nvs[slot] != 0xFFFFFFFFu) {
+        slot++;
+    }
+    uint32_t w0 = pack_cfg_ctrl(g_turbo_mode, g_rt_flavour, g_prio_mode);
+
+    uint32_t primask;
+    __asm__ volatile("mrs %0, primask\n\tcpsid i" : "=r"(primask) :: "memory");
+    FN_FLASH_UNLOCK();
+    if ((slot + 3u) > TURBO_NVS_SLOTS) {
+        FN_FLASH_ERASE_PAGE(TURBO_NVS_ADDR);
+        slot = 0u;
+    }
+    FN_FLASH_PROG_WORD(TURBO_NVS_ADDR + (slot * 4u), w0);
+    FN_FLASH_PROG_WORD(TURBO_NVS_ADDR + ((slot + 1u) * 4u), g_prio_lo);
+    FN_FLASH_PROG_WORD(TURBO_NVS_ADDR + ((slot + 2u) * 4u), g_prio_hi);
+    FN_FLASH_LOCK();
+    if ((primask & 1u) == 0u) {
+        __asm__ volatile("cpsie i" ::: "memory");
+    }
+}
+
+__attribute__((noinline)) static void patch_slow_init(void) {
+    for (uint8_t *p = __patch_bss_start; p < __patch_bss_end; p++) {
+        *p = 0;
+    }
+    patch_magic = PATCH_INIT_MAGIC;
+
+    uint8_t init_cbc = (*(volatile uint8_t *)0x20003CD8u) & 7u;
+    /* The EMA previous-sample buffer lives in stock SRAM, not in our BSS, so
+     * it is not cleared by the BSS loop. On a cold boot it holds arbitrary
+     * values; the filter's `prev == 0` check only catches zero, so a random
+     * nonzero seed produced a wild transient on the first samples. (The output
+     * buffer needs no clear: every scan overwrites the entry it reads.) */
+    volatile uint16_t *ema_state = (volatile uint16_t *)0x20003300u;
+    for (uint32_t i = 0u; i < 84u; i++) {
+        g_key_cbc[i] = init_cbc;
+        ema_state[i] = 0u;
+    }
+
+    uint8_t turbo, rt, pm;
+    uint32_t lo, hi;
+    load_config_from_flash(&turbo, &rt, &pm, &lo, &hi);
+    g_rt_flavour = rt & 1u;
+    apply_turbo_state(turbo);
+    apply_priority_state(pm, lo, hi);
+}
+
+static inline void ensure_patch_init(void) {
+    if (__builtin_expect(patch_magic != PATCH_INIT_MAGIC, 0)) {
+        patch_slow_init();
+    }
+}
 
 /* ── Firmware Constants ─────────────────────────────────────────────────── */
 
@@ -62,32 +378,200 @@ static uint8_t g_rt_flavour;
 typedef void (*fn_key_event_t)(uint8_t col, uint32_t row, uint32_t zero, uint32_t pressed);
 #define FN_KEY_EVENT        ((fn_key_event_t)0x08010A45u)   /* +1 = Thumb bit */
 
-/* Anti-chatter hysteresis below actuation when release >= actuation (0.05mm = 5 counts) */
-#define STD_RT_HYST_COUNTS  5u
-#define STD_RT_MIN_FLOOR    10u
+/* Anti-chatter hysteresis bounds, in 0.01mm counts. The configured RT
+ * sensitivity sets the band; these keep a nonsense sensitivity from making the
+ * key either chatter (band too small) or feel stuck (band too large). */
+#define STD_RT_HYST_MIN     5u
+#define STD_RT_HYST_MAX     50u
+#define STD_RT_HYST_DEFAULT 20u
+#define RT_STATE_COUNT      84u
 
 /* Vendor command buffer in SRAM (confirmed from literal pool at 0x08011FF8) */
 #define VENDOR_CMD_BUF      ((volatile uint8_t *)0x20006d14)
 
-/* ── Rapid Trigger Evaluation Hook ───────────────────────────────────────── */
+/* ── Rapid Trigger Evaluation Hooks ──────────────────────────────────────── */
+
+/* Per-key bounded-RT state:
+ *   0 = IDLE     at rest or not yet pressed past actuation
+ *   1 = PRESSED  stock fired; we watch for a lift out of the actuation band
+ *   2 = HELD     released and disarmed; stay here until a real re-press
+ *
+ * Why not relative-to-deepest RT? Because the release point would then follow
+ * how deep the key was last pressed: bottoming out at 3.4mm with 0.2mm RT
+ * would require lifting to 3.2mm before release, which is the "unstable"
+ * behaviour counter-strafing players dislike. A bounded band under actuation
+ * releases at the same depth no matter how hard the key was hit. */
+static uint8_t g_rt_state[RT_STATE_COUNT];
+
+/* Flavour 2 (relative / Wooting-like RT): track the last peak while pressed
+ * and the last valley after a release, so release/re-fire follow movement
+ * instead of an absolute band. */
+static uint16_t g_rt_peak[RT_STATE_COUNT];
+static uint16_t g_rt_valley[RT_STATE_COUNT];
+static uint8_t  g_rt_rel_dir[RT_STATE_COUNT]; /* 0 idle, 1 pressed, 2 released */
+
+static inline uint32_t std_rt_hysteresis(uint32_t act, uint32_t rel) {
+    uint32_t h = (rel > 0u && rel < act) ? (act - rel) : STD_RT_HYST_DEFAULT;
+    if (h < STD_RT_HYST_MIN) {
+        h = STD_RT_HYST_MIN;
+    }
+    if (h > STD_RT_HYST_MAX) {
+        h = STD_RT_HYST_MAX;
+    }
+    if (act > 1u && h >= act) {
+        h = act - 1u;
+    }
+    return h;
+}
+
+/* Relative RT: release at peak - sensitivity, re-arm at the actuation point.
+ * The re-arm stays actuation-bounded (not fully continuous) so it cannot
+ * chatter below the press point; the release side is what follows movement. */
+static void handle_rt_relative(uint32_t row, uint32_t col) {
+    uint32_t idx = (col * 6u) + row;
+    uint32_t d = *KEY_DEPTH_ADDR;
+    uint32_t act = *KEY_ACT_ADDR;
+    uint32_t rel = *KEY_REL_ADDR;
+    uint32_t sens = (rel > 0u && rel < act) ? (act - rel) : STD_RT_HYST_DEFAULT;
+    if (sens < STD_RT_HYST_MIN) sens = STD_RT_HYST_MIN;
+    if (sens > STD_RT_HYST_MAX) sens = STD_RT_HYST_MAX;
+
+    uint32_t slot_off = (col * 12u) + (row * 2u);
+    volatile uint16_t *armed =
+        (volatile uint16_t *)(RT_SLOT_BASE + slot_off + RT_ARMED_OFF);
+
+    uint8_t dir = g_rt_rel_dir[idx];
+    if (d <= 4u) {
+        g_rt_rel_dir[idx] = 0u;
+        g_rt_peak[idx] = 0u;
+        g_rt_valley[idx] = 0u;
+        return;
+    }
+    if (dir == 0u) {
+        if (d >= act) {
+            g_rt_rel_dir[idx] = 1u;
+            g_rt_peak[idx] = (uint16_t)d;
+        }
+        return;
+    }
+    if (dir == 1u) {
+        if (d > g_rt_peak[idx]) {
+            g_rt_peak[idx] = (uint16_t)d;
+        }
+        if (d < g_rt_peak[idx] && ((uint32_t)g_rt_peak[idx] - d) >= sens) {
+            uint8_t is_pressed = (uint8_t)((KEY_PRESSED_BITMAP[col] >> row) & 1u);
+            if (is_pressed != 0u) {
+                KEY_PRESSED_BITMAP[col] &= (uint8_t)~(1u << row);
+                FN_KEY_EVENT((uint8_t)col, row, 0u, 0u);
+            }
+            *armed = 0u;
+            g_rt_rel_dir[idx] = 2u;
+            g_rt_valley[idx] = (uint16_t)d;
+        }
+        return;
+    }
+    /* Released: hold until a real re-press past actuation. */
+    if (d < g_rt_valley[idx]) {
+        g_rt_valley[idx] = (uint16_t)d;
+    }
+    /* Schmitt re-arm: return to the old peak (a full re-press of the same
+     * distance) before firing again. Re-arming at actuation alone re-fired on
+     * every small oscillation while a key was held. */
+    if (d >= act && d >= g_rt_peak[idx]) {
+        g_rt_rel_dir[idx] = 1u;
+        g_rt_peak[idx] = (uint16_t)d;
+        *armed = 1u;
+        return;
+    }
+    *armed = 0u;
+}
 
 int handle_rt_eval(uint32_t row, uint32_t col) {
-    if (!patch_initialized) {
-        zero_patch_bss();
-        patch_initialized = 1;
-    }
+    ensure_patch_init();
 
-    if (g_rt_flavour != 0u) {
-        return 0;   /* Continuous RT: stock firmware CRT behavior unmodified */
-    }
-
-    if (row >= 8u || col >= 16u) {
+    if (row >= 6u || col >= 14u) {
         return 0;
     }
 
-    /* Only apply Standard RT disarm to Normal base mode with RT flag (0x80) enabled */
+    /* Normal base mode with RT flag (0x80) enabled */
     uint8_t mode = *KEY_MODE_ADDR;
     if ((mode & 0x87u) != 0x80u) {
+        return 0;
+    }
+
+    if (g_rt_flavour == 2u) {
+        handle_rt_relative(row, col);
+        return 0;
+    }
+    if (g_rt_flavour != 0u) {
+        return 0;   /* continuous: stock CRT */
+    }
+
+    uint32_t idx = (col * 6u) + row;
+    uint32_t slot_off = (col * 12u) + (row * 2u);
+    volatile uint16_t *rt_armed_ptr =
+        (volatile uint16_t *)(RT_SLOT_BASE + slot_off + RT_ARMED_OFF);
+
+    uint32_t d = *KEY_DEPTH_ADDR;
+    uint32_t act = *KEY_ACT_ADDR;
+
+    /* True rest: forget the cycle. (Rest often reads a few counts above zero
+     * because the very light Glare spring sits depressed under finger weight,
+     * so this is deliberately only a floor, not the re-arm condition.) */
+    if (d <= 4u) {
+        g_rt_state[idx] = 0u;
+        return 0;
+    }
+
+    uint8_t st = g_rt_state[idx];
+
+    if (st == 0u) {
+        if (d >= act) {
+            g_rt_state[idx] = 1u;   /* stock fires on this press */
+        }
+        return 0;
+    }
+
+    if (st == 2u) {
+        /* Released: keep RT disarmed until a real re-press past actuation.
+         * Clearing the armed flag every scan is what stops the column-switch
+         * transients that used to cause key-up/key-down chatter. */
+        if (d >= act) {
+            g_rt_state[idx] = 1u;   /* let stock handle the new press */
+            return 0;
+        }
+        *rt_armed_ptr = 0u;
+        return 0;
+    }
+
+    /* PRESSED: release once the key leaves the actuation band. */
+    if (d < act) {
+        uint32_t h = std_rt_hysteresis(act, *KEY_REL_ADDR);
+        uint32_t floor = (act > h) ? (act - h) : 1u;
+        if (d <= floor) {
+            uint8_t is_pressed = (uint8_t)((KEY_PRESSED_BITMAP[col] >> row) & 1u);
+            if (is_pressed != 0u) {
+                KEY_PRESSED_BITMAP[col] &= (uint8_t)~(1u << row);
+                FN_KEY_EVENT((uint8_t)col, row, 0u, 0u);
+            }
+            *rt_armed_ptr = 0u;
+            g_rt_state[idx] = 2u;
+        }
+    }
+
+    return 0;   /* Always continue into original 0x0800E26C with registers intact */
+}
+
+int handle_snaptap_eval(uint32_t row, uint32_t col) {
+    ensure_patch_init();
+
+    if (g_rt_flavour != 0u || row >= 6u || col >= 14u) {
+        return 0;
+    }
+
+    /* SnapTap base mode (7) with RT flag (0x80) enabled -> 0x87 */
+    uint8_t mode = *KEY_MODE_ADDR;
+    if ((mode & 0x87u) != 0x87u) {
         return 0;
     }
 
@@ -99,40 +583,38 @@ int handle_rt_eval(uint32_t row, uint32_t col) {
         return 0;
     }
 
-    uint32_t d   = *KEY_DEPTH_ADDR;
+    uint32_t d = *KEY_DEPTH_ADDR;
     uint32_t act = *KEY_ACT_ADDR;
-    uint32_t rel = *KEY_REL_ADDR;
+    uint32_t h = std_rt_hysteresis(act, *KEY_REL_ADDR);
+    uint32_t disarm_floor = (act > h) ? (act - h) : 1u;
 
-    uint32_t disarm_floor;
-    if (rel > 0u && rel < act) {
-        disarm_floor = rel;
-    } else {
-        disarm_floor = (act > (STD_RT_MIN_FLOOR + STD_RT_HYST_COUNTS))
-                           ? (act - STD_RT_HYST_COUNTS)
-                           : STD_RT_MIN_FLOOR;
-    }
-
-    /* Once travel rises above disarm_floor, immediately release the key if still
-     * active (fixing shallow taps whose lift < rt_release) and disarm RT. */
-    if (d < disarm_floor) {
+    if (d <= disarm_floor) {
         uint8_t is_pressed = (uint8_t)((KEY_PRESSED_BITMAP[col] >> row) & 1u);
         if (is_pressed != 0u) {
             KEY_PRESSED_BITMAP[col] &= (uint8_t)~(1u << row);
             FN_KEY_EVENT((uint8_t)col, row, 0u, 0u);
+
+            uint32_t st_base = 0x2000201Cu + (col * 6u) + row;
+            *(volatile uint8_t *)(st_base + 0x4ACu) = 0u;
+
+            uint8_t col_p = *(volatile uint8_t *)(st_base + 0x5A8u);
+            uint8_t row_p = *(volatile uint8_t *)(st_base + 0x52Au);
+            if (col_p < 14u && row_p < 6u) {
+                if (((KEY_PRESSED_BITMAP[col_p] >> row_p) & 1u) != 0u) {
+                    volatile uint8_t *p_active =
+                        (volatile uint8_t *)(0x2000101Cu + (col_p * 6u) + row_p + 0x14ACu);
+                    if (*p_active == 0u) {
+                        FN_KEY_EVENT(col_p, row_p, 0u, 1u);
+                        *p_active = 1u;
+                    }
+                }
+            }
         }
         *rt_armed_ptr = 0u;
     }
 
-    return 0;   /* Always continue into original 0x0800E26C with registers intact */
+    return 0;   /* Always continue into original 0x0800F1BC with registers intact */
 }
-
-/* Turbo Mode state:
- *   0 = Normal (housekeeping, Caps Lock, and RGB tick active) [DEFAULT]
- *   1 = Turbo / Blackout (Caps Lock blocked, LED blanked 0xC0, DMA copy gated)
- *   2 = Turbo / Dim (static 1/4 brightness RGB, Caps Lock blocked, DMA copy gated)
- */
-static uint8_t g_turbo_mode;
-static uint8_t g_turbo_latch_frames;
 
 /* ── Benchmark / Telemetry Profiler (Disabled by default) ─────────────────── */
 /* DWT (Data Watchpoint and Trace) Cycle Counter Registers */
@@ -163,16 +645,14 @@ static void bench_reset(void) {
     g_loop_time_max = 0;
     g_loop_time_last = 0;
     g_sample_count = 0;
-    g_last_scan_start = DWT_CYCCNT;
+    g_last_scan_start = 0u;
 }
 
 /* ── Matrix Scan Hook ─────────────────────────────────────────────────────── */
 
 int handle_matrix_scan(void) {
-    if (!patch_initialized) {
-        zero_patch_bss();
-        patch_initialized = 1;
-    }
+    ensure_patch_init();
+    g_scanned_rows_mask = 0u;
 
     if (!g_bench_enabled) {
         return 0;   /* Proceed with zero profiling overhead when telemetry is disabled */
@@ -195,6 +675,252 @@ int handle_matrix_scan(void) {
     return 0;
 }
 
+#define GPIOA_SCR       (*(volatile uint32_t *)0x40020018u)
+#define GPIOA_CLR       (*(volatile uint32_t *)0x40020028u)
+#define GPIOC_CLR       (*(volatile uint32_t *)0x40020828u)
+#define CUR_COL_ADDR    (*(volatile uint8_t  *)0x20002925u)
+#define CUR_CBC_ADDR    (*(volatile uint8_t  *)0x20003CD8u)
+#define SWEEP_DONE_ADDR (*(volatile uint8_t  *)0x20004343u)
+#define WARMUP_CNT_ADDR (*(volatile uint8_t  *)0x20004344u)
+#define SCAN_SUB_ADDR   (*(volatile uint8_t  *)0x200047BCu)
+
+/* ── Fast Entry Column Shift Register (0x080057F2) ──────────────────────── */
+
+void handle_entry_shift(void) {
+    uint32_t col = CUR_COL_ADDR;
+    GPIOA_SCR = (1u << 4) | (1u << 6);
+    GPIOC_CLR = (1u << 6) | (1u << 7) | (1u << 8);
+    for (uint32_t i = 0u; i <= col; i++) {
+        GPIOA_SCR = (1u << 5);
+        GPIOA_CLR = (1u << 4);
+        GPIOA_CLR = (1u << 5);
+        for (uint32_t d = 5u; d > 0u; d--) {
+            __asm__ volatile("nop" :: "r"(d));
+        }
+    }
+    GPIOA_CLR = (1u << 6);
+}
+
+/* ── Matrix Scan Row Gate (0x08005884) ─────────────────────────────────── */
+
+int handle_row_gate(void) {
+    uint32_t row = *(volatile uint8_t *)0x20002924u;
+    uint32_t col = *(volatile uint8_t *)0x20002925u;
+    uint32_t idx = (col * 6u) + row;
+    if (idx >= 84u) {
+        return 1; /* never index the 84-entry tables out of bounds */
+    }
+    if (*(volatile uint8_t *)(0x2000283Eu + idx) != 0u) {
+        return 1; /* unused/disabled matrix position */
+    }
+    if (g_scan_is_prio_slot != 0u && (((g_prio_row_mask[col] >> row) & 1u) == 0u)) {
+        return 1; /* skip non-priority row during priority slot */
+    }
+    *(volatile uint8_t *)0x20003CD8u = g_key_cbc[idx];
+    g_scanned_rows_mask |= (uint8_t)(1u << row);
+    return 0;
+}
+
+/* ── Matrix Scan Exit Hook (0x080063CC) ─────────────────────────────────── */
+
+void handle_matrix_scan_exit(void) {
+    /* The scheduler only ever writes 0..13, so no clamp is needed here. */
+    uint8_t col_done = CUR_COL_ADDR;
+
+    if (*CAL_MAX_ACTIVE_ADDR != 0u) {
+        cal_latch_sample(col_done);
+    } else {
+        g_cal_latch_seen = 0u;
+    }
+
+    GPIOA_SCR = (1u << 6);
+    GPIOC_CLR = (1u << 6) | (1u << 7) | (1u << 8);
+    uint32_t flush = 14u - (uint32_t)col_done;
+    for (uint32_t i = 0u; i < flush; i++) {
+        GPIOA_SCR = (1u << 5);
+        GPIOA_CLR = (1u << 4);
+        GPIOA_CLR = (1u << 5);
+        for (uint32_t d = 5u; d > 0u; d--) {
+            __asm__ volatile("nop" :: "r"(d));
+        }
+    }
+
+    /* Advance ONLY the keys actually scanned during this pass so skipped rows retain
+     * contiguous 8-sample ring buffers for non-priority full sweeps. */
+    uint8_t scanned = g_scanned_rows_mask;
+    uint32_t base_idx = (uint32_t)col_done * 6u;
+    for (uint32_t r = 1u; r < 6u; r++) {
+        if ((scanned >> r) & 1u) {
+            g_key_cbc[base_idx + r] = (uint8_t)((g_key_cbc[base_idx + r] + 1u) & 7u);
+        }
+    }
+    g_scanned_rows_mask = 0u;
+
+    uint8_t sub = (uint8_t)(SCAN_SUB_ADDR + 1u);
+    SCAN_SUB_ADDR = (sub >= 8u) ? 0u : sub;
+
+    uint8_t warmup = WARMUP_CNT_ADDR;
+    uint8_t next_col;
+
+    if (warmup < 0x32u || g_prio_mode == 0u ||
+        g_prio_col_mask == 0u || g_prio_col_mask == 0x3FFFu ||
+        *(volatile uint8_t *)0x20002917u != 0u || *(volatile uint8_t *)0x20002919u != 0u) {
+        next_col = (uint8_t)(col_done + 1u);
+        if (next_col >= 14u) {
+            next_col = 0u;
+            SWEEP_DONE_ADDR = 1u;
+            if (warmup < 0x32u) {
+                WARMUP_CNT_ADDR = (uint8_t)(warmup + 1u);
+            }
+        }
+        g_seq_cursor = next_col;
+        g_scan_is_prio_slot = 0u;
+    } else {
+        /* 1:1 interleave with back-to-back single-column guard:
+         * Never scans the same column on two consecutive cycles even with 1 active key. */
+        uint8_t slot = (uint8_t)(g_prio_slot ^ 1u);
+        uint8_t picked_prio = 0u;
+        next_col = col_done;
+
+        if (slot != 0u) {
+            uint8_t c = g_prio_cursor;
+            for (uint32_t k = 0u; k < 14u; k++) {
+                c = (uint8_t)((c + 1u < 14u) ? (c + 1u) : 0u);
+                if (((g_prio_col_mask >> c) & 1u) != 0u && c != col_done) {
+                    picked_prio = 1u;
+                    break;
+                }
+            }
+            if (picked_prio != 0u) {
+                g_prio_cursor = c;
+                next_col = c;
+            }
+        }
+
+        if (picked_prio != 0u) {
+            g_prio_slot = 1u;
+            g_scan_is_prio_slot = 1u;
+        } else {
+            g_prio_slot = 0u;
+            uint8_t nc = (uint8_t)(g_seq_cursor + 1u);
+            if (nc >= 14u) {
+                nc = 0u;
+                SWEEP_DONE_ADDR = 1u;
+            }
+            g_seq_cursor = nc;
+            next_col = nc;
+            g_scan_is_prio_slot = 0u;
+        }
+    }
+
+    /* Commit a pending config change only while no key is held, so the flash
+     * erase cannot swallow a keystroke. */
+    /* delay is always reset before it can underflow: it starts at 2000 and is
+     * re-armed whenever the keyboard is still busy. */
+    if (g_cfg_dirty != 0u && --g_cfg_delay == 0u) {
+        /* 14 bytes as 3 words + 1 halfword; any set bit = key held. */
+        uint32_t pressed =
+            ((volatile uint32_t *)0x20005E3Cu)[0] |
+            ((volatile uint32_t *)0x20005E3Cu)[1] |
+            ((volatile uint32_t *)0x20005E3Cu)[2] |
+            ((volatile uint16_t *)0x20005E3Cu)[6];
+        if (pressed != 0u) {
+            g_cfg_delay = 2000u;
+        } else {
+            g_cfg_dirty = 0u;
+            save_config_to_flash();
+        }
+    }
+
+    CUR_COL_ADDR = next_col;
+}
+
+/* ── Adaptive 4-Sample Trimmed-Mean + 3-Tier EMA ADC Filter ──────────────────
+ *
+ * Replaces stock 0x08005C94..0x08005E28 (8-sample boxcar + fixed 2-EMA, ~5.1ms lag):
+ *   1. Reads the 4 newest samples from the per-key 8-slot ADC ring buffer at
+ *      0x20002928 + col*96 + row*16 (ring index cbc = *(uint8_t*)0x20003CD8 & 7).
+ *   2. Drops the single min and max sample and averages the middle 2 (rounded),
+ *      rejecting 100% of isolated 1-sample MUX/EMI spikes (whereas 8-boxcar leaks 1/8).
+ *   3. Adaptive EMA toward prev_out (0x20003300 + col*12 + row*2):
+ *        - Stationary/jitter (|mid - prev| <= 4 ADC counts): heavy 1/8 IIR
+ *          ((mid + 7*prev + 4) >> 3). The 1/4 tier used to leave enough
+ *          residual noise to cross an actuation threshold repeatedly; a
+ *          synthetic study (scripts/adc_filter_sim.py) measured ~113 threshold
+ *          crossings per 6000 noisy samples at sigma=2 for 1/4 versus ~4 for
+ *          1/8, with press-speed consistency and spike rejection unchanged.
+ *        - Moderate motion (4 < |mid - prev| <= 12): balanced 1/2 EMA
+ *          ((mid + prev + 1) >> 1).
+ *        - Fast snap edge (|mid - prev| > 12): responsive 3/4 EMA
+ *          ((3*mid + prev + 2) >> 2), cutting snap press/release lag while still
+ *          bridging isolated residual ripple.
+ */
+void handle_adc_filter(uint32_t col, uint32_t row) {
+    if (col >= 14u || row >= 6u) {
+        return;
+    }
+
+    const volatile uint16_t *ring =
+        (const volatile uint16_t *)(0x20002928u + (col * 96u) + (row * 16u));
+    uint32_t cbc = (*(volatile uint8_t *)0x20003CD8u) & 7u;
+
+    uint32_t s0 = ring[cbc];
+    uint32_t s1 = ring[(cbc - 1u) & 7u];
+    uint32_t s2 = ring[(cbc - 2u) & 7u];
+    uint32_t s3 = ring[(cbc - 3u) & 7u];
+
+    uint32_t mn = s0;
+    uint32_t mx = s0;
+    if (s1 < mn) mn = s1;
+    if (s1 > mx) mx = s1;
+    if (s2 < mn) mn = s2;
+    if (s2 > mx) mx = s2;
+    if (s3 < mn) mn = s3;
+    if (s3 > mx) mx = s3;
+
+    uint32_t mid = (s0 + s1 + s2 + s3 - mn - mx + 1u) >> 1;
+
+    uint32_t slot_off = (col * 12u) + (row * 2u);
+    volatile uint16_t *adc_out  = (volatile uint16_t *)(0x20003108u + slot_off);
+    volatile uint16_t *prev_ema = (volatile uint16_t *)(0x20003300u + slot_off);
+
+    uint32_t prev = *prev_ema;
+    uint32_t out;
+    if (prev == 0u) {
+        out = mid;
+    } else {
+        /* Tier from accumulated movement, not one-sample delta. A deliberate
+         * slow press moves only 1-2 counts per sample and used to be treated as
+         * noise (1/8 EMA, ~7 samples of lag); accumulating same-direction
+         * deltas lets it reach the faster tiers, while alternating noise
+         * cancels out and stays heavily smoothed. */
+        uint32_t key_idx = (col * 6u) + row;
+        int32_t delta = (int32_t)mid - (int32_t)prev;
+        int32_t vel = g_adc_vel[key_idx];
+        if (delta == 0) {
+            vel -= vel >> 2;                /* no movement: decay */
+        } else if (vel == 0 || ((delta > 0) == (vel > 0))) {
+            vel += delta;                   /* sustained movement */
+        } else {
+            vel = delta;                    /* direction reversal restarts */
+        }
+        if (vel > 120) vel = 120;
+        if (vel < -120) vel = -120;
+        g_adc_vel[key_idx] = (int8_t)vel;
+        uint32_t speed = (uint32_t)(vel < 0 ? -vel : vel);
+        if (speed <= 5u) {
+            out = (mid + (7u * prev) + 4u) >> 3;
+        } else if (speed <= 12u) {
+            out = (mid + prev + 1u) >> 1;
+        } else {
+            out = ((3u * mid) + prev + 2u) >> 2;
+        }
+    }
+
+    *adc_out  = (uint16_t)out;
+    *prev_ema = (uint16_t)out;
+}
+
 /* ── Indicator LED Wrapper ────────────────────────────────────────────────────
  *
  * Replaces the call site at 0x0801429A (bl fn_08014880) in the main LED loop.
@@ -211,15 +937,37 @@ int handle_matrix_scan(void) {
 typedef void (*fn_void_t)(void);
 typedef void (*fn_memset_t)(void *, uint32_t, uint32_t);
 typedef void (*fn_memcpy_t)(void *, const void *, uint32_t);
-#define FN_08014880  ((fn_void_t)0x08014881)     /* +1 = Thumb bit */
-#define FN_MEMSET    ((fn_memset_t)0x08005667)   /* __aeabi_memset(dst, len, val) */
-#define FN_MEMCPY    ((fn_memcpy_t)0x08005579)   /* memcpy(dst, src, len) */
+#define FN_08014880     ((fn_void_t)0x08014881)     /* +1 = Thumb bit */
+#define FN_LED_EFFECT   ((fn_void_t)0x08007FC1)     /* +1 = Thumb bit (0x08007FC0 RGB engine) */
+#define FN_MEMSET       ((fn_memset_t)0x08005667)   /* __aeabi_memset(dst, len, val) */
+#define FN_MEMCPY       ((fn_memcpy_t)0x08005579)   /* memcpy(dst, src, len) */
 
-void handle_led_memset(void *dst, uint32_t len, uint32_t val) {
-    if (!patch_initialized) {
-        zero_patch_bss();
-        patch_initialized = 1;
+__attribute__((section(".cold_adc")))
+void handle_led_effect(void) {
+    ensure_patch_init();
+
+    if (g_turbo_mode != 0u && g_turbo_latch_frames == 0u)
+        return;
+
+    FN_LED_EFFECT();
+}
+
+static inline uint8_t usb_is_active(void) {
+    return (*USB_STATE_ADDR == 6u && *USB_SUSPENDED_ADDR == 0u) ? 1u : 0u;
+}
+
+static inline void check_usb_wake_relatch(void) {
+    uint8_t active = usb_is_active();
+    if (g_prev_usb_active == 0u && active != 0u && g_turbo_mode != 0u) {
+        apply_turbo_state(g_turbo_mode);
     }
+    g_prev_usb_active = active;
+}
+
+__attribute__((section(".dead_exit")))
+void handle_led_memset(void *dst, uint32_t len, uint32_t val) {
+    ensure_patch_init();
+    check_usb_wake_relatch();
 
     if (g_turbo_mode != 0u && g_turbo_latch_frames == 0u)
         return;
@@ -227,67 +975,110 @@ void handle_led_memset(void *dst, uint32_t len, uint32_t val) {
     FN_MEMSET(dst, len, val);
 }
 
-void handle_led_dma_copy(void *dst, const void *src, uint32_t len) {
-    if (!patch_initialized) {
-        zero_patch_bss();
-        patch_initialized = 1;
+static uint8_t led_buf_has_lit(const uint8_t *buf, uint32_t len) {
+    for (uint32_t i = 0u; i < len; i++) {
+        if (buf[i] != 0xC0u) {
+            return 1u;
+        }
     }
+    return 0u;
+}
 
-    if (g_turbo_mode != 0u) {
+/* Scale each 8-byte WS2812 channel (MSB-first: 0xF0 = 1, 0xC0 = 0) right by 2 bits (~25%),
+ * preserving a non-zero floor (bit 1) if the original channel was lit. */
+static void dim_ws2812_quarter(uint8_t *buf, uint32_t len) {
+    for (uint32_t ch = 0u; ch + 8u <= len; ch += 8u) {
+        uint8_t *c = buf + ch;
+        uint8_t any_lit = 0u;
+        for (int i = 0; i < 8; i++) {
+            if (c[i] != 0xC0u) {
+                any_lit = 1u;
+                break;
+            }
+        }
+        for (int i = 7; i >= 2; i--) {
+            c[i] = c[i - 2];
+        }
+        c[0] = 0xC0u;
+        c[1] = 0xC0u;
+        if (any_lit != 0u && c[6] == 0xC0u && c[7] == 0xC0u) {
+            c[6] = 0xF0u;
+        }
+    }
+}
+
+void handle_led_dma_copy(void *dst, const void *src, uint32_t len) {
+    ensure_patch_init();
+    check_usb_wake_relatch();
+
+    if (g_turbo_mode != 0u && usb_is_active()) {
         if (g_turbo_latch_frames == 0u)
             return;
+        if (g_turbo_mode == 2u) {
+            uint8_t lit = led_buf_has_lit((const uint8_t *)src, len);
+            if (lit == 0u && g_turbo_wait_frames > 0u) {
+                g_turbo_wait_frames--;
+                FN_MEMCPY(dst, src, len);
+                return;
+            }
+            FN_MEMCPY(dst, src, len);
+            if (lit != 0u) {
+                dim_ws2812_quarter((uint8_t *)dst, len);
+            }
+            g_turbo_latch_frames--;
+            return;
+        }
         g_turbo_latch_frames--;
     }
 
     FN_MEMCPY(dst, src, len);
 }
 
+__attribute__((section(".dead2")))
 void handle_indicator_led(void) {
-    if (!patch_initialized) {
-        zero_patch_bss();
-        patch_initialized = 1;
-    }
+    ensure_patch_init();
 
-    /* When Turbo is ON the LED buffer is already blanked with 0xC0 (black).
-     * Skip the indicator overlay so the turbo dark state remains clean. */
-    if (g_turbo_mode != 0)
+    /* When Turbo is ON (1/2) skip indicator overlay so the latched LED buffer stays clean. */
+    if (g_turbo_mode != 0u)
         return;
 
     /* Pass through to original Caps Lock / Win Lock indicator function */
     FN_08014880();
 }
 
-int handle_press_hid_key(uint32_t keycode) {
-    if (!patch_initialized) {
-        zero_patch_bss();
-        patch_initialized = 1;
-    }
-
-    /* While Turbo mode is active, prevent accidental Caps Lock activation
-     * (HID usage 0x39). Releases still run through fn_08007840 cleanly. */
-    if (g_turbo_mode != 0u && (keycode & 0xFFu) == 0x39u) {
-        return 1;
-    }
-
-    return 0;
-}
-
 /* ── Vendor Command Hook ─────────────────────────────────────────────────── */
 
 /* Capabilities:
- *   bit 7: standard_rt
- *   bit 9: turbo (zero-jitter tight loop)
- *   (fast_scan intentionally omitted: stock 8-sample boxcar + 2-sample EMA kept active)
+ *   bit 7:  standard_rt
+ *   bit 9:  turbo (zero-jitter tight loop)
+ *   bit 10: priority_scan (interleaved per-column priority scan)
+ *   bit 11: cal_latch (paged per-key peak-travel latch for max calibration)
  */
 #define CAP_STANDARD_RT   (1u << 7)
 #define CAP_TURBO         (1u << 9)
-#define CAPABILITIES      (CAP_STANDARD_RT | CAP_TURBO)
+#define CAP_PRIORITY_SCAN (1u << 10)
+#define CAP_CAL_LATCH     (1u << 11)
+#define CAPABILITIES      (CAP_STANDARD_RT | CAP_TURBO | CAP_PRIORITY_SCAN | CAP_CAL_LATCH)
 
-int handle_vendor_cmd(void) {
-    if (!patch_initialized) {
-        zero_patch_bss();
-        patch_initialized = 1;
+__attribute__((noinline, section(".dead2"))) static void put_le32(volatile uint8_t *dst, uint32_t v) {
+    for (uint32_t i = 0u; i < 4u; i++) {
+        dst[i] = (uint8_t)v;
+        v >>= 8;
     }
+}
+
+/* Copy the 8 newest raw ADC ring samples for one key, newest first.
+ * Lives in the cold hole to keep the hot vendor-command case tiny. */
+__attribute__((noinline, section(".dead2")))
+void raw_adc_copy(volatile uint16_t *out, const volatile uint16_t *ring, uint32_t cbc) {
+    for (uint32_t i = 0u; i < 8u; i++) {
+        out[i] = ring[(cbc - i) & 7u];
+    }
+}
+
+__attribute__((section(".text2")))
+int handle_vendor_cmd(void) {
+    ensure_patch_init();
 
     volatile uint8_t *cmd_buf = VENDOR_CMD_BUF;
 
@@ -313,23 +1104,70 @@ int handle_vendor_cmd(void) {
         cmd_buf[5]  = 1;
         cmd_buf[6]  = (uint8_t)(CAPABILITIES & 0xFF);
         cmd_buf[7]  = (uint8_t)((CAPABILITIES >> 8) & 0xFF);
-        cmd_buf[8]  = 'M';
-        cmd_buf[9]  = 'O';
-        cmd_buf[10] = 'N';
-        cmd_buf[11] = 'S';
-        cmd_buf[12] = 'M';
-        cmd_buf[13] = 'O';
-        cmd_buf[14] = 'D';
-        cmd_buf[15] = '\0';
+        put_le32(cmd_buf + 8, 0x534E4F4Du);  /* "MONS" LE */
+        put_le32(cmd_buf + 12, 0x00444F4Du); /* "MOD\0" LE */
         cmd_buf[0]  = 0;   /* mark command handled */
         return 1;          /* intercepted */
+    }
+
+    case 0x07: {
+        /* SET_LEDPARAM: trigger immediate RGB engine redraw and re-open Dim latch */
+        *(volatile uint8_t *)0x20006F60u = 1u;
+        if (g_turbo_mode == 2u) {
+            apply_turbo_state(2u);
+        }
+        return 0;         /* always passthrough to stock SET_LEDPARAM */
+    }
+
+    case 0x1E: {
+        /* SET_MAGNETISM_MAX_CAL: passthrough, but reset our peak latch when a
+         * new max-calibration session starts so progress never leaks between
+         * runs. Stock firmware keeps handling the actual calibration. */
+        if (cmd_buf[3] != 0u) {
+            cal_latch_reset();
+        }
+        return 0;
+    }
+
+    case 0xA3: {
+        /* GET_CAL_LATCH: paged per-key peak travel (0.01 mm) captured while
+         * max calibration is active.
+         * Request:  cmd_buf[3] = page (0..2, 32 keys per page)
+         * Response: 64 bytes at cmd_buf[2] -> 32 little-endian u16 values.
+         */
+        uint32_t base = (uint32_t)cmd_buf[3] * 32u;
+        volatile uint16_t *resp = (volatile uint16_t *)&cmd_buf[2];
+        for (uint32_t i = 0u; i < 32u; i++) {
+            uint32_t k = base + i;
+            resp[i] = (k < CAL_KEY_COUNT) ? g_cal_latch[k] : 0u;
+        }
+        cmd_buf[0] = 0;   /* mark command handled */
+        return 1;         /* intercepted */
+    }
+
+    case 0xA4: {
+        /* GET_RAW_ADC: newest 8 raw ADC samples for one key.
+         * Request:  cmd_buf[3] = col (0..13), cmd_buf[4] = row (0..5)
+         * Response: 16 bytes at cmd_buf[2] -> 8 little-endian u16 samples,
+         *           newest first (the per-key ring the ADC filter reads).
+         */
+        uint32_t idx = (cmd_buf[3] * 6u) + cmd_buf[4];
+        if (idx < 84u) {
+            const volatile uint16_t *ring =
+                (const volatile uint16_t *)(0x20002928u + idx * 16u);
+            raw_adc_copy((volatile uint16_t *)&cmd_buf[2], ring, g_key_cbc[idx]);
+        }
+        cmd_buf[0] = 0;
+        return 1;
     }
 
     case 0x1F: {
         /* SET_RTMODE
          * Request: cmd_buf[3] = mode (0 = traditional, 1 = continuous)
          */
-        g_rt_flavour = cmd_buf[3] & 1;
+        g_rt_flavour = (cmd_buf[3] <= 2u) ? cmd_buf[3] : 0u;
+        g_cfg_dirty = 1u;
+        g_cfg_delay = 2000u;
         cmd_buf[0]   = 0;  /* mark command handled */
         return 1;          /* intercepted */
     }
@@ -343,30 +1181,13 @@ int handle_vendor_cmd(void) {
         return 1;         /* intercepted */
     }
 
-#define LED_CONFIG_FLAGS  ((volatile uint8_t *)0x20005EAC)
-#define LED_FLAG_DISABLE  (1u << 4)
-
     case 0x20: {
-        /* SET_TURBO (global zero-jitter toggle)
+        /* SET_TURBO (persistent zero-jitter toggle via 0x0801F800 NVS log)
          * Request: cmd_buf[3] = mode (0 = off, 1 = blackout, 2 = dim static)
          */
-        uint8_t mode = cmd_buf[3];
-        g_turbo_mode = (mode <= 2u) ? mode : 1u;
-        if (g_turbo_mode == 1u) {
-            /* Latch blanked 0xC0 frame through DMA for 4 passes before gating copies,
-             * and set backlight disable flag (bit 4 of 0x20005EAC). */
-            g_turbo_latch_frames = 4u;
-            *LED_CONFIG_FLAGS |= LED_FLAG_DISABLE;
-        } else if (g_turbo_mode == 2u) {
-            /* Static dim mode: allow host-configured 1/4 brightness RGB to
-             * latch through DMA for 4 passes, then freeze copies/indicator/Caps Lock. */
-            g_turbo_latch_frames = 4u;
-            *LED_CONFIG_FLAGS &= ~LED_FLAG_DISABLE;
-        } else {
-            /* Restore backlight when Turbo is disabled */
-            g_turbo_latch_frames = 0u;
-            *LED_CONFIG_FLAGS &= ~LED_FLAG_DISABLE;
-        }
+        apply_turbo_state(cmd_buf[3]);
+        g_cfg_dirty = 1u;
+        g_cfg_delay = 2000u;
         cmd_buf[0]   = 0;  /* mark command handled */
         return 1;          /* intercepted */
     }
@@ -378,6 +1199,33 @@ int handle_vendor_cmd(void) {
         cmd_buf[3] = g_turbo_mode;
         cmd_buf[0] = 0;   /* mark command handled */
         return 1;         /* intercepted */
+    }
+
+    case 0x21: {
+        /* SET_PRIORITY_MASK
+         * Request: cmd_buf[3] = mode (0=off, 1=FPS, 2=MOBA, 3=key list[5], 0xFF=mask)
+         *          cmd_buf[4..11] = 8-byte LE payload (lo, hi)
+         */
+        uint32_t lo = (uint32_t)cmd_buf[4] | ((uint32_t)cmd_buf[5] << 8)
+                    | ((uint32_t)cmd_buf[6] << 16) | ((uint32_t)cmd_buf[7] << 24);
+        uint32_t hi = (uint32_t)cmd_buf[8] | ((uint32_t)cmd_buf[9] << 8)
+                    | ((uint32_t)cmd_buf[10] << 16) | ((uint32_t)cmd_buf[11] << 24);
+        apply_priority_state(cmd_buf[3], lo, hi);
+        g_cfg_dirty = 1u;
+        g_cfg_delay = 2000u;
+        cmd_buf[0] = 0;
+        return 1;
+    }
+
+    case 0xA1: {
+        /* GET_PRIORITY_MASK
+         * Response: cmd_buf[3] = mode, cmd_buf[4..11] = 8-byte LE payload (lo, hi)
+         */
+        cmd_buf[3] = g_prio_mode;
+        put_le32(cmd_buf + 4, g_prio_lo);
+        put_le32(cmd_buf + 8, g_prio_hi);
+        cmd_buf[0] = 0;
+        return 1;
     }
 
     case 0x22: {
@@ -397,35 +1245,18 @@ int handle_vendor_cmd(void) {
     }
 
     case 0xA2: {
-        /* GET_BENCH (read hardware cycle profiling telemetry)
-         * Response:
-         *   cmd_buf[3] = g_bench_enabled
-         *   cmd_buf[4..7]   = g_loop_time_min (cycles, little-endian)
-         *   cmd_buf[8..11]  = g_loop_time_max (cycles, little-endian)
-         *   cmd_buf[12..15] = g_loop_time_last (cycles, little-endian)
-         *   cmd_buf[16..19] = g_scan_cycles_acc / g_sample_count (avg cycles, LE)
-         *   cmd_buf[20..23] = g_sample_count (LE32)
-         */
+        /* GET_BENCH (read hardware cycle profiling telemetry) */
         cmd_buf[3] = g_bench_enabled;
-
-        uint32_t avg = 0;
-        if (g_sample_count > 0) {
-            avg = g_scan_cycles_acc / g_sample_count;
+        uint32_t vals[5] = {
+            (g_loop_time_min == 0xFFFFFFFFu) ? 0u : g_loop_time_min,
+            g_loop_time_max,
+            g_loop_time_last,
+            (g_sample_count > 0u) ? (g_scan_cycles_acc / g_sample_count) : 0u,
+            g_sample_count,
+        };
+        for (uint32_t j = 0u; j < 5u; j++) {
+            put_le32(cmd_buf + 4u + (j * 4u), vals[j]);
         }
-
-        uint32_t min = (g_loop_time_min == 0xFFFFFFFFu) ? 0 : g_loop_time_min;
-        uint32_t max = g_loop_time_max;
-        uint32_t last = g_loop_time_last;
-        uint32_t count = g_sample_count;
-
-        for (int i = 0; i < 4; i++) {
-            cmd_buf[4 + i]  = (uint8_t)((min >> (i * 8)) & 0xFF);
-            cmd_buf[8 + i]  = (uint8_t)((max >> (i * 8)) & 0xFF);
-            cmd_buf[12 + i] = (uint8_t)((last >> (i * 8)) & 0xFF);
-            cmd_buf[16 + i] = (uint8_t)((avg >> (i * 8)) & 0xFF);
-            cmd_buf[20 + i] = (uint8_t)((count >> (i * 8)) & 0xFF);
-        }
-
         cmd_buf[0] = 0;   /* mark command handled */
         return 1;         /* intercepted */
     }
@@ -445,16 +1276,23 @@ int handle_vendor_cmd(void) {
     case 0xE5: {
         /* GET_MULTI_MAGNETISM
          * Sub-command 0xFB (TOP_DEADZONE) reads out-of-bounds garbage in stock v309.
-         * Return clean zero (0.00mm) top deadzone across all keys.
+         * Return clean zero (0.00mm) top deadzone across all keys and pass every
+         * other sub-command (including calibration) through untouched.
          */
         if (cmd_buf[3] == 0xFBu) {
-            for (int i = 0; i < 56; i++) {
-                cmd_buf[4 + i] = 0;
+            /* The 64-byte response payload starts at cmd_buf[2] (frame byte 0),
+             * exactly like GET_CAL_LATCH/GET_RAW_ADC below. Zeroing from [4]
+             * left the request echo (0xE5,0xFB) as key 0's value -> 0xFBE5
+             * (64485), the very junk this interception exists to remove, and
+             * left the last three keys stale. */
+            volatile uint32_t *resp = (volatile uint32_t *)&cmd_buf[2];
+            for (uint32_t i = 0u; i < 16u; i++) {
+                resp[i] = 0u;
             }
-            cmd_buf[0] = 0;   /* mark command handled */
-            return 1;         /* intercepted */
+            cmd_buf[0] = 0;
+            return 1;
         }
-        return 0;             /* passthrough to stock handler for other sub-commands */
+        return 0;
     }
 
     default:

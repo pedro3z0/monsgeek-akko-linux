@@ -1,0 +1,159 @@
+/*
+ * handlers.c — Standard RT & Extension patch for MonsGeek FUN60 Pro (dev_id 2304, fw v309)
+ *
+ * Provides two hooks:
+ *   1. handle_rt_eval (filter on rt_eval_per_key @ 0x08001FE8):
+ *      When g_rt_flavour == 0 (traditional / standard RT):
+ *        Checks if current travel depth d has risen above the actuation threshold act.
+ *        If d < act: disarms RT by clearing bit key_idx in [state_base + 0x834],
+ *        resets cumulative displacement tracker, and returns 1 (skip original CRT logic).
+ *        If d >= act: returns 0 (let original firmware handle downward firing).
+ *      When g_rt_flavour == 1 (continuous RT / CRT):
+ *        Returns 0 (passes through to original firmware CRT logic unmodified).
+ *
+ *   2. handle_vendor_cmd (filter on vendor_command_dispatch @ 0x08011BF8):
+ *      Intercepts vendor commands before the stock switch table:
+ *        - 0xE7: GET_PATCH_INFO — returns magic 0xCAFE, version 1, capability standard_rt
+ *        - 0x1F: SET_RTMODE     — sets g_rt_flavour (0 = traditional, 1 = continuous)
+ *        - 0x9F: GET_RTMODE     — returns current g_rt_flavour in byte 1 of response payload
+ *      All other commands return 0 (passthrough to original firmware dispatch).
+ */
+
+#include <stdint.h>
+
+/* ── Linker-provided BSS boundaries ─────────────────────────────────────── */
+
+extern uint8_t __patch_bss_start[];
+extern uint8_t __patch_bss_end[];
+
+static void zero_patch_bss(void) {
+    for (uint8_t *p = __patch_bss_start; p < __patch_bss_end; p++)
+        *p = 0;
+}
+
+/* ── Patch State (stored in PATCH_SRAM .bss) ─────────────────────────────── */
+
+static uint8_t patch_initialized;
+
+/* Rapid Trigger flavor:
+ *   0 = traditional / standard RT (disarm when travel rises above actuation) [DEFAULT]
+ *   1 = continuous RT (CRT: stock behavior)
+ */
+static uint8_t g_rt_flavour;
+
+/* ── Firmware Constants ─────────────────────────────────────────────────── */
+
+/* RT state struct: ctx + 12 + key_idx * 44 (stride confirmed from 0x1FF4) */
+#define RT_STATE_OFFSET   12u
+#define RT_STATE_STRIDE   44u
+
+#define RT_DEPTH_OFF      0x18u   /* u16: current travel depth d */
+/* NOTE: RT_ACTU_OFF (0x1A) is NOT the actuation threshold. It is the upper 16
+ * bits of the 64-bit depth value loaded via ldrd at offset 0x18. Depth is 0-400,
+ * so its upper 16 bits are always 0 — reading act there always yielded 0 and
+ * disabled the Standard RT disarm. Actuation points live in the SRAM table below.
+ */
+#define RT_CUMUL_OFF      0x1Cu   /* u32: cumulative displacement */
+
+/* Real per-key actuation threshold SRAM table (confirmed from 0x080069B0).
+ * Low byte: 0x2000101C + 0x38b5 + key_idx
+ * High byte: 0x2000101C + 0x3935 + key_idx
+ */
+#define SRAM_TABLE_BASE   0x2000101Cu
+#define ACT_LOW_OFF       0x38b5u
+#define ACT_HIGH_OFF      0x3935u
+
+/* Default actuation point (0.50mm = 50 counts) used when the SRAM table has not
+ * been populated for a key. set_key_trigger writes PRESS_TRAVEL via
+ * SET_MULTI_MAGNETISM, but that may target a different SRAM buffer than the one
+ * this hook reads; the default keeps the Standard RT disarm functional for
+ * every key regardless. */
+#define RT_DEFAULT_ACTUATION  50u
+
+static inline uint16_t get_actuation_point(uint32_t key_idx) {
+    volatile uint8_t *low  = (volatile uint8_t *)(SRAM_TABLE_BASE + ACT_LOW_OFF);
+    volatile uint8_t *high = (volatile uint8_t *)(SRAM_TABLE_BASE + ACT_HIGH_OFF);
+    uint16_t act = (uint16_t)low[key_idx] | ((uint16_t)high[key_idx] << 8);
+    return act == 0u ? RT_DEFAULT_ACTUATION : act;
+}
+
+/* Active pressed keys bitmask: state_base + 0x818 */
+#define ACTIVE_MASK_OFF   0x818u
+
+/* Armed bitmask: state_base + 0x834 */
+#define ARMED_MASK_OFF    0x834u
+
+/* ── Per-key RT state machine (stored in patch BSS) ──────────────────────────
+ *
+ * States:
+ *   0 = IDLE    — key at rest, armed, waiting to be pressed
+ *   1 = PRESSED — key pressed (d >= act), armed, stock handles firing
+ *   2 = DISARMED— key clearly lifted (d < act), disarmed, waiting for
+ *                 full release before it can fire again
+ *
+ * Disarm happens when d < act (key lifted above actuation). Once disarmed we
+ * stay disarmed until full release (d <= 4) — this prevents column-switch
+ * transients during multi-key typing from causing rapid disarm/re-arm cycles
+ * and key-up / key-down chatter. There is no quick re-arm: a key must be
+ * fully released before it can fire again, which is correct Standard RT.
+ *
+ * Transitions:
+ *   IDLE     --(d >= act)--> PRESSED      (re-arm, stock fires)
+ *   PRESSED  --(d < act && d > 4)--> DISARMED (disarm, skip stock CRT)
+ *   DISARMED --(d <= 4)--> IDLE           (re-arm, full release only)
+ *
+ * While IDLE at rest (d <= 4) we do NOT disarm, so the next press works.
+ * While DISARMED we skip stock CRT entirely (return 1).
+ */
+static uint8_t g_rt_state[64];
+
+#define RT_STATE_IDLE      0u
+#define RT_STATE_PRESSED   1u
+#define RT_STATE_DISARMED  2u
+
+/* Hysteresis band in raw firmware units (0.01mm/unit). 20 = 0.20mm, matching
+ * the default RT sensitivity. Prevents noise dips from disarming a held key. */
+
+static inline uint8_t rt_get_state(uint32_t key_idx) {
+    return g_rt_state[key_idx];
+}
+static inline void rt_set_state(uint32_t key_idx, uint8_t state) {
+    g_rt_state[key_idx] = state;
+}
+
+static inline void set_armed(uint32_t state_base, uint32_t key_idx) {
+    volatile uint32_t *mask = (volatile uint32_t *)(state_base + ARMED_MASK_OFF);
+    *mask |= (1u << key_idx);
+}
+
+/* Vendor command buffer in SRAM (confirmed from literal pool at 0x08011FF8) */
+#define VENDOR_CMD_BUF    ((volatile uint8_t *)0x20006d14)
+
+/* ── Rapid Trigger Evaluation Hook ───────────────────────────────────────── */
+
+static inline void clear_armed(uint32_t state_base, uint32_t key_idx) {
+    volatile uint32_t *mask = (volatile uint32_t *)(state_base + ARMED_MASK_OFF);
+    *mask &= ~(1u << key_idx);
+}
+
+int handle_rt_eval(uint32_t ctx, uint32_t key_idx) {
+    if (!patch_initialized) {
+        zero_patch_bss();
+        patch_initialized = 1;
+    }
+
+    uint32_t state_base = *(volatile uint32_t *)ctx;
+    uint8_t *s = (uint8_t *)(ctx + RT_STATE_OFFSET + key_idx * RT_STATE_STRIDE);
+
+    uint16_t d   = *(uint16_t *)(s + RT_DEPTH_OFF);
+    uint16_t act = get_actuation_point(key_idx);
+
+    /* Adaptive Rest Baseline Stabilizer:
+     * Suppress resting micro-jitter below 0.04mm (< 4 raw units) when idle,
+     * guaranteeing rock-solid zero baseline without artificial spatial deadzones.
+     */
+    if (d < 4u) {
+        *(uint16_t *)(s + RT_DEPTH_OFF) = 0;
+        d = 0;
+    }
+

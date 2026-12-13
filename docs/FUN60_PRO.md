@@ -150,7 +150,7 @@ and the RT stability gate.
 Disassembly of `firmwares/2304-v309/fw_at32.bin` established important corrections to earlier assumptions about the `v309` binary and `firmwares/2304-v309/patch/`:
 - **`0x08001FE8` / `0x08002058` are inside the RY Bootloader (`< 0x08005000`):** Disassembly confirmed `0x08001FE8` is `usbd_tx_fifo_empty_write()` in the bootloader's OTGHS driver (`0x818 = DAINT`, `0x834 = DIEPEMPMSK`, 44-byte endpoint structs), never called by application code. Earlier patches hooking `0x08001FE8` were stripped by `ry-flash` (never active in normal mode) and broke `502A` if flashed via `dfu-util` at `0x08000000`. Both were removed.
 - **Real Mode 0 / Rapid Trigger engine (`0x0800E26C`):** Called from `0x0800E560` (invoked by `0x0800DC64` when depth `>= 20` or transitioning below `20`). `handle_rt_eval(row, col)` now hooks `0x0800E26C` via `mode="filter"` (`r0-r3, r12, lr` preserved; returns `0` to continue into stock evaluation), reading `0x200028BC` (mode), `0x200028C0` (act), `0x200028C4` (rel), `0x200047B8` (depth), `0x2000201C + col*12 + row*2 + 0x2B4` (`rt_armed`), and `0x20005E3C` (pressed bitmap).
-- **Stock ADC filter (`0x08005C10`) & main loop (`0x08014234`, `0x0801424A`) restored:** Bypassing the 8-sample boxcar + 2-sample EMA ADC filter (`0x08005C10` NOP) caused external noise / double key tapping on raw single-sample MUX sweeps. Restoring the stock filter (`CAP_FAST_SCAN` removed; capabilities = `[standard_rt, turbo]`), `cmp r0, #6` USB gating (`0x08014234`), and periodic loop (`0x0801424A`) keeps sweep rate at **`12,401 Hz`** (`80.64 µs` avg via DWT `bench`).
+- **Adaptive 4-sample trimmed-mean + dual-EMA ADC filter (`0x08005C94` → `handle_adc_filter`) & `0x08014234`/`0x0801424A` kept stock:** Raw 1-sample bypass (`0x08005C10` NOP) caused external noise / double tapping on raw MUX sweeps. Replacing only the 8-sample boxcar math at `0x08005C94` with `handle_adc_filter` (4-sample trimmed-mean dropping min/max + adaptive `1/4` steady / `1/2` fast EMA) rejects 100% of single-sample MUX spikes while cutting press/release edge lag. `0x0800DF10`/`0x0800DF22`/`0x0800DF5A` (`0x14 → 0x0A`, `0.10mm` eval gate) and `0x08010F34`/`0x0801255A` (`0x0A → 0x04`, `0.04mm` `rt_stability == 0` reversal hold floor) reduce micro-lift deadbands while preserving steady-state accuracy. (`CAP_FAST_SCAN` omitted; capabilities = `[standard_rt, turbo]`; USB gating `0x08014234` and periodic loop `0x0801424A` kept stock.)
 - **Turbo Mode (`0x20` SET / `0xA0` GET):**
   - Supports three states: `0` = off (stock RGB + Caps Lock active), `1` = `on` (full blackout via `*0x20005EAC |= (1 << 4)`), and `2` = `dim` (static `1/4` brightness RGB with animation/DMA updates frozen).
   - After 4 latch frames in either `on` or `dim`, skips redundant `1,464B` LED `memset` (`0x08014292` → `handle_led_memset`) and `DMA memcpy` (`0x080142B2` → `handle_led_dma_copy`).
@@ -209,6 +209,27 @@ Read: `[0xE5, sub, 0x01, page]` → 64 raw bytes per page.
 - Write, per key: `[0x65, sub, 0, key_index, commit]` + payload. This mirrors
   the vendor web app's own `_sendMagnetismInfoSimpleCMD`, and is the path used
   for every mode and snap-tap write here.
+- **Sub-command `0xFE` is the max-calibration progress table, and it cannot be
+  polled as a completion meter.** It is one u16 per key of *live* travel depth
+  in 0.01 mm, so a released key reads 0 — and the firmware zeroes any entry
+  below 20 counts (0.20 mm) on purpose. A host that counts "entries above
+  threshold" therefore tops out at the number of keys held down at that instant
+  and never reaches 60/60. The stock calibration itself is unaffected: its real
+  accept rule is `restADC - bottomADC > 500` on the per-key sensor values, not
+  the progress table.
+  The MONSMOD patch adds `0xA3 GET_CAL_LATCH` for exactly this: a latched
+  per-key peak table (32 keys/page, 64 bytes at `cmd_buf[2]`) that survives
+  release, reset by `0x1E SET_MAGNETISM_MAX_CAL` when the sweep starts. Stock
+  `0xFE` semantics are untouched so the vendor app keeps working; the driver
+  uses `0xA3` when `PatchInfo::has_cal_latch()`, otherwise falls back to `0xFE`.
+- **User picture display (mode 13) flickers one LED.** On this board the stock
+  UserPicture renderer makes one LED unstable, independent of the stored color
+  or the userpic slot. Rendering in mode 13 and then switching to mode 25
+  ("Per-Key Color") keeps the frame and stops the flicker; this is what
+  `monsgeek-web` does after every per-key RGB write (`USERPIC_LED_MODE` →
+  `PERKEY_LIVE_LED_MODE`). Mode 25 is not visible in the LED-params readback.
+  The right Fn key is matrix index 71 (a non-analog position): it has an LED and
+  accepts RGB, but has no Hall sensor, actuation or travel.
 
 ## 6. Modes and the RT/CRT question
 
@@ -230,7 +251,7 @@ Read: `[0xE5, sub, 0x01, page]` → 64 raw bytes per page.
   - **Live testing notes (2026-11-27 / 2026-11-29):**
     - **Case B (Resolved):** Missed single normal keypresses initially reported after flashing `fw_at32_patched.bin` were caused by uncalibrated post-`ry-flash` state (`ry-flash` wipes config/calibration); running `iot_driver calibrate` / `calibrate --rest-only` after flashing resolved them cleanly.
     - **Case A (Resolved):** Previously, requiring `is_pressed == 0` before disarming left shallow taps that lifted above `act` by less than `rt_release` stuck held down. Disassembly of `0x0800E26C` identified the clean release helper (`0x08010A44`), so `handle_rt_eval` now immediately releases the key and clears `rt_armed` once `d < disarm_floor`, with `0.05mm` hysteresis preventing boundary double-taps.
-    - **Turbo Mode notes:** `fw_at32_patched.bin` supports `off` (`0`), `on` (`1`, blackout), and `dim` (`2`, static `1/4` RGB + frozen DMA/memset after 4 latch frames), blocking Caps Lock presses (`0x080078FC`, `HID 0x39`) in both `on` and `dim`. Both `iot_driver turbo off|on|dim` CLI and the TUI `Turbo Mode` spinner control all three states (verified live at `12,509.8 Hz` / `79.94 µs` avg in `dim`). Remaining minor note: `g_turbo_mode` in SRAM resets to `0` across power cycles.
+    - **Turbo Mode notes:** `fw_at32_patched.bin` supports `off` (`0`), `on` (`1`, blackout), and `dim` (`2`, static `1/4` RGB + frozen DMA/memset after 4 latch frames), blocking Caps Lock presses (`0x080078FC`, `HID 0x39`) in both `on` and `dim`. Both `iot_driver turbo off|on|dim` CLI and the TUI `Turbo Mode` spinner control all three states (verified live at `12,509.8 Hz` / `79.94 µs` avg in `dim`), and `SET_TURBO` (`0x20`) persists across power cycles via an append-only 512-slot log in internal flash sector `0x0801F800–0x0801FFFF`.
 
   **Getting the firmware.** The image the vendor serves is **DEFLATE-compressed,
   not encrypted** (49,431 -> 124,668 bytes; an earlier note here calling it
@@ -266,6 +287,59 @@ Both also appear in milder form on the settings path: `GET_REPORT` (0x83),
 *previous* command's response, so a GET is worth retrying until it echoes the
 command that was sent.
 
+The keymatrix has the same one-command lag: a `GET_KEYMATRIX`/`GET_FN` issued
+immediately after `SET_KEYMATRIX`/`SET_FN` returned the state *before* the
+write. The web layers editor therefore polls the read-back until the new value
+appears (bounded) instead of trusting a single read.
+
+### 7.1 Phantom SnapTap dots were an accepted zero page, not a stored pair
+
+`GET_MULTI_MAGNETISM` (0xE5) is the exception to the retry rule above: its
+64-byte reply **carries no command echo**, so there is nothing in the frame that
+says which sub-command or page it belongs to. `FlowControlTransport::query_page`
+can only check the length. A foreign or zero-filled 64-byte report is therefore
+accepted as a page.
+
+The SnapTap bind table (`sub 0x09`) is one byte per key with `0xFF` = unbound.
+An all-zero page decodes as "every key is bound to key index 0", and index 0 is
+a matrix gap on this board. Before the fix, the web UI filtered only `0xFF`, so
+*every* key got a grey SnapTap dot and the pair list rendered `Esc ↔ ?` — which
+is why keys like Tab and CapsLock appeared "SnapTap enabled" without ever being
+paired. A live dump proved the stored table was untouched (`ff` × 84, stable
+across repeated reads), so nothing was set on the device.
+
+Fix (host side only, firmware semantics untouched):
+
+- `board::valid_snaptap_partner` requires a **mutual** binding between two real
+  analog keys; self-references, gap indices and one-sided bindings are ignored.
+- The web UI additionally requires the partner to exist in the snapshot before
+  painting a dot or listing a pair.
+- `mag-raw <subcmd> --pages N --repeat M` dumps raw pages so this class of
+  problem can be bisected without guessing.
+
+### 7.2 Priority Scan entries are real stored state, and are now auditable
+
+Unlike SnapTap, `GET_PRIORITY_MASK` (0xA1) echoes its command and returns the
+patch's canonicalised list, so a misread is rejected by the echo check. A
+stored mode-3 mask always ends in `FF` padding (the encoder's fingerprint) and
+is appended to the patch NVS log at `0x0801F800`, then re-applied on boot.
+
+Two consequences:
+
+- An entry can only exist because a host sent `SET_PRIORITY_MASK` (0x21). Stock
+  v309 has no handler for 0x21, and the stock app never sends patch-only
+  opcodes, so the writer was this driver/UI/CLI, not the vendor software.
+- The old web UI could arm the priority picker from the Settings tab while the
+  keyboard lived on another tab; the picker stayed active invisibly and the
+  next ordinary key click wrote Priority Scan instead of selecting the key.
+  That is the most likely way a key the user never picked (e.g. Tab) ended up in
+  the list. The picker now jumps to the keyboard when armed, cancels on tab
+  change and on `Esc`, and shows its state in the toolbar.
+
+Every persistent write is also logged by the server as
+`[write] priority-scan ...`, `[write] snaptap ...` and `[write] key ...`, with
+the exact payload, so "why is this set?" has an answer next time.
+
 ## 8. Where this stands in the driver
 
 Measured against `79c45f1`. "Not handled" means the repository does not do it
@@ -274,9 +348,9 @@ gap is visible rather than implied.
 
 | finding | driver today | handled |
 |---|---|---|
-| Read gate after a magnetism commit | `MAGNETISM_SETTLE_MS = 250` (`monsgeek-keyboard/src/lib.rs`) is the delay *inside* the final per-key write (`send_with_delay`). There is no stateful gate, so a read issued from a later call can still land on a shifted table | no |
-| Rate read-back after `SET_REPORT` | `set_polling_rate` sends `[0, code]` and returns; `get_polling_rate` reads immediately, inside the window where v309 still serves the previous code | no |
-| Identity plausibility | `get_device_id` / `get_version` accept the first frame whose echo matches; a foreign frame that happens to echo can still flip the precision | no |
+| Read gate after a magnetism commit | **Handled in `monsgeek-keyboard/src/lib.rs`.** Enforces a 2 s gate (`MAGNETISM_READ_GATE`) since the last committed magnetism write before `get_magnetism` reads tables back, plus `400 ms` (`POLLING_RATE_READ_GATE`) after `set_polling_rate` and `250 ms` settle per committed write. | yes |
+| Rate read-back after `SET_REPORT` | Enforced via `POLLING_RATE_READ_GATE` (`400 ms`) in `KeyboardInterface::get_polling_rate` (`monsgeek-keyboard/src/lib.rs`). | yes |
+| Identity plausibility | `get_device_id` / `get_version` retry once after `20 ms` if a stale `0x8F` frame returns `0`. | yes |
 | Top deadzone (0xFB) | **Handled by MONSMOD patch + driver guard.** `handle_vendor_cmd` intercepts `0x65/sub=0xFB` (SET) and `0xE5/sub=0xFB` (GET) in firmware, returning clean 0.00mm across all keys without touching the stock dispatch table. Driver `set_top_deadzone_all` and `get_all_triggers` skip the 0xFB transaction on unpatched v309 via `get_patch_info()` version gate in `monsgeek-keyboard/src/lib.rs`. | yes |
 | Precision from the version word | thresholds 1280 / 768 → ×200 / ×100 / ×10 (`monsgeek-transport/src/protocol.rs`, `Precision`) | yes |
 | `0x80` RT flag kept orthogonal to the base mode, unknown bases preserved | `KeyMode` / `ModeByte` (`monsgeek-keyboard/src/magnetism.rs`) | yes |
@@ -286,7 +360,10 @@ gap is visible rather than implied.
 | KBOPTION layout, including 25 ms RT-stability steps | `KeyboardOptions` (`monsgeek-keyboard/src/settings.rs`) | yes |
 | This model's board facts | `data/devices.json` / `data/device_matrices.json`: id 2304, 61 keys, 4 layers, magnetism, 8000 Hz, matrix `ry5088_akko_fun60pro_1m_8k` | yes |
 | Standard RT armed mask disarm | Stock CRT (`0x0800E26C`) only clears `rt_armed` when `d < 10` (`0.10mm`). Current `MONSMOD` (`v1 [standard_rt, turbo]`) hooks `0x0800E26C` via `handle_rt_eval(row, col)`, clearing `rt_armed` (`0x2000201C + col*12 + row*2 + 0x2B4`) when `is_pressed == 0` and `d < disarm_floor`. *(Updated from the earlier misidentified `0x08001FE8` bootloader hook; see §3.5 / §6 for open live-testing issue.)* | partial |
-| Stock ADC filter & main loop stability | Restored stock 8-sample boxcar + 2-sample EMA (`0x08005C10`), USB configured check (`0x08014234`), and periodic loop (`0x0801424A`) to eliminate raw-ADC double tapping; `CAP_FAST_SCAN` omitted. | yes |
+| Max-cal progress (`0xFE` zeroes entries under 0.20 mm) | Read path is handled: `poll_max_calibration` uses the patch's `0xA3` latch when present (`has_cal_latch()`) and falls back to stock `0xFE` otherwise. Stock `0xFE` is still a live-depth table, so the fallback completion test stays a host heuristic (`CAL_DONE_DEPTH_RAW = 300` = 3.00 mm). Correctness never depends on the meter: the firmware's own accept rule does the real work. | yes (host side) |
+| Priority Scan (`0x21`/`0xA1`, patch-only) | `get_priority_mask` / `set_priority_mask` behind `PatchInfo::has_priority_scan()`; `board::decode_priority_keys` / `encode_priority_key_list` implement mode 1 (WASD mask) and mode 3 (canonical key list padded with `0xFF`, max 5 keys); reads are echo-validated. Every write is logged by the server (`[write] priority-scan ...`). | yes |
+| SnapTap bind table misreads (`0x09`, no command echo) | `board::valid_snaptap_partner` only reports a pair when the binding is **mutual** between two real analog keys; self-references, matrix gaps and one-sided writes are dropped, and the UI skips pairs whose partner is absent from the snapshot. `mag-raw <sub> --pages N --repeat M` dumps raw pages for bisecting this class of problem. | yes |
+| Stock ADC filter & main loop stability | Custom ADC filter: `handle_adc_filter` replaces the stock 8-sample boxcar at `0x08005C94` with a 4-sample trimmed mean (drop min/max) plus a 3-tier adaptive EMA (`1/4` stationary, `1/2` moderate, `3/4` fast edge). The raw 1-sample bypass (`0x08005C10`) stays reverted, and the USB configured check (`0x08014234`) and periodic loop (`0x0801424A`) stay stock to avoid raw-ADC double tapping; `CAP_FAST_SCAN` omitted. | yes |
 | Default bottom deadzone | Stock driver default was 0.3mm. Changed to 0.0mm in `TravelSettings::default()` (`iot_driver_linux/src/profile/types.rs`) and auto-applied by `set-rt standard` (`triggers.rs`). | yes |
 
 ## 9. Rules for not bricking it
@@ -302,3 +379,54 @@ gap is visible rather than implied.
 - Rule of thumb: **dump before you poke.** The captured dumps for this board,
   including the factory state it shipped with, are in
   `iot_driver_linux/tests/fixtures/fun60pro/`.
+
+## 10. Switch and travel specs (what the vendor says vs. what the firmware does)
+
+Source: MonsGeek's FUN60 Pro & Max product page (monsgeek.com), the Akko Glare
+datasheet, and this repo's own device database / firmware.
+
+**Akko Glare Magnetic Switch** (the HE switch shipped in the FUN60):
+
+| Property | Value |
+|---|---|
+| Type | Linear magnetic (Hall effect), PC top / POM stem / PC bottom, LED diffuser |
+| Total travel | **3.4 mm** |
+| Initial force | 25 gf min |
+| Actuation force | 40 ± 5 gf at 2.0 mm |
+| Bottom-out force | 48 gf max |
+| Initial magnetic flux | 95 + 15 GS (1.6 mm PCB) |
+| Bottom-out magnetic flux | 589 + 50 GS (1.6 mm PCB) |
+
+The very light 25 gf initial force is why a resting finger already sits
+~0.3 mm into the stroke ("switches rest ~0.3 mm depressed", §5/CLI `depth`): the
+spring barely resists a hand.
+
+**Travel range.** Total travel is 3.4 mm and the vendor driver exposes
+actuation from 0.1 to 3.4 mm (with no bottom deadzone the practical ceiling is
+~3.3 mm). The firmware models 0-4.00 mm in 0.01 mm units and the protocol's
+generic maximum is 4.0 mm, so a host that accepts 4.0 mm can write an actuation
+point the switch can never reach. The driver now caps at 3.4 mm for dev_id 2304
+(`KeyboardInterface::max_travel_mm`).
+
+**Precision claims.** Marketing says "0.005 mm RT" and Amazon says 0.005 mm
+actuation steps; this v309 unit reports precision from the version word
+(`0x0309 >= 768`) as **0.01 mm**. 0.005 mm is a newer-firmware / different-model
+claim. Trust the version word, not the box (see §2).
+
+**Key counts are inconsistent across sources:** `data/devices.json` says 61
+keys, `data/device_matrices.json` has 60 named positions, and the runtime scan
+extent is 84 matrix slots. The matrix is sparse (14 columns × 6 rows) and 60
+positions carry keys; the 61st is not in the matrix (Fn is a layer modifier, not
+a matrix key). Treat 60 as the matrix key count and 84 as the scan extent.
+
+## 11. RT flavours and patch layout (December 2026)
+
+- `0x1F`/`0x9F` select three RT engines: `0` bounded (3-state, default), `1`
+  continuous (stock CRT), `2` relative (peak/valley with Schmitt re-arm).
+  `get_rt_flavour` now masks two bits; the web UI offers all three.
+- The MONSMOD patch no longer fits in the 4 KB hole alone: `.text2` lives at
+  `0x08020000`, the erased gap inside the app region before config
+  (`0x08028000`). The flashed image therefore extends past `0x08020000`; the
+  bootloader erases and accepts that whole region.
+- ADC filtering uses a trimmed mean plus movement-accumulated EMA tiers, and
+  patch NVS saves are deferred until the keyboard is idle.

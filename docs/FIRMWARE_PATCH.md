@@ -344,10 +344,25 @@ The dongle uses a HID Feature report instead of a vendor command because 0xE7 is
 | 5 | `speed_gate_nop` | — | USB speed check NOPd |
 | 6 | `anim_engine` | On-device animation engine (0xEA) | — |
 | 7 | `standard_rt` | Standard Rapid Trigger engine (disarms above actuation point) | — |
-| 8 | `fast_scan` | Raw 1-sample ADC fast path (~6,000 Hz sweep) | — |
+| 8 | `fast_scan` | Raw 1-sample ADC fast path (~6,000 Hz sweep) — **removed**, the bypass was reverted to stock | — |
 | 9 | `turbo` | Zero-jitter main loop + native firmware LED blanking | — |
+| 10 | `priority_scan` | Interleaved per-column priority scan (max 5 keys, `0x21`/`0xA1`) | — |
+| 11 | `cal_latch` | Paged per-key peak-travel latch for max calibration (`0xA3`) | — |
 
-Current values: MONSMOD (M1 V5) = 0x004F, MONSMOD (FUN60 Pro) = 0x0380, MONSDON = 0x0031.
+Current values: MONSMOD (M1 V5) = 0x004F, MONSDON = 0x0031,
+MONSMOD (FUN60 Pro v309) = **0x0E80** as built (`standard_rt | turbo |
+priority_scan | cal_latch`). The FUN60 Pro currently running 0x0680 predates
+the calibration latch — bit 11 only appears after the next flash.
+
+The FUN60 Pro (dev_id 2304) has its own patch tree at
+`firmwares/2304-v309/patch/` and its own hook set; see
+[RAPID_TRIGGER_DEADZONE.md](RAPID_TRIGGER_DEADZONE.md) §3 for the hook points,
+the extension opcodes and the calibration latch.
+
+Its patch also has a second code region (`.text2`) at `0x08020000`, the erased
+gap inside the app area before config; `hooks.py` splices it alongside the stock
+holes. Current FUN60 Pro capabilities are `standard_rt | turbo | priority_scan |
+cal_latch` (`0x0E80`).
 
 ### Symbol export pipeline
 

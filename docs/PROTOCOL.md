@@ -1141,7 +1141,7 @@ Disable: [0x1B, 0x00, 0, 0, 0, 0, 0, checksum]
 | 0x5037 | Dongle | Other models |
 | 0x5027 | Bluetooth | M1 V5 HE BT |
 | 0x5029 | Wired | TITAN68HE |
-| 0x502D | Wired | X65HE |
+| 0x502D | Wired | FUN60 PRO / X65HE (shared PID — use the firmware device id) |
 | 0x4007 | Wired | Generic wired |
 | 0x4012 | Bluetooth | Generic BT |
 

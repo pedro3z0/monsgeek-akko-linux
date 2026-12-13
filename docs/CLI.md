@@ -329,8 +329,9 @@ Pick the Rapid-Trigger flavour on either firmware.
 
 ```bash
 iot_driver rt-flavour                # show the current flavour
-iot_driver rt-flavour traditional    # classic RT: release = actuation - sensitivity
-iot_driver rt-flavour continuous     # CRT: low release point, re-fires in the band
+iot_driver rt-flavour traditional    # bounded: releases just under actuation, holds until re-press
+iot_driver rt-flavour continuous     # CRT: stock relative engine
+iot_driver rt-flavour relative       # peak/valley tracking with Schmitt re-arm (patched fw)
 ```
 
 On custom (ry5088-flasher) firmware this flips the real engine switch
@@ -476,9 +477,10 @@ Bind (or clear) hardware `Fn + W/A/S/D` to `Up/Left/Down/Right` in the active
 profile's Fn layer (works persistently on hardware without any daemon running):
 
 ```bash
-iot_driver fn-arrows          # Show current Fn+WASD binding state
-iot_driver fn-arrows on       # Map Fn+W/A/S/D -> Up/Left/Down/Right
-iot_driver fn-arrows off      # Reset Fn+W/A/S/D to fall-through
+iot_driver fn-arrows          # Show current Fn+WASD binding state & saved preference
+iot_driver fn-arrows on       # Map Fn+W/A/S/D -> Up/Left/Down/Right across Fn/OS layers & remember
+iot_driver fn-arrows off      # Reset Fn+W/A/S/D to fall-through & remember
+iot_driver fn-arrows apply    # Reapply saved Fn+WASD preference if needed
 ```
 
 **Aliases:** `wasd-arrows`, `fn-wasd`
@@ -695,7 +697,8 @@ measure from the rest position instead.
 
 ## Firmware Commands
 
-Firmware tools (dry-run only, no actual flashing).
+Firmware tools: validate and dry-run are read-only; `firmware flash <file> --yes`
+actually writes the device (and wipes its config).
 
 ### firmware info
 
