@@ -973,6 +973,21 @@
       </div>
       <div class="depth-list" id="fnSummary"><span class="sub">Loading…</span></div>
     </div>
+
+    <div class="card" style="margin-top:16px;">
+      <div class="card-hdr">
+        <div>
+          <h2>Import Wooting Profile</h2>
+          <p class="sub">Paste a Wooting profile code or link. Per-key actuation, Rapid Trigger, key remap, Mod-Tap and SOCD are imported; RGB, DKS and gamepad settings are not.</p>
+        </div>
+      </div>
+      <div class="btn-row">
+        <input id="wootingCode" placeholder="Profile code or Wootabase link" style="min-width:320px;" />
+        <button class="chip" id="wootingFetchBtn">Fetch</button>
+        <button class="primary" id="wootingApplyBtn" style="display:none;">Apply to Keyboard</button>
+      </div>
+      <div class="sub" id="wootingSummary" style="margin-top:8px;"></div>
+    </div>
     <div class="two-col" style="margin-top:16px;">
       <div class="card">
         <div class="card-hdr">
@@ -1163,14 +1178,6 @@
             <span class="sub">mm</span>
           </div>
         </div>
-
-        <div class="setting-row">
-          <div>
-            <div class="slider-label">Swap WASD &amp; Arrow Keys</div>
-            <div class="slider-desc">Hardware swap of W/A/S/D with arrows.</div>
-          </div>
-          <label class="toggle"><input type="checkbox" id="wasdSwapChk" /> Enabled</label>
-        </div>
       </div>
 
       <div class="card" id="calCard">
@@ -1254,6 +1261,7 @@
             <option value="fn1">Fn table (Mac)</option>
           </select>
           <button id="layerReloadBtn">Reload</button>
+          <button class="chip" id="layerWasdBtn">WASD → Arrows</button>
           <button class="chip" id="layerBackupBtn">Download Backup</button>
           <button class="chip" id="layerRestoreBtn">Restore Backup</button>
           <input type="file" id="layerRestoreFile" accept="application/json,.json" style="display:none" />
@@ -1289,21 +1297,6 @@
           </div>
         </div>
       </div>
-    </div>
-
-    <div class="card" style="margin-top:16px;">
-      <div class="card-hdr">
-        <div>
-          <h2>Import Wooting Profile</h2>
-          <p class="sub">Paste a Wooting profile code or link. Per-key actuation, Rapid Trigger, key remap, Mod-Tap and SOCD are imported; RGB, DKS and gamepad settings are not.</p>
-        </div>
-      </div>
-      <div class="btn-row">
-        <input id="wootingCode" placeholder="Profile code or Wootabase link" style="min-width:320px;" />
-        <button class="chip" id="wootingFetchBtn">Fetch</button>
-        <button class="primary" id="wootingApplyBtn" style="display:none;">Apply to Keyboard</button>
-      </div>
-      <div class="sub" id="wootingSummary" style="margin-top:8px;"></div>
     </div>
   </section>
 
@@ -1646,7 +1639,6 @@ function renderStatus(snap) {
 
   document.getElementById("rtStabSel").value = String(snap.options.rt_stability);
   document.getElementById("antiMistouchChk").checked = !!snap.options.anti_mistouch;
-  document.getElementById("wasdSwapChk").checked = !!snap.options.wasd_swap;
   document.getElementById("topDz").value = Number(snap.top_deadzone_mm ?? 0).toFixed(2);
   document.getElementById("topDzRange").value = snap.top_deadzone_mm ?? 0;
   if (snap.led) {
@@ -3174,12 +3166,10 @@ document.getElementById("saveOptsBtn").onclick = async () => {
     const r = await api("/api/options", "POST", {
       rt_stability: Number(document.getElementById("rtStabSel").value),
       anti_mistouch: document.getElementById("antiMistouchChk").checked,
-      wasd_swap: document.getElementById("wasdSwapChk").checked,
     });
     patchSnap(s => {
       s.options.rt_stability = r.rt_stability;
       s.options.anti_mistouch = r.anti_mistouch;
-      s.options.wasd_swap = r.wasd_swap;
     });
     const dz = Number(document.getElementById("topDz").value) || 0;
     const r2 = await api("/api/top-deadzone", "POST", { mm: dz });
@@ -3452,6 +3442,30 @@ function selectLayerKey(idx) {
 }
 
 document.getElementById("layerReloadBtn").onclick = () => loadLayers();
+document.getElementById("layerWasdBtn").onclick = async () => {
+  if (!state.snap || !state.layerData) return;
+  const q = layerRequest();
+  const byName = new Map(state.snap.keys.map(k => [k.name, k.index]));
+  // HID usages: W=26 A=4 S=22 D=7; arrows Up=82 Left=80 Down=81 Right=79.
+  const mapping = [["W", 26, 82], ["A", 4, 80], ["S", 22, 81], ["D", 7, 79]];
+  const w = state.layerData.find(e => e.index === byName.get("W"));
+  const toArrows = !w || w.code !== 82;
+  const btn = document.getElementById("layerWasdBtn");
+  btn.disabled = true;
+  try {
+    for (const [name, letter, arrow] of mapping) {
+      const idx = byName.get(name);
+      if (idx === undefined) continue;
+      await api("/api/layers", "POST", {
+        profile: q.profile, layer: q.layer, fn_sys: q.fn_sys, key: idx,
+        usage: toArrows ? arrow : letter,
+      });
+    }
+    await loadLayers();
+    toast(toArrows ? "WASD mapped to arrow keys on this layer" : "WASD restored on this layer");
+  } catch (err) { toast(err.message, true); }
+  finally { btn.disabled = false; }
+};
 document.getElementById("layerSel").onchange = () => loadLayers();
 document.getElementById("layerProfileSel").onchange = () => loadLayers();
 document.getElementById("layerCancelBtn").onclick = () => {
