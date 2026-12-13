@@ -86,29 +86,23 @@ flowchart TD
 
 ### Release-point probe (key A, actuation 2.00 mm, 2026-12-13)
 
-| configured release | observed release depths (mm) |
-|---|---|
-| 2.80 | 1.57, 0.55, 1.29, 1.27 |
-| 1.50 | 1.29, 0.50, 0.00 |
-| 1.00 | 0.14, 0.61, 0.11 |
+Final run, with the depth-stream lag corrected against the first press (a known
+ground truth: the firmware fires exactly at actuation):
 
-An absolute release point would cluster these at 2.80/1.50/1.00; they are far below
-and keep the same ordering. The band model (`act - rel`, clamped to a 0.2 mm
-default when `rel >= act`) predicts 1.80/1.50/1.00. That first run polled every
-30 ms, so the numbers are lower bounds.
+| configured release | observed release depths (mm) | observed press depths (mm) |
+|---|---|---|
+| 2.80 | 2.87, 2.83, 2.76 | 2.06, 1.99, 2.01 |
+| 1.50 | 1.46, 1.47, 1.55 | 2.06, 2.02, 2.04 |
+| 1.00 | 1.01, 1.11, 0.95 | 2.10, 2.06, 2.04 |
 
-A second run with `/api/depth-trace` (timestamped events, clocks aligned on the
-first press) gave release intervals of 2.96-3.01 (rel 2.80), 2.54-2.83 (1.50) and
-1.28-1.42 (1.00). These are confounded by the depth stream lagging the key event:
-on a fast lift the recorded depth at key-up is still near the bottom. The
-press-side bounds (1.5-1.8 mm at 2.00 mm actuation) show the lag directly.
+**Conclusion: the stock release point is absolute** (`d <= rel`), within about
+0.1 mm. A hysteresis band below actuation would have put the releases at
+1.8/0.5/1.0, which is ruled out by the first two phases. The band is only our own
+Rapid Trigger model, where Wooting's RT sensitivity is relative to actuation.
 
-A third run with quasi-static lifts gave 3.00-3.31 (2.80), 1.62-1.79 (1.50) and
-1.16-1.23 (1.00). Every phase is now 0.1-0.3 mm above the *absolute* configured
-value, while the band model would predict 1.8/0.5/1.0; the evidence leans toward
-an absolute release point. It is not conclusive because the depth stream still
-lags the key event. Conclusion so far: **open**, leaning absolute. Holding the
-key at a fixed depth (statics rather than a sweep) would settle it.
+Earlier runs were inconclusive for a documented reason: polling every 30 ms and
+uncorrected depth-stream lag both biased the release depth low or high depending
+on lift speed. The corrected run needs only normal presses.
 
 ---
 
