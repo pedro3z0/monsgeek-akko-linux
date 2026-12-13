@@ -400,20 +400,33 @@ fn handle_connection(
             })?;
             Ok(json!({ "ok": true, "mode": r.mode }))
         }),
-        ("POST", "/api/reset") => with_board(state, |ctx| {
-            // Return the patch-side settings to stock first: the vendor
-            // factory reset does not touch our NVS log or the gamepad runtime.
-            let _ = crate::gamepad::apply(
-                crate::gamepad::GamepadSettings::default(),
-                ctx.kb.clone(),
-                ctx.precision,
-            );
-            let _ = ctx.kb.set_turbo_mode(0);
-            let _ = ctx.kb.set_rt_flavour(0);
-            let _ = ctx.kb.set_priority_mask(0, 0);
-            ctx.kb.reset().map_err(|e| e.to_string())?;
-            Ok(json!({ "ok": true }))
-        }),
+        ("POST", "/api/reset") => {
+            let result = with_board(state, |ctx| {
+                // Return the patch-side settings to stock first: the vendor
+                // factory reset does not touch our NVS log or the gamepad
+                // runtime.
+                let _ = crate::gamepad::apply(
+                    crate::gamepad::GamepadSettings::default(),
+                    ctx.kb.clone(),
+                    ctx.precision,
+                );
+                let _ = ctx.kb.set_turbo_mode(0);
+                let _ = ctx.kb.set_rt_flavour(0);
+                let _ = ctx.kb.set_priority_mask(0, 0);
+                // 0x01 reboots the device while the report is in flight, so a
+                // transport error here usually means it worked. Treat it as
+                // success and let the next request's reconnect decide.
+                let _ = ctx.kb.reset();
+                Ok(json!({ "ok": true }))
+            });
+            if result.is_ok() {
+                // Drop the cached handle: the board just re-enumerated.
+                if let Ok(mut guard) = state.lock() {
+                    *guard = None;
+                }
+            }
+            result
+        }
         ("GET", "/api/gamepad") => Ok(json!({
             "ok": true,
             "running": crate::gamepad::is_running(),

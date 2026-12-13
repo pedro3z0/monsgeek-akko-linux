@@ -790,8 +790,7 @@
           </div>
           <select id="rtFlavourSel">
             <option value="0">Bounded RT (Recommended, releases just under actuation)</option>
-            <option value="1">Continuous RT (stock relative engine)</option>
-            <option value="2">Relative RT (Wooting-like, experimental)</option>
+            <option value="1">Relative RT (Wooting-like, stock engine)</option>
           </select>
         </div>
 
@@ -2818,9 +2817,12 @@ document.getElementById("factoryResetBtn").onclick = async (e) => {
   btn.disabled = true;
   try {
     await api("/api/reset", "POST", {});
-    toast("Keyboard reset to defaults");
-    await new Promise((r) => setTimeout(r, 1500));
+    toast("Keyboard reset to stock defaults");
+    // The board reboots while handling the reset; give it time to come back
+    // before the first status read, then reload both panels.
+    await new Promise((r) => setTimeout(r, 2500));
     refresh();
+    loadGamepad();
   } catch (err) {
     toast(err.message, true);
   } finally {

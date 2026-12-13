@@ -385,6 +385,10 @@ typedef void (*fn_key_event_t)(uint8_t col, uint32_t row, uint32_t zero, uint32_
 #define STD_RT_HYST_MAX     50u
 #define STD_RT_HYST_DEFAULT 20u
 #define RT_STATE_COUNT      84u
+/* Below this travel the key is treated as fully at rest. Rest is ~0.06mm
+ * (measured max deviation), and the firmware's own eval gate is 0.10mm; the
+ * old 0.04mm floor was below the real rest and never reset the state. */
+#define RT_REST_COUNTS      10u
 
 /* Vendor command buffer in SRAM (confirmed from literal pool at 0x08011FF8) */
 #define VENDOR_CMD_BUF      ((volatile uint8_t *)0x20006d14)
@@ -421,6 +425,11 @@ static inline uint32_t std_rt_hysteresis(uint32_t act, uint32_t rel) {
     if (act > 1u && h >= act) {
         h = act - 1u;
     }
+    /* Never let the band eat more than half the actuation: at a shallow
+     * 0.4mm actuation a 0.2mm band leaves almost no press range. */
+    if (act > 2u && h > act / 2u) {
+        h = act / 2u;
+    }
     return h;
 }
 
@@ -441,7 +450,7 @@ static void handle_rt_relative(uint32_t row, uint32_t col) {
         (volatile uint16_t *)(RT_SLOT_BASE + slot_off + RT_ARMED_OFF);
 
     uint8_t dir = g_rt_rel_dir[idx];
-    if (d <= 4u) {
+    if (d <= RT_REST_COUNTS) {
         g_rt_rel_dir[idx] = 0u;
         g_rt_peak[idx] = 0u;
         g_rt_valley[idx] = 0u;
@@ -470,14 +479,14 @@ static void handle_rt_relative(uint32_t row, uint32_t col) {
         }
         return;
     }
-    /* Released: hold until a real re-press past actuation. */
+    /* Released. Re-arm at actuation, never at the old peak: requiring a
+     * return to the deepest press made a key unresponsive after any deep
+     * stroke (the "stuck while strafing" report). Below actuation keep it
+     * disarmed so the release cannot chatter. */
     if (d < g_rt_valley[idx]) {
         g_rt_valley[idx] = (uint16_t)d;
     }
-    /* Schmitt re-arm: return to the old peak (a full re-press of the same
-     * distance) before firing again. Re-arming at actuation alone re-fired on
-     * every small oscillation while a key was held. */
-    if (d >= act && d >= g_rt_peak[idx]) {
+    if (d >= act) {
         g_rt_rel_dir[idx] = 1u;
         g_rt_peak[idx] = (uint16_t)d;
         *armed = 1u;
@@ -499,12 +508,11 @@ int handle_rt_eval(uint32_t row, uint32_t col) {
         return 0;
     }
 
-    if (g_rt_flavour == 2u) {
-        handle_rt_relative(row, col);
-        return 0;
-    }
     if (g_rt_flavour != 0u) {
-        return 0;   /* continuous: stock CRT */
+        /* Continuous / relative: the stock engine already tracks a per-key
+         * reference depth and applies rt_press / rt_lift separately, so any
+         * host-side reimplementation on top of it only fights its state. */
+        return 0;
     }
 
     uint32_t idx = (col * 6u) + row;
@@ -518,7 +526,7 @@ int handle_rt_eval(uint32_t row, uint32_t col) {
     /* True rest: forget the cycle. (Rest often reads a few counts above zero
      * because the very light Glare spring sits depressed under finger weight,
      * so this is deliberately only a floor, not the re-arm condition.) */
-    if (d <= 4u) {
+    if (d <= RT_REST_COUNTS) {
         g_rt_state[idx] = 0u;
         return 0;
     }
@@ -528,19 +536,24 @@ int handle_rt_eval(uint32_t row, uint32_t col) {
     if (st == 0u) {
         if (d >= act) {
             g_rt_state[idx] = 1u;   /* stock fires on this press */
+            *rt_armed_ptr = 1u;    /* a previous hold may have left it clear */
         }
         return 0;
     }
 
     if (st == 2u) {
-        /* Released: keep RT disarmed until a real re-press past actuation.
-         * Clearing the armed flag every scan is what stops the column-switch
-         * transients that used to cause key-up/key-down chatter. */
-        if (d >= act) {
-            g_rt_state[idx] = 1u;   /* let stock handle the new press */
-            return 0;
+        /* Released. Hold the disarm only inside the release band (d <= floor):
+         * clearing the armed flag all the way up to actuation left light
+         * re-presses unable to fire, i.e. a stuck key. Between the band and
+         * actuation stock may re-arm normally. */
+        uint32_t h2 = std_rt_hysteresis(act, *KEY_REL_ADDR);
+        uint32_t floor2 = (act > h2) ? (act - h2) : 1u;
+        if (d <= floor2) {
+            *rt_armed_ptr = 0u;
+        } else if (d >= act) {
+            g_rt_state[idx] = 1u;
+            *rt_armed_ptr = 1u;   /* make sure the re-press can fire */
         }
-        *rt_armed_ptr = 0u;
         return 0;
     }
 
@@ -778,11 +791,14 @@ void handle_matrix_scan_exit(void) {
     } else {
         /* 1:1 interleave with back-to-back single-column guard:
          * Never scans the same column on two consecutive cycles even with 1 active key. */
-        uint8_t slot = (uint8_t)(g_prio_slot ^ 1u);
+        /* 2:1 background:priority schedule. Pure 1:1 halved the effective
+         * rate of every non-priority key; this still boosts priority columns
+         * while leaving background two thirds of the passes. */
+        g_prio_slot = (uint8_t)((g_prio_slot + 1u) % 3u);
         uint8_t picked_prio = 0u;
         next_col = col_done;
 
-        if (slot != 0u) {
+        if (g_prio_slot == 2u) {
             uint8_t c = g_prio_cursor;
             for (uint32_t k = 0u; k < 14u; k++) {
                 c = (uint8_t)((c + 1u < 14u) ? (c + 1u) : 0u);
@@ -798,10 +814,8 @@ void handle_matrix_scan_exit(void) {
         }
 
         if (picked_prio != 0u) {
-            g_prio_slot = 1u;
             g_scan_is_prio_slot = 1u;
         } else {
-            g_prio_slot = 0u;
             uint8_t nc = (uint8_t)(g_seq_cursor + 1u);
             if (nc >= 14u) {
                 nc = 0u;

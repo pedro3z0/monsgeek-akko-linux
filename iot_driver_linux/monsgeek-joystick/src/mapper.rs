@@ -10,6 +10,10 @@ use std::collections::HashMap;
 pub struct AxisMapper {
     /// Current depth (in mm) for each key index
     key_depths: HashMap<u8, f32>,
+    /// Per-key rest baseline: the lowest depth ever seen. Subtracted from the
+    /// raw depth so the ~0.06 mm rest and any finger-weight offset do not leak
+    /// into the axis as a permanent drift.
+    key_rest: HashMap<u8, f32>,
     /// Computed axis values (cached for display)
     axis_values: HashMap<AxisId, i32>,
 }
@@ -19,18 +23,33 @@ impl AxisMapper {
     pub fn new() -> Self {
         Self {
             key_depths: HashMap::new(),
+            key_rest: HashMap::new(),
             axis_values: HashMap::new(),
         }
     }
 
-    /// Update a key's depth value
+    /// Update a key's depth value and its rest baseline.
     pub fn update_key_depth(&mut self, key_index: u8, depth_mm: f32) {
+        let rest = self.key_rest.entry(key_index).or_insert(depth_mm);
+        // Downward only: converges to true rest on release and can never
+        // absorb a deliberate press. Upward drift (temperature) is left to
+        // calibration rather than tracked here.
+        if depth_mm < *rest {
+            *rest = depth_mm;
+        }
         self.key_depths.insert(key_index, depth_mm);
     }
 
-    /// Get current depth for a key
+    /// Get current depth for a key, relative to its rest baseline.
     pub fn get_key_depth(&self, key_index: u8) -> f32 {
-        self.key_depths.get(&key_index).copied().unwrap_or(0.0)
+        let depth = self.key_depths.get(&key_index).copied().unwrap_or(0.0);
+        let rest = self.key_rest.get(&key_index).copied().unwrap_or(0.0);
+        (depth - rest).max(0.0)
+    }
+
+    /// The learned rest baseline for a key (0.0 if never seen).
+    pub fn get_key_rest(&self, key_index: u8) -> f32 {
+        self.key_rest.get(&key_index).copied().unwrap_or(0.0)
     }
 
     /// Clear depth for a key (key released / no data)
@@ -181,6 +200,23 @@ mod tests {
             deadzone_percent: 0.0,
             curve_exponent: 1.0,
         }
+    }
+
+    #[test]
+    fn rest_baseline_is_subtracted_and_only_tracks_down() {
+        let mut m = AxisMapper::new();
+        // Key rests at 0.06mm: baseline learns it, output is zero.
+        m.update_key_depth(9, 0.06);
+        assert_eq!(m.get_key_depth(9), 0.0);
+        // A press is measured from rest.
+        m.update_key_depth(9, 0.56);
+        assert!((m.get_key_depth(9) - 0.50).abs() < 1e-6);
+        // A higher "rest" reading must not raise the baseline (it would eat presses).
+        m.update_key_depth(9, 0.10);
+        assert!((m.get_key_rest(9) - 0.06).abs() < 1e-6);
+        // Returning lower re-learns the true rest.
+        m.update_key_depth(9, 0.02);
+        assert!((m.get_key_rest(9) - 0.02).abs() < 1e-6);
     }
 
     #[test]
