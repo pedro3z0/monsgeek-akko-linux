@@ -15,7 +15,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use monsgeek_keyboard::KeyboardInterface;
+use monsgeek_keyboard::{KeyboardInterface, Precision, TravelDepth};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -38,6 +38,8 @@ pub struct ImportKey {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub actuation_mm: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_mm: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rt_press_mm: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -110,6 +112,12 @@ fn round2(value: f32) -> f32 {
     (value * 100.0).round() / 100.0
 }
 
+/// Release point that gives Rapid Trigger the same band Wooting uses: it
+/// releases `sensitivity` below actuation, never above 0.10 mm.
+fn rt_release(actuation: f32, sensitivity: f32) -> f32 {
+    round2((actuation - sensitivity).max(0.10))
+}
+
 /// HID usage name translated to this board's matrix naming.
 fn our_key_name(usage: u8) -> &'static str {
     match crate::board::hid_usage_name(usage) {
@@ -139,6 +147,7 @@ pub fn build_plan(
     doc: &Value,
     code: &str,
     max_travel: f32,
+    precision: Precision,
 ) -> Result<ImportPlan, String> {
     let data = doc.get("data").unwrap_or(doc);
     let remap = data
@@ -182,6 +191,7 @@ pub fn build_plan(
             index,
             name: kb.matrix_key_name(index as usize).to_string(),
             actuation_mm: None,
+            release_mm: None,
             rt_press_mm: None,
             rt_lift_mm: None,
             rapid_trigger: None,
@@ -205,6 +215,21 @@ pub fn build_plan(
     }
 
     let mut per_key_rt_seen = false;
+    // Release is the RT hysteresis floor in this firmware: the band is
+    // actuation - release. Wooting has no release field, so it is derived from
+    // the imported actuation and the RT sensitivity instead of left at the
+    // board default (which is above actuation and therefore ignored).
+    let current = if rapid_trigger_enabled {
+        kb.get_all_triggers().ok()
+    } else {
+        None
+    };
+    let current_actuation = |index: u8| -> Option<f32> {
+        current
+            .as_ref()
+            .and_then(|all| all.press_travel.get(index as usize))
+            .map(|&raw| TravelDepth::from_raw(raw).to_mm(precision))
+    };
     if let Some(list) = analog
         .and_then(|a| a.get("perKeyRapidTrigger"))
         .and_then(Value::as_array)
@@ -221,10 +246,16 @@ pub fn build_plan(
             match resolve(&pos) {
                 Some(index) => {
                     ensure(&mut keys, index, kb);
+                    let actuation = keys
+                        .get(&index)
+                        .and_then(|k| k.actuation_mm)
+                        .or_else(|| current_actuation(index))
+                        .unwrap_or(1.0);
                     if let Some(key) = keys.get_mut(&index) {
                         key.rapid_trigger = Some(true);
                         key.rt_press_mm = Some(sensitivity);
                         key.rt_lift_mm = Some(sensitivity);
+                        key.release_mm = Some(rt_release(actuation, sensitivity));
                     }
                 }
                 None => skipped_positions += 1,
@@ -241,7 +272,7 @@ pub fn build_plan(
     }
     if rapid_trigger_enabled {
         notes.push(format!(
-            "Wooting has one RT sensitivity ({sensitivity:.2} mm); it is applied to both the press and lift thresholds."
+            "Wooting has one RT sensitivity ({sensitivity:.2} mm); it is applied to both the press and lift thresholds, and release is derived as actuation minus that band."
         ));
     }
     notes.push("Key remap, RGB, DKS and gamepad settings are not imported.".to_string());
@@ -297,5 +328,12 @@ mod tests {
         assert_eq!(usage_from_byte(41), Some(44)); // Space
         assert_eq!(usage_from_byte(99), Some(224)); // Left Ctrl
         assert_eq!(usage_from_byte(0), None);
+    }
+
+    #[test]
+    fn rt_release_stays_below_actuation() {
+        assert_eq!(rt_release(1.0, 0.15), 0.85);
+        assert_eq!(rt_release(0.2, 0.15), 0.1);
+        assert_eq!(rt_release(3.0, 0.5), 2.5);
     }
 }

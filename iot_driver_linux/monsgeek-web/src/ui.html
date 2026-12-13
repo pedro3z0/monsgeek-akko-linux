@@ -3329,6 +3329,7 @@ document.getElementById("wootingApplyBtn").onclick = async () => {
       await api("/api/key", "POST", {
         keys: [k.index],
         actuation_mm: k.actuationMm,
+        release_mm: k.releaseMm,
         rt_press_mm: k.rtPressMm,
         rt_lift_mm: k.rtLiftMm,
         rt: k.rapidTrigger,

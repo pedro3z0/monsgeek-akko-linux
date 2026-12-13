@@ -544,7 +544,7 @@ fn handle_connection(
             // must not stall every other request.
             let doc = crate::wooting::fetch_profile(&code)?;
             let plan = with_board(state, |ctx| {
-                crate::wooting::build_plan(&ctx.kb, &doc, &code, ctx.max_travel_mm)
+                crate::wooting::build_plan(&ctx.kb, &doc, &code, ctx.max_travel_mm, ctx.precision)
             })?;
             audit(format!(
                 "wooting-import code={code} keys={} skipped={}",
