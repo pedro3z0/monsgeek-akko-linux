@@ -770,6 +770,32 @@
         </select>
       </div>
     </div>
+    <div class="two-col" style="margin-top:16px;">
+      <div class="card">
+        <div class="card-hdr">
+          <div>
+            <h2>Press Counts</h2>
+            <p class="sub">Per key, counted when it crosses its actuation point.</p>
+          </div>
+          <button class="chip" id="pressResetBtn">Reset</button>
+        </div>
+        <div class="depth-list" id="pressCounts">
+          <span class="sub">Start the live monitor to count presses.</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-hdr">
+          <div>
+            <h2>Press Log</h2>
+            <p class="sub">Most recent first, with the depth it reached.</p>
+          </div>
+        </div>
+        <div class="depth-list" id="pressLog">
+          <span class="sub">No presses yet.</span>
+        </div>
+      </div>
+    </div>
   </section>
 
   <!-- TAB 2: SNAPTAP -->
@@ -1080,32 +1106,6 @@
       </div>
     </div>
 
-    <div class="two-col" style="margin-top:16px;">
-      <div class="card">
-        <div class="card-hdr">
-          <div>
-            <h2>Press Counts</h2>
-            <p class="sub">Per key, counted when it crosses its actuation point.</p>
-          </div>
-          <button class="chip" id="pressResetBtn">Reset</button>
-        </div>
-        <div class="depth-list" id="pressCounts">
-          <span class="sub">Start the live monitor to count presses.</span>
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="card-hdr">
-          <div>
-            <h2>Press Log</h2>
-            <p class="sub">Most recent first, with the depth it reached.</p>
-          </div>
-        </div>
-        <div class="depth-list" id="pressLog">
-          <span class="sub">No presses yet.</span>
-        </div>
-      </div>
-    </div>
   </section>
 </main>
 

@@ -36,6 +36,8 @@ pub enum AxisProperty {
     NegativeKey,
     Deadzone,
     Curve,
+    MinTravel,
+    MaxTravel,
 }
 
 /// Keyboard connection status
@@ -275,6 +277,18 @@ impl App {
                         (axis.calibration.curve_exponent + delta * 0.1).clamp(0.2, 5.0);
                     self.mark_dirty();
                 }
+                AxisProperty::MinTravel => {
+                    axis.calibration.min_travel_mm = (axis.calibration.min_travel_mm
+                        + delta * 0.05)
+                        .clamp(0.0, axis.calibration.max_travel_mm - 0.1);
+                    self.mark_dirty();
+                }
+                AxisProperty::MaxTravel => {
+                    axis.calibration.max_travel_mm = (axis.calibration.max_travel_mm
+                        + delta * 0.05)
+                        .clamp(axis.calibration.min_travel_mm + 0.1, 4.0);
+                    self.mark_dirty();
+                }
                 _ => {}
             }
         }
@@ -290,5 +304,7 @@ fn axis_properties() -> Vec<AxisProperty> {
         AxisProperty::NegativeKey,
         AxisProperty::Deadzone,
         AxisProperty::Curve,
+        AxisProperty::MinTravel,
+        AxisProperty::MaxTravel,
     ]
 }

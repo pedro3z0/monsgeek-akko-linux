@@ -324,8 +324,12 @@ fn render_axis_details(frame: &mut Frame, app: &App, area: Rect) {
         axis.calibration.deadzone_percent
     )));
     lines.push(Line::from(format!(
-        "Curve: {:.1}",
-        axis.calibration.curve_exponent
+        "Curve: {:.1} (S-mix {:.1})",
+        axis.calibration.curve_exponent, axis.calibration.curve_mix
+    )));
+    lines.push(Line::from(format!(
+        "Travel: {:.2}-{:.2} mm",
+        axis.calibration.min_travel_mm, axis.calibration.max_travel_mm
     )));
 
     let widget = Paragraph::new(lines);
