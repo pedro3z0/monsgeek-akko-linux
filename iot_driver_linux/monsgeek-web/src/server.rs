@@ -577,6 +577,17 @@ fn handle_connection(
             ));
             serde_json::to_value(plan).map_err(|e| e.to_string())
         }),
+        ("GET", "/api/raw-adc") => query_opt_u64(&req.query, "key")
+            .ok_or_else(|| "missing key parameter".to_string())
+            .and_then(|v| u8::try_from(v).map_err(|_| "key out of range".to_string()))
+            .and_then(|key| {
+                with_board(state, |ctx| {
+                    let col = key / 6;
+                    let row = key % 6;
+                    ctx.kb.get_raw_adc(col, row).map_err(|e| e.to_string())
+                })
+                .map(|samples| json!({ "ok": true, "key": key, "samples": samples }))
+            }),
         ("GET", "/api/dks") => query_opt_u64(&req.query, "key")
             .ok_or_else(|| "missing key parameter".to_string())
             .and_then(|v| u8::try_from(v).map_err(|_| "key out of range".to_string()))

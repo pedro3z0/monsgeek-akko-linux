@@ -58,6 +58,18 @@ flowchart TD
    - `handle_vendor_cmd` keeps a per-key table in patch SRAM for `0x65` (SET, both paged and per-key forms) and serves it on `0xE5` (GET).
    - `handle_adc_filter` clamps the reported depth to zero below the per-key value and passes travel above it unchanged, so it removes rest noise without adding pre-travel or shrinking the usable travel. The filter state stays on the raw estimate, so changing the deadzone cannot skew its velocity tier.
 
+### Measured rest behaviour (FUN60 Pro, 2026-12-13)
+
+- Over 20 s of idle depth polling, the firmware produced **no depth events**: it only
+  reports changes, and resting keys did not move by a reportable amount.
+- Raw 12-bit ADC samples (`GET_RAW_ADC` via `/api/raw-adc`, 80 calls x 8 samples per
+  key) sit on a ~2200-count baseline with σ ≈ 1-4 counts. The full travel span is on
+  the order of 2000 counts, so electrical noise is roughly 0.002-0.007 mm.
+- Consequence: at 0.1 mm actuation the failure mode is the ~0.06 mm rest offset and
+  mechanical movement, not sensor noise. A top deadzone that covers the offset
+  removes it; a smaller one cannot help. The firmware's 0.10 mm rest gate also means
+  RT at ≤0.1 mm actuation can never leave the IDLE state.
+
 ---
 
 ## 3. Firmware Hook Implementation (`firmwares/2304-v309/patch/`)
