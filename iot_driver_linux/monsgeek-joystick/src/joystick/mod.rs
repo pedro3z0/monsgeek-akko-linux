@@ -21,13 +21,51 @@ pub use windows::VirtualJoystick;
 pub const AXIS_MIN: i32 = -32767;
 pub const AXIS_MAX: i32 = 32767;
 
-/// Face buttons exposed by the virtual pad.
+/// Buttons exposed by the virtual pad (Xbox 360 set).
+#[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GamepadButton {
-    A,
+    A = 0,
     B,
     X,
     Y,
+    Lb,
+    Rb,
+    Back,
+    Start,
+    Guide,
+    L3,
+    R3,
+    DpadUp,
+    DpadDown,
+    DpadLeft,
+    DpadRight,
+}
+
+impl GamepadButton {
+    pub const COUNT: usize = 15;
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::A,
+        Self::B,
+        Self::X,
+        Self::Y,
+        Self::Lb,
+        Self::Rb,
+        Self::Back,
+        Self::Start,
+        Self::Guide,
+        Self::L3,
+        Self::R3,
+        Self::DpadUp,
+        Self::DpadDown,
+        Self::DpadLeft,
+        Self::DpadRight,
+    ];
+
+    /// Stable index into a fixed array.
+    pub const fn index(self) -> usize {
+        self as usize
+    }
 }
 
 /// Errors from virtual joystick operations

@@ -12,7 +12,7 @@ use vigem_client::{Client, TargetId, XButtons, XGamepad, XTarget, Xbox360Wired};
 pub struct VirtualJoystick {
     target: XTarget,
     axis_values: HashMap<AxisId, i32>,
-    button_values: HashMap<GamepadButton, bool>,
+    button_values: [bool; GamepadButton::COUNT],
 }
 
 fn vigem_err(e: vigem_client::Error) -> JoystickError {
@@ -31,14 +31,10 @@ impl VirtualJoystick {
         for &axis in axes {
             axis_values.insert(axis, 0);
         }
-        let mut button_values = HashMap::new();
-        for b in [GamepadButton::A, GamepadButton::B, GamepadButton::X, GamepadButton::Y] {
-            button_values.insert(b, false);
-        }
         let mut joystick = Self {
             target,
             axis_values,
-            button_values,
+            button_values: [false; GamepadButton::COUNT],
         };
         // `wait_ready` can return just before the target accepts its first
         // report (observed as win error 259). Retry briefly instead of failing
@@ -106,8 +102,8 @@ impl VirtualJoystick {
             }
         }
         for &(button, pressed) in buttons {
-            if self.button_values.get(&button) != Some(&pressed) {
-                self.button_values.insert(button, pressed);
+            if self.button_values[button.index()] != pressed {
+                self.button_values[button.index()] = pressed;
                 changed = true;
             }
         }
@@ -118,8 +114,8 @@ impl VirtualJoystick {
     fn flush(&mut self) -> Result<(), JoystickError> {
         // XButtons is a transparent u16 wrapper; its constants are u16 flags.
         let mut mask = 0u16;
-        for (button, pressed) in self.button_values.iter() {
-            if !*pressed {
+        for button in GamepadButton::ALL {
+            if !self.button_values[button.index()] {
                 continue;
             }
             mask |= match button {
@@ -127,6 +123,17 @@ impl VirtualJoystick {
                 GamepadButton::B => XButtons::B,
                 GamepadButton::X => XButtons::X,
                 GamepadButton::Y => XButtons::Y,
+                GamepadButton::Lb => XButtons::LB,
+                GamepadButton::Rb => XButtons::RB,
+                GamepadButton::Back => XButtons::BACK,
+                GamepadButton::Start => XButtons::START,
+                GamepadButton::Guide => XButtons::GUIDE,
+                GamepadButton::L3 => XButtons::LTHUMB,
+                GamepadButton::R3 => XButtons::RTHUMB,
+                GamepadButton::DpadUp => XButtons::UP,
+                GamepadButton::DpadDown => XButtons::DOWN,
+                GamepadButton::DpadLeft => XButtons::LEFT,
+                GamepadButton::DpadRight => XButtons::RIGHT,
             };
         }
         let buttons = XButtons::from(mask);

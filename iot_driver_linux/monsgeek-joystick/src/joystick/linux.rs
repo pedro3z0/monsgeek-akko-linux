@@ -13,7 +13,7 @@ pub struct VirtualJoystick {
     device: VirtualDevice,
     /// Current axis values (for change detection)
     axis_values: HashMap<AxisId, i32>,
-    button_values: HashMap<GamepadButton, bool>,
+    button_values: [bool; GamepadButton::COUNT],
 }
 
 impl VirtualJoystick {
@@ -25,10 +25,9 @@ impl VirtualJoystick {
 
         // Add gamepad buttons for Steam Input compatibility
         let mut keys = AttributeSet::<Key>::new();
-        keys.insert(Key::BTN_SOUTH);
-        keys.insert(Key::BTN_EAST);
-        keys.insert(Key::BTN_NORTH);
-        keys.insert(Key::BTN_WEST);
+        for b in GamepadButton::ALL {
+            keys.insert(button_to_key(b));
+        }
         builder = builder
             .with_keys(&keys)
             .map_err(JoystickError::CreateDevice)?;
@@ -48,15 +47,10 @@ impl VirtualJoystick {
         for &axis_id in axes {
             axis_values.insert(axis_id, 0);
         }
-        let mut button_values = HashMap::new();
-        for b in [GamepadButton::A, GamepadButton::B, GamepadButton::X, GamepadButton::Y] {
-            button_values.insert(b, false);
-        }
-
         Ok(Self {
             device,
             axis_values,
-            button_values,
+            button_values: [false; GamepadButton::COUNT],
         })
     }
 
@@ -80,8 +74,8 @@ impl VirtualJoystick {
             }
         }
         for &(button, pressed) in buttons {
-            if self.button_values.get(&button) != Some(&pressed) {
-                self.button_values.insert(button, pressed);
+            if self.button_values[button.index()] != pressed {
+                self.button_values[button.index()] = pressed;
                 events.push(InputEvent::new_now(
                     evdev::EventType::KEY,
                     button_to_key(button).0,
@@ -159,6 +153,17 @@ fn button_to_key(button: GamepadButton) -> Key {
         GamepadButton::B => Key::BTN_EAST,
         GamepadButton::X => Key::BTN_NORTH,
         GamepadButton::Y => Key::BTN_WEST,
+        GamepadButton::Lb => Key::BTN_TL,
+        GamepadButton::Rb => Key::BTN_TR,
+        GamepadButton::Back => Key::BTN_SELECT,
+        GamepadButton::Start => Key::BTN_START,
+        GamepadButton::Guide => Key::BTN_MODE,
+        GamepadButton::L3 => Key::BTN_THUMBL,
+        GamepadButton::R3 => Key::BTN_THUMBR,
+        GamepadButton::DpadUp => Key::BTN_DPAD_UP,
+        GamepadButton::DpadDown => Key::BTN_DPAD_DOWN,
+        GamepadButton::DpadLeft => Key::BTN_DPAD_LEFT,
+        GamepadButton::DpadRight => Key::BTN_DPAD_RIGHT,
     }
 }
 

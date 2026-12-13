@@ -10,9 +10,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use monsgeek_joystick::{
-    AxisId, GamepadButton, VirtualJoystick,
-};
+use monsgeek_joystick::{AxisId, GamepadButton, VirtualJoystick};
 use monsgeek_keyboard::{KeyboardInterface, Precision};
 use monsgeek_transport::VendorEvent;
 use serde::{Deserialize, Serialize};
@@ -31,11 +29,22 @@ pub enum GamepadControl {
     ButtonB,
     ButtonX,
     ButtonY,
+    ButtonLb,
+    ButtonRb,
+    ButtonBack,
+    ButtonStart,
+    ButtonGuide,
+    ButtonL3,
+    ButtonR3,
+    DpadUp,
+    DpadDown,
+    DpadLeft,
+    DpadRight,
 }
 
 impl GamepadControl {
     /// All controls, in UI order.
-    pub const ALL: [GamepadControl; 10] = [
+    pub const ALL: [GamepadControl; 21] = [
         GamepadControl::XPos,
         GamepadControl::XNeg,
         GamepadControl::YPos,
@@ -46,7 +55,40 @@ impl GamepadControl {
         GamepadControl::ButtonB,
         GamepadControl::ButtonX,
         GamepadControl::ButtonY,
+        GamepadControl::ButtonLb,
+        GamepadControl::ButtonRb,
+        GamepadControl::ButtonBack,
+        GamepadControl::ButtonStart,
+        GamepadControl::ButtonGuide,
+        GamepadControl::ButtonL3,
+        GamepadControl::ButtonR3,
+        GamepadControl::DpadUp,
+        GamepadControl::DpadDown,
+        GamepadControl::DpadLeft,
+        GamepadControl::DpadRight,
     ];
+
+    /// The virtual-pad button this control drives, if any.
+    pub fn button(self) -> Option<GamepadButton> {
+        Some(match self {
+            Self::ButtonA => GamepadButton::A,
+            Self::ButtonB => GamepadButton::B,
+            Self::ButtonX => GamepadButton::X,
+            Self::ButtonY => GamepadButton::Y,
+            Self::ButtonLb => GamepadButton::Lb,
+            Self::ButtonRb => GamepadButton::Rb,
+            Self::ButtonBack => GamepadButton::Back,
+            Self::ButtonStart => GamepadButton::Start,
+            Self::ButtonGuide => GamepadButton::Guide,
+            Self::ButtonL3 => GamepadButton::L3,
+            Self::ButtonR3 => GamepadButton::R3,
+            Self::DpadUp => GamepadButton::DpadUp,
+            Self::DpadDown => GamepadButton::DpadDown,
+            Self::DpadLeft => GamepadButton::DpadLeft,
+            Self::DpadRight => GamepadButton::DpadRight,
+            _ => return None,
+        })
+    }
 }
 
 /// A key bound to a gamepad control.
@@ -201,12 +243,10 @@ impl GamepadRuntime {
                     (AxisId::Z, trigger_value(0.0)),
                     (AxisId::RZ, trigger_value(0.0)),
                 ];
-                let neutral_buttons = [
-                    (GamepadButton::A, false),
-                    (GamepadButton::B, false),
-                    (GamepadButton::X, false),
-                    (GamepadButton::Y, false),
-                ];
+                let neutral_buttons: Vec<_> = GamepadButton::ALL
+                    .iter()
+                    .map(|&b| (b, false))
+                    .collect();
                 let mut radial_active = false;
                 while !flag.load(Ordering::Relaxed) {
                     match events.try_recv() {
@@ -228,9 +268,13 @@ impl GamepadRuntime {
 
                                 let mut sticks = [0f32; 4]; // X+, X-, Y+, Y-
                                 let mut triggers = [0f32; 2]; // LT, RT
-                                let mut buttons = [false; 4]; // A, B, X, Y
+                                let mut buttons = [false; GamepadButton::COUNT];
                                 for b in &bindings {
                                     let v = depths[b.key as usize & 127];
+                                    if let Some(gb) = b.control.button() {
+                                        buttons[gb.index()] |= v >= 0.5;
+                                        continue;
+                                    }
                                     match b.control {
                                         GamepadControl::XPos => sticks[0] = sticks[0].max(v),
                                         GamepadControl::XNeg => sticks[1] = sticks[1].max(v),
@@ -242,10 +286,7 @@ impl GamepadRuntime {
                                         GamepadControl::RightTrigger => {
                                             triggers[1] = triggers[1].max(v)
                                         }
-                                        GamepadControl::ButtonA => buttons[0] |= v >= 0.5,
-                                        GamepadControl::ButtonB => buttons[1] |= v >= 0.5,
-                                        GamepadControl::ButtonX => buttons[2] |= v >= 0.5,
-                                        GamepadControl::ButtonY => buttons[3] |= v >= 0.5,
+                                        _ => {}
                                     }
                                 }
 
@@ -272,12 +313,10 @@ impl GamepadRuntime {
                                     (AxisId::Z, trigger_value(triggers[0])),
                                     (AxisId::RZ, trigger_value(triggers[1])),
                                 ];
-                                let btns = [
-                                    (GamepadButton::A, buttons[0]),
-                                    (GamepadButton::B, buttons[1]),
-                                    (GamepadButton::X, buttons[2]),
-                                    (GamepadButton::Y, buttons[3]),
-                                ];
+                                let btns: Vec<_> = GamepadButton::ALL
+                                    .iter()
+                                    .map(|&b| (b, buttons[b.index()]))
+                                    .collect();
                                 if joystick.update(&axes, &btns).is_err() {
                                     let _ = joystick.update(&neutral_axes, &neutral_buttons);
                                     break;

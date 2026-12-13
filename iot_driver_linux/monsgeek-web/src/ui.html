@@ -519,6 +519,14 @@
   .gp-face .gp-ctl { position: absolute; width: 44px; height: 44px; border-radius: 50%; }
   .gp-y { left: 44px; top: 0; color: #f4d07a; } .gp-b { right: 0; top: 44px; color: #f47a7a; }
   .gp-x { left: 0; top: 44px; color: #7aaef4; } .gp-a { left: 44px; bottom: 0; color: #7ad17a; }
+  .gp-bumpers { display: flex; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+  .gp-bumpers .gp-ctl { flex: 1; height: 30px; border-radius: 8px; }
+  .gp-stick .gp-center { position: absolute; left: 45px; top: 45px; width: 42px; height: 42px; border-radius: 50%; font-size: 11px; }
+  .gp-lower { display: flex; justify-content: space-between; align-items: flex-end; margin-top: 16px; gap: 16px; }
+  .gp-dpad { display: grid; grid-template-columns: repeat(3, 36px); grid-template-rows: repeat(3, 30px); gap: 3px; }
+  .gp-dpad .gp-ctl { padding: 0; font-size: 11px; }
+  .gp-sys { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; max-width: 190px; }
+  .gp-sys .gp-ctl { padding: 4px 7px; font-size: 11px; }
 </style>
 </head>
 <body>
@@ -2095,6 +2103,17 @@ const GP_CONTROLS = [
   ["button_b", "B Button"],
   ["button_x", "X Button"],
   ["button_y", "Y Button"],
+  ["button_lb", "LB (left bumper)"],
+  ["button_rb", "RB (right bumper)"],
+  ["button_back", "Back"],
+  ["button_start", "Start"],
+  ["button_guide", "Guide"],
+  ["button_l3", "L3 (left stick click)"],
+  ["button_r3", "R3 (right stick click)"],
+  ["dpad_up", "D-Pad Up"],
+  ["dpad_down", "D-Pad Down"],
+  ["dpad_left", "D-Pad Left"],
+  ["dpad_right", "D-Pad Right"],
 ];
 
 let GP = {
@@ -2141,14 +2160,29 @@ function renderGamepad() {
       <div class="gp-triggers">
         ${chip("left_trigger", "LT", "gp-trigger")}${chip("right_trigger", "RT", "gp-trigger")}
       </div>
+      <div class="gp-bumpers">
+        ${chip("button_lb", "LB", "")}${chip("button_rb", "RB", "")}
+      </div>
       <div class="gp-main">
         <div class="gp-stick">
           ${chip("y_pos", "Y+", "gp-up")}${chip("x_neg", "X-", "gp-left")}
           ${chip("x_pos", "X+", "gp-right")}${chip("y_neg", "Y-", "gp-down")}
+          ${chip("button_l3", "L3", "gp-center")}
         </div>
         <div class="gp-face">
           ${chip("button_y", "Y", "gp-y")}${chip("button_b", "B", "gp-b")}
           ${chip("button_x", "X", "gp-x")}${chip("button_a", "A", "gp-a")}
+        </div>
+      </div>
+      <div class="gp-lower">
+        <div class="gp-dpad">
+          <span></span>${chip("dpad_up", "\u25B2", "")}<span></span>
+          ${chip("dpad_left", "\u25C0", "")}<span></span>${chip("dpad_right", "\u25B6", "")}
+          <span></span>${chip("dpad_down", "\u25BC", "")}<span></span>
+        </div>
+        <div class="gp-sys">
+          ${chip("button_back", "Back", "")}${chip("button_guide", "Guide", "")}
+          ${chip("button_start", "Start", "")}${chip("button_r3", "R3", "")}
         </div>
       </div>
     </div>
