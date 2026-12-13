@@ -71,6 +71,9 @@ pub struct GamepadSettings {
     pub enabled: bool,
     pub deadzone_percent: f32,
     pub curve_exponent: f32,
+    /// 0 = exponent curve, 1 = smoothstep S-curve.
+    #[serde(default)]
+    pub curve_mix: f32,
     /// Rest baseline in mm. Normally 0 after calibration; raise it if resting
     /// fingers keep the key partly depressed (visible as axis drift at
     /// deadzone 0).
@@ -99,6 +102,7 @@ impl Default for GamepadSettings {
             enabled: false,
             deadzone_percent: 5.0,
             curve_exponent: 1.0,
+            curve_mix: 0.0,
             min_travel_mm: default_min_travel(),
             max_travel_mm: default_max_travel(),
             bindings: default_bindings(),
@@ -134,7 +138,7 @@ impl GamepadSettings {
 const MAX_BINDINGS: usize = 32;
 
 /// Bipolar axis from two unipolar key depths, with deadzone and response curve.
-fn axis_value(pos: f32, neg: f32, deadzone: f32, curve: f32) -> i32 {
+fn axis_value(pos: f32, neg: f32, deadzone: f32, curve: f32, mix: f32) -> i32 {
     let combined = (pos - neg).clamp(-1.0, 1.0);
     let dz = deadzone.clamp(0.0, 0.99);
     let v = if combined.abs() < dz {
@@ -143,7 +147,12 @@ fn axis_value(pos: f32, neg: f32, deadzone: f32, curve: f32) -> i32 {
         let sign = combined.signum();
         sign * ((combined.abs() - dz) / (1.0 - dz))
     };
-    let curved = v.signum() * v.abs().powf(curve);
+    let sign = v.signum();
+    let x = v.abs().clamp(0.0, 1.0);
+    let exp = x.powf(curve);
+    let s = x * x * (3.0 - 2.0 * x);
+    let m = mix.clamp(0.0, 1.0);
+    let curved = sign * (exp * (1.0 - m) + s * m).clamp(0.0, 1.0);
     (curved * 32767.0).round() as i32
 }
 
@@ -179,6 +188,7 @@ impl GamepadRuntime {
         let bindings = settings.bindings;
         let deadzone = settings.deadzone_percent;
         let curve = settings.curve_exponent;
+        let curve_mix = settings.curve_mix;
         let max_travel = settings.max_travel_mm;
         let min_travel = settings.min_travel_mm;
         let span = (max_travel - min_travel).max(0.1);
@@ -224,8 +234,8 @@ impl GamepadRuntime {
                                 }
 
                                 let axes = [
-                                    (AxisId::X, axis_value(sticks[0], sticks[1], deadzone, curve)),
-                                    (AxisId::Y, axis_value(sticks[2], sticks[3], deadzone, curve)),
+                                    (AxisId::X, axis_value(sticks[0], sticks[1], deadzone, curve, curve_mix)),
+                                    (AxisId::Y, axis_value(sticks[2], sticks[3], deadzone, curve, curve_mix)),
                                     (AxisId::Z, trigger_value(triggers[0])),
                                     (AxisId::RZ, trigger_value(triggers[1])),
                                 ];
@@ -316,6 +326,9 @@ pub fn apply(
         }
         if !settings.curve_exponent.is_finite() || !(0.1..=5.0).contains(&settings.curve_exponent) {
             return Err("curve exponent must be 0.1-5.0".into());
+        }
+        if !settings.curve_mix.is_finite() || !(0.0..=1.0).contains(&settings.curve_mix) {
+            return Err("curve shape must be 0-1".into());
         }
         if !settings.max_travel_mm.is_finite() || !(0.5..=4.0).contains(&settings.max_travel_mm) {
             return Err("max travel must be 0.5-4.0mm".into());

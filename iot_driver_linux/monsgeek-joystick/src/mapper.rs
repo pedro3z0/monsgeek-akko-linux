@@ -136,7 +136,7 @@ fn map_two_key(pos_depth_mm: f32, neg_depth_mm: f32, cal: &AxisCalibration) -> i
     };
 
     // Apply response curve
-    let curved = apply_curve(with_deadzone, cal.curve_exponent);
+    let curved = apply_curve(with_deadzone, cal.curve_exponent, cal.curve_mix);
 
     // Scale to axis range
     (curved * AXIS_MAX as f32) as i32
@@ -159,7 +159,7 @@ fn map_single_key(depth_mm: f32, invert: bool, cal: &AxisCalibration) -> i32 {
     };
 
     // Apply response curve
-    let curved = apply_curve(with_deadzone, cal.curve_exponent);
+    let curved = apply_curve(with_deadzone, cal.curve_exponent, cal.curve_mix);
 
     // Convert to full axis range (-32767 to +32767)
     // 0.0 -> -32767, 1.0 -> +32767
@@ -181,12 +181,21 @@ fn normalize_depth(depth_mm: f32, cal: &AxisCalibration) -> f32 {
     ((depth_mm - cal.min_travel_mm) / range).clamp(0.0, 1.0)
 }
 
-/// Apply response curve (exponent)
+/// Apply response curve.
 ///
-/// Exponent > 1.0 makes the center less sensitive
-/// Exponent < 1.0 makes the center more sensitive
-fn apply_curve(value: f32, exponent: f32) -> f32 {
-    value.signum() * value.abs().powf(exponent)
+/// `mix = 0` is the pure exponent curve (exponent > 1 makes the center less
+/// sensitive). `mix = 1` is a smoothstep S-curve, which softens both ends and
+/// avoids the abrupt slope change an exponent has near 0 and 1.
+fn apply_curve(value: f32, exponent: f32, mix: f32) -> f32 {
+    let sign = value.signum();
+    let x = value.abs().clamp(0.0, 1.0);
+    let exp = x.powf(exponent);
+    if mix <= 0.0 {
+        return sign * exp;
+    }
+    let s = x * x * (3.0 - 2.0 * x);
+    let m = (exp * (1.0 - mix) + s * mix).clamp(0.0, 1.0);
+    sign * m
 }
 
 #[cfg(test)]
@@ -199,6 +208,23 @@ mod tests {
             max_travel_mm: 4.0,
             deadzone_percent: 0.0,
             curve_exponent: 1.0,
+            curve_mix: 0.0,
+        }
+    }
+
+    #[test]
+    fn s_curve_is_smooth_and_keeps_sign() {
+        // smoothstep at the midpoint is still 0.5, but the ends are softer.
+        assert!((apply_curve(0.5, 1.0, 1.0) - 0.5).abs() < 1e-6);
+        assert!(apply_curve(0.25, 1.0, 1.0) < 0.25);
+        assert!(apply_curve(0.75, 1.0, 1.0) > 0.75);
+        assert!(apply_curve(-0.25, 1.0, 1.0) < 0.0);
+        // Monotonic over the range.
+        let mut prev = -1.0;
+        for i in 0..=100 {
+            let v = apply_curve(i as f32 / 100.0, 1.0, 1.0);
+            assert!(v >= prev);
+            prev = v;
         }
     }
 

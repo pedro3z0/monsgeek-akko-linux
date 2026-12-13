@@ -464,7 +464,8 @@
   button:active, .chip:active { transform: scale(.97); }
   .chip.on { animation: chipPop .18s ease-out; }
   @keyframes chipPop { from { transform: scale(.95); } to { transform: scale(1); } }
-  .key-depth-fill { transition: width .08s linear; }
+  /* The fill is animated with transform: scaleX(), not width. */
+  .key-depth-fill { transition: transform .12s ease-out, background-color .12s ease-out; will-change: transform; }
   .progress-fill { transition: width .12s linear; }
   .pill.ok { animation: breathe 2.6s ease-in-out infinite; }
   @keyframes breathe { 0%, 100% { opacity: 1; } 50% { opacity: .7; } }
@@ -476,7 +477,7 @@
   .live-gauge { margin-bottom: 14px; padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel-2); }
   .lg-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; font-weight: 600; }
   .lg-track { position: relative; height: 18px; border-radius: 9px; background: #15151a; overflow: hidden; }
-  .lg-fill { position: absolute; left: 0; top: 0; bottom: 0; width: 0%; background: linear-gradient(90deg, #3d8f73, #7ad17a); transition: width .05s linear; }
+  .lg-fill { position: absolute; left: 0; top: 0; bottom: 0; width: 0%; background: linear-gradient(90deg, #3d8f73, #7ad17a); transition: width .12s ease-out, background .12s ease-out; }
   .lg-fill.hot { background: linear-gradient(90deg, #d98a1a, #f45); }
   .lg-mark { position: absolute; top: 0; bottom: 0; width: 2px; background: #888; }
   .lg-mark.act { background: var(--warn); width: 3px; }
@@ -622,6 +623,16 @@
             <div class="slider-ctrl">
               <input type="range" id="gpCurveRange" min="0.1" max="5" step="0.1" />
               <input type="number" id="gpCurve" min="0.1" max="5" step="0.1" />
+            </div>
+          </div>
+          <div class="slider-row">
+            <div>
+              <div class="slider-label">Curve Shape</div>
+              <div class="slider-desc">0 = exponent curve, 1 = S-curve (soft start and end).</div>
+            </div>
+            <div class="slider-ctrl">
+              <input type="range" id="gpCurveMixRange" min="0" max="1" step="0.05" />
+              <input type="number" id="gpCurveMix" min="0" max="1" step="0.05" />
             </div>
           </div>
           <div class="slider-row">
@@ -1227,6 +1238,7 @@ linkRangeAndNumber("kRtLiftRange", "kRtLift");
 linkRangeAndNumber("kRelRange", "kRel");
 linkRangeAndNumber("gpDeadzoneRange", "gpDeadzone");
 linkRangeAndNumber("gpCurveRange", "gpCurve");
+linkRangeAndNumber("gpCurveMixRange", "gpCurveMix");
 
 // The bottom deadzone costs its own committed magnetism write (and a 250 ms
 // settle), so only push it when the user actually touched the field.
@@ -1972,6 +1984,8 @@ function renderGamepad() {
   document.getElementById("gpDeadzoneRange").value = GP.deadzone_percent;
   document.getElementById("gpCurve").value = GP.curve_exponent;
   document.getElementById("gpCurveRange").value = GP.curve_exponent;
+  document.getElementById("gpCurveMix").value = GP.curve_mix ?? 0;
+  document.getElementById("gpCurveMixRange").value = GP.curve_mix ?? 0;
   document.getElementById("gpMaxTravel").value = GP.max_travel_mm;
   document.getElementById("gpMinTravel").value = GP.min_travel_mm ?? 0.3;
 
@@ -2078,6 +2092,7 @@ document.getElementById("gpApplyBtn").onclick = async () => {
   GP.enabled = document.getElementById("gpEnable").checked;
   GP.deadzone_percent = num("gpDeadzone", 5);
   GP.curve_exponent = num("gpCurve", 1);
+  GP.curve_mix = num("gpCurveMix", 0);
   GP.max_travel_mm = num("gpMaxTravel", 3.4);
   GP.min_travel_mm = num("gpMinTravel", 0.3);
   try {

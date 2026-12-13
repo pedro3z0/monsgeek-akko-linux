@@ -147,6 +147,10 @@ pub struct AxisCalibration {
     /// Response curve exponent (1.0 = linear, >1 = less sensitive in center)
     #[serde(default = "default_curve")]
     pub curve_exponent: f32,
+    /// Blend from the exponent curve (0.0) to a smoothstep S-curve (1.0).
+    /// The S-curve has a soft start *and* end, unlike a pure exponent.
+    #[serde(default)]
+    pub curve_mix: f32,
 }
 
 fn default_min_travel() -> f32 {
@@ -172,6 +176,7 @@ impl Default for AxisCalibration {
             max_travel_mm: default_max_travel(),
             deadzone_percent: default_deadzone(),
             curve_exponent: default_curve(),
+            curve_mix: 0.0,
         }
     }
 }
