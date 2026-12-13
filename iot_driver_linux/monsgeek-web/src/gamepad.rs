@@ -8,7 +8,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use monsgeek_joystick::mapper::OneEuro;
 
 use monsgeek_joystick::{AxisId, GamepadButton, VirtualJoystick};
 use monsgeek_keyboard::{KeyboardInterface, Precision};
@@ -134,6 +136,20 @@ pub struct GamepadSettings {
     pub max_travel_mm: f32,
     #[serde(default = "default_bindings")]
     pub bindings: Vec<GamepadBinding>,
+    /// 1€ filter minimum cutoff (Hz). 0 disables smoothing.
+    #[serde(default = "default_smoothing_hz")]
+    pub smoothing_hz: f32,
+    /// 1€ filter speed coefficient.
+    #[serde(default = "default_smoothing_beta")]
+    pub smoothing_beta: f32,
+}
+
+fn default_smoothing_hz() -> f32 {
+    10.0
+}
+
+fn default_smoothing_beta() -> f32 {
+    0.3
 }
 
 fn default_min_travel() -> f32 {
@@ -156,6 +172,8 @@ impl Default for GamepadSettings {
             min_travel_mm: default_min_travel(),
             max_travel_mm: default_max_travel(),
             bindings: default_bindings(),
+            smoothing_hz: default_smoothing_hz(),
+            smoothing_beta: default_smoothing_beta(),
         }
     }
 }
@@ -256,6 +274,8 @@ impl GamepadRuntime {
         let deadzone = settings.deadzone_percent;
         let curve = settings.curve_exponent;
         let curve_mix = settings.curve_mix;
+        let smoothing_hz = settings.smoothing_hz;
+        let smoothing_beta = settings.smoothing_beta;
         let max_travel = settings.max_travel_mm;
         let min_travel = settings.min_travel_mm;
         // Per-key calibrated full travel (raw units) beats one global value.
@@ -281,6 +301,10 @@ impl GamepadRuntime {
                     .collect();
                 let mut radial_active = false;
                 let mut radial_active_r = false;
+                let mk = || OneEuro::new(smoothing_hz, smoothing_beta, 1.0);
+                let (mut fx, mut fy, mut frx, mut fry, mut flt, mut frt) =
+                    (mk(), mk(), mk(), mk(), mk(), mk());
+                let mut last_tick = Instant::now();
                 while !flag.load(Ordering::Relaxed) {
                     match events.try_recv() {
                         Ok(ts) => {
@@ -340,13 +364,22 @@ impl GamepadRuntime {
                                     dz,
                                     &mut radial_active_r,
                                 );
+                                let now = Instant::now();
+                                let dt = now
+                                    .duration_since(last_tick)
+                                    .as_secs_f32()
+                                    .clamp(0.0002, 0.05);
+                                last_tick = now;
+                                let smooth = |f: &mut OneEuro, v: f32| {
+                                    if smoothing_hz > 0.0 { f.filter(v, dt) } else { v }
+                                };
                                 let axes = [
-                                    (AxisId::X, shape_axis(nx, curve, curve_mix)),
-                                    (AxisId::Y, shape_axis(ny, curve, curve_mix)),
-                                    (AxisId::RX, shape_axis(nrx, curve, curve_mix)),
-                                    (AxisId::RY, shape_axis(nry, curve, curve_mix)),
-                                    (AxisId::Z, trigger_value(triggers[0])),
-                                    (AxisId::RZ, trigger_value(triggers[1])),
+                                    (AxisId::X, shape_axis(smooth(&mut fx, nx), curve, curve_mix)),
+                                    (AxisId::Y, shape_axis(smooth(&mut fy, ny), curve, curve_mix)),
+                                    (AxisId::RX, shape_axis(smooth(&mut frx, nrx), curve, curve_mix)),
+                                    (AxisId::RY, shape_axis(smooth(&mut fry, nry), curve, curve_mix)),
+                                    (AxisId::Z, trigger_value(smooth(&mut flt, triggers[0]))),
+                                    (AxisId::RZ, trigger_value(smooth(&mut frt, triggers[1]))),
                                 ];
                                 let btns: Vec<_> = GamepadButton::ALL
                                     .iter()
@@ -496,6 +529,12 @@ pub fn apply(
         }
         if !settings.curve_mix.is_finite() || !(0.0..=1.0).contains(&settings.curve_mix) {
             return Err("curve shape must be 0-1".into());
+        }
+        if !settings.smoothing_hz.is_finite() || !(0.0..=60.0).contains(&settings.smoothing_hz) {
+            return Err("smoothing must be 0-60 Hz".into());
+        }
+        if !settings.smoothing_beta.is_finite() || !(0.0..=5.0).contains(&settings.smoothing_beta) {
+            return Err("smoothing speed must be 0-5".into());
         }
         if !settings.max_travel_mm.is_finite() || !(0.5..=4.0).contains(&settings.max_travel_mm) {
             return Err("max travel must be 0.5-4.0mm".into());

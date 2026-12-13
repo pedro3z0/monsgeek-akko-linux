@@ -575,6 +575,13 @@
     display: flex; flex-direction: column; gap: 6px; align-items: center;
   }
   .gp2-sys .gp-ctl { font-size: 10px; padding: 4px 7px; }
+  /* Face buttons read as real buttons: colored ring, dark fill. */
+  .gp2-face .gp-ctl { border-width: 2px; border-color: currentColor; background: #151519; }
+  .gp2-stick .center { font-size: 9px; }
+  .gp2-legend {
+    margin-top: 12px; font-size: 11px; line-height: 1.6; color: var(--muted);
+    text-align: center;
+  }
 </style>
 </head>
 <body>
@@ -734,6 +741,27 @@
             <div class="slider-ctrl">
               <input type="range" id="gpCurveMixRange" min="0" max="1" step="0.05" />
               <input type="number" id="gpCurveMix" min="0" max="1" step="0.05" />
+            </div>
+          </div>
+          <div class="slider-row">
+            <div>
+              <div class="slider-label">Smoothing</div>
+              <div class="slider-desc">1€ filter cutoff. 0 = off; higher = more responsive, lower = smoother.</div>
+            </div>
+            <div class="slider-ctrl">
+              <input type="range" id="gpSmoothRange" min="0" max="30" step="1" />
+              <input type="number" id="gpSmoothHz" min="0" max="60" step="1" />
+              <span class="sub">Hz</span>
+            </div>
+          </div>
+          <div class="slider-row">
+            <div>
+              <div class="slider-label">Smoothing Speed</div>
+              <div class="slider-desc">How much fast movement bypasses the smoothing.</div>
+            </div>
+            <div class="slider-ctrl">
+              <input type="range" id="gpSmoothBetaRange" min="0" max="2" step="0.05" />
+              <input type="number" id="gpSmoothBeta" min="0" max="5" step="0.05" />
             </div>
           </div>
           <div class="slider-row">
@@ -1359,6 +1387,8 @@ linkRangeAndNumber("kRelRange", "kRel");
 linkRangeAndNumber("gpDeadzoneRange", "gpDeadzone");
 linkRangeAndNumber("gpCurveRange", "gpCurve");
 linkRangeAndNumber("gpCurveMixRange", "gpCurveMix");
+linkRangeAndNumber("gpSmoothRange", "gpSmoothHz");
+linkRangeAndNumber("gpSmoothBetaRange", "gpSmoothBeta");
 
 // The bottom deadzone costs its own committed magnetism write (and a 250 ms
 // settle), so only push it when the user actually touched the field.
@@ -2194,6 +2224,10 @@ function renderGamepad() {
   document.getElementById("gpCurveRange").value = GP.curve_exponent;
   document.getElementById("gpCurveMix").value = GP.curve_mix ?? 0;
   document.getElementById("gpCurveMixRange").value = GP.curve_mix ?? 0;
+  document.getElementById("gpSmoothHz").value = GP.smoothing_hz ?? 10;
+  document.getElementById("gpSmoothRange").value = GP.smoothing_hz ?? 10;
+  document.getElementById("gpSmoothBeta").value = GP.smoothing_beta ?? 0.3;
+  document.getElementById("gpSmoothBetaRange").value = GP.smoothing_beta ?? 0.3;
   document.getElementById("gpMaxTravel").value = GP.max_travel_mm;
   document.getElementById("gpMinTravel").value = GP.min_travel_mm ?? 0.3;
 
@@ -2203,9 +2237,9 @@ function renderGamepad() {
     const b = GP.bindings.find((x) => x.control === control);
     const armed = state.pickGamepadControl === control;
     return `<button class="gp-ctl ${cls}${armed ? " armed" : ""}${b ? " bound" : ""}"
-      data-gp-bind="${control}" title="${label}">${label}${
-        b ? `<span class="gp-key">${gpKeyName(b.key)}</span>` : ""
-      }</button>`;
+      data-gp-bind="${control}" title="${label}${
+        b ? ` \u2192 ${gpKeyName(b.key)}` : ""
+      }">${label}</button>`;
   };
   host.innerHTML = `
     <div class="gp2-pad">
@@ -2237,6 +2271,14 @@ function renderGamepad() {
         ${chip("button_back", "Back", "")}${chip("button_guide", "Guide", "")}${chip("button_start", "Start", "")}
       </div>
     </div>
+    <div class="gp2-legend">${
+      GP.bindings
+        .map((b) => {
+          const label = GP_CONTROLS.find((c) => c[0] === b.control)?.[1] || b.control;
+          return `${label} \u2190 ${gpKeyName(b.key)}`;
+        })
+        .join("  \u00B7  ") || "No controls bound."
+    }</div>
     <div class="sub" style="margin-top:10px;">Click a control, then click a key on the keyboard below. A key drives only one control.</div>`;
 
   host.querySelectorAll("[data-gp-bind]").forEach((el) => {
@@ -2316,6 +2358,8 @@ document.getElementById("gpApplyBtn").onclick = async () => {
   GP.deadzone_percent = num("gpDeadzone", 5);
   GP.curve_exponent = num("gpCurve", 1);
   GP.curve_mix = num("gpCurveMix", 0);
+  GP.smoothing_hz = num("gpSmoothHz", 10);
+  GP.smoothing_beta = num("gpSmoothBeta", 0.3);
   GP.max_travel_mm = num("gpMaxTravel", 3.4);
   GP.min_travel_mm = num("gpMinTravel", 0.3);
   try {
