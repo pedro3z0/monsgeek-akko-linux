@@ -491,12 +491,13 @@ pub fn build_plan(
 
     let mut notes = Vec::new();
     // Wooting's Tachyon mode is their latency mode; our closest equivalent is
-    // Turbo (skips LED work and keeps the scan loop tight).
+    // Turbo. Default to `dim`: it still freezes the LED work but keeps the
+    // static lighting readable, unlike `on` (blackout).
     let turbo = analog
         .and_then(|a| a.get("tachyonMode"))
         .and_then(Value::as_bool)
         .filter(|&enabled| enabled)
-        .map(|_| 1u8);
+        .map(|_| 2u8);
     if turbo.is_some() {
         notes.push("Tachyon mode is mapped to Turbo mode.".to_string());
     }
