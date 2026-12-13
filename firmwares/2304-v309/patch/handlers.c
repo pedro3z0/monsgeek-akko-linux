@@ -667,10 +667,10 @@ static void stuck_key_watchdog(void) {
                 continue;
             }
             uint32_t idx = (col * 6u) + row;
-            /* The raw filter estimate, not the deadzone-clamped output: the
-             * watchdog must not depend on the user's top-deadzone setting. */
-            uint16_t depth =
-                *(volatile uint16_t *)(0x20003300u + (col * 12u) + (row * 2u));
+            /* Live per-key depth in 0.01 mm units (the same table stock 0xFE
+             * serves). The ADC filter's output is raw 12-bit ADC counts
+             * (~2200 at rest), so it cannot be compared against a mm threshold. */
+            uint16_t depth = CAL_PROGRESS_TABLE[idx];
             if (depth > STUCK_DEPTH_COUNTS) {
                 g_stuck_count[idx] = 0u;
                 continue;
