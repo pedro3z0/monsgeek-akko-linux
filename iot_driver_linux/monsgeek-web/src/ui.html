@@ -991,7 +991,7 @@
       <div class="card-hdr">
         <div>
           <h2>Import Wooting Profile</h2>
-          <p class="sub">Paste a Wooting profile code or link. Per-key actuation, Rapid Trigger, key remap, Mod-Tap and SOCD are imported; RGB, DKS and gamepad settings are not.</p>
+          <p class="sub">Paste a Wooting profile code or link. Per-key actuation, Rapid Trigger, key remap, Mod-Tap, SOCD and DKS are imported; RGB and gamepad settings are not.</p>
         </div>
       </div>
       <div class="btn-row">
@@ -3675,16 +3675,18 @@ document.getElementById("wootingFetchBtn").onclick = async () => {
     const r = (wootingPlan.remap || []).length;
     const mt = (wootingPlan.modtap || []).length;
     const st = (wootingPlan.snaptap || []).length;
+    const dk = (wootingPlan.dks || []).length;
     wootingSummary().textContent =
       `${wootingPlan.name}: ${n} key(s) with settings` +
       (r ? `, ${r} remap(s)` : "") +
       (mt ? `, ${mt} Mod-Tap(s)` : "") +
       (st ? `, ${st} SOCD pair(s)` : "") +
+      (dk ? `, ${dk} DKS key(s)` : "") +
       (wootingPlan.turbo ? ", Turbo" : "") +
       (wootingPlan.skippedPositions ? `, ${wootingPlan.skippedPositions} position(s) skipped` : "") +
       (wootingPlan.notes.length ? ` — ${wootingPlan.notes.join(" ")}` : "");
     document.getElementById("wootingApplyBtn").style.display =
-      n || r || mt || st || wootingPlan.turbo ? "" : "none";
+      n || r || mt || st || dk || wootingPlan.turbo ? "" : "none";
   } catch (err) {
     wootingPlan = null;
     document.getElementById("wootingApplyBtn").style.display = "none";
@@ -3733,6 +3735,18 @@ document.getElementById("wootingApplyBtn").onclick = async () => {
       const e = snaptap[i];
       wootingSummary().textContent = `SOCD ${i + 1}/${snaptap.length}: ${e.aName} ↔ ${e.bName}…`;
       await api("/api/snaptap", "POST", { action: "pair", a: e.a, b: e.b });
+    }
+    const dks = plan.dks || [];
+    for (let i = 0; i < dks.length; i++) {
+      const e = dks[i];
+      wootingSummary().textContent = `DKS ${i + 1}/${dks.length}: ${e.name}…`;
+      const cur = await api(`/api/dks?key=${e.index}`);
+      await api("/api/dks", "POST", {
+        key: e.index,
+        travel_mm: e.travelMm ?? cur.travelMm,
+        rt: cur.rapidTrigger,
+        rows: e.rows.map(row => ({ usage: row.usage, actions: row.actions })),
+      });
     }
     if (plan.turbo != null) {
       wootingSummary().textContent = "Enabling Turbo mode…";

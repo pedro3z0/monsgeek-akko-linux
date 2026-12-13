@@ -29,11 +29,30 @@ pub struct ImportPlan {
     pub remap: Vec<RemapEntry>,
     pub modtap: Vec<ModTapEntry>,
     pub snaptap: Vec<SnapTapEntry>,
+    pub dks: Vec<DksImportEntry>,
     /// Turbo mode (1 = on) when the source profile has Tachyon mode enabled.
     pub turbo: Option<u8>,
     /// Positions the source profile sets that have no matching key here.
     pub skipped_positions: usize,
     pub notes: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DksImportEntry {
+    pub index: u8,
+    pub name: String,
+    /// Shallow trigger point, when the profile stores one.
+    pub travel_mm: Option<f32>,
+    pub rows: Vec<DksRowImport>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DksRowImport {
+    pub usage: u8,
+    pub usage_name: String,
+    pub actions: [u8; 4],
 }
 
 #[derive(Serialize)]
@@ -215,6 +234,23 @@ fn our_key_name(usage: u8) -> &'static str {
         "App" => "Application",
         other => other,
     }
+}
+
+/// Wooting stores keycodes as `{ "byte": N }` (sometimes a bare number).
+fn keycode_usage(value: &Value) -> Option<u8> {
+    let byte = value
+        .get("byte")
+        .and_then(Value::as_u64)
+        .or_else(|| value.as_u64())?;
+    usage_from_byte(u8::try_from(byte).ok()?)
+}
+
+/// A number, or an object that wraps one in `value`.
+fn number_value(value: &Value) -> Option<f32> {
+    value
+        .as_f64()
+        .or_else(|| value.get("value").and_then(Value::as_f64))
+        .map(|v| v as f32)
 }
 
 struct Position {
@@ -426,6 +462,7 @@ pub fn build_plan(
     // Mod-Tap and SOCD pairs from the AKC table (layer 0 only).
     let mut modtap_out = Vec::new();
     let mut snaptap_out = Vec::new();
+    let mut dks_out = Vec::new();
     let mut snaptap_seen = std::collections::BTreeSet::new();
     if is_60he {
         if let Some(list) = data.get("akc").and_then(Value::as_array) {
@@ -441,6 +478,34 @@ pub fn build_plan(
                 else {
                     continue;
                 };
+                if let Some(dks) = entry.get("dks") {
+                    // Wooting's AKC DKS has four actions at the four depth
+                    // stops, in the same order as our phase roles (press
+                    // shallow, press full, release full, release shallow).
+                    let names = ["action0", "action1", "action2", "action3"];
+                    let mut rows = Vec::with_capacity(4);
+                    for (phase, field) in names.iter().enumerate() {
+                        let usage = dks.get(*field).and_then(keycode_usage).unwrap_or(0);
+                        let mut actions = [0u8; 4];
+                        if usage != 0 {
+                            actions[phase] = 1; // single trigger at this stop
+                        }
+                        rows.push(DksRowImport {
+                            usage,
+                            usage_name: our_key_name(usage).to_string(),
+                            actions,
+                        });
+                    }
+                    if rows.iter().any(|row| row.usage != 0) {
+                        dks_out.push(DksImportEntry {
+                            index,
+                            name: kb.matrix_key_name(index as usize).to_string(),
+                            travel_mm: dks.get("secondaryActuation").and_then(number_value),
+                            rows,
+                        });
+                    }
+                    continue;
+                }
                 if let Some(modtap) = entry.get("modTap") {
                     let tap = modtap
                         .get("tapKey")
@@ -522,16 +587,22 @@ pub fn build_plan(
             "Global Wooting actuation {point:.2} mm applied to keys without a custom value."
         ));
     }
-    if !is_60he {
+    if !dks_out.is_empty() {
         notes.push(
-            "This profile targets a different Wooting model; key remap, Mod-Tap and SOCD were skipped (only the 60HE layout is mapped)."
+            "DKS actions were converted from AKC: each action fires once at its depth stop. Verify the feel on hardware."
                 .to_string(),
         );
     }
-    notes.push("RGB, DKS and gamepad settings are not imported.".to_string());
+    if !is_60he {
+        notes.push(
+            "This profile targets a different Wooting model; key remap, Mod-Tap, SOCD and DKS were skipped (only the 60HE layout is mapped)."
+                .to_string(),
+        );
+    }
+    notes.push("RGB and gamepad settings are not imported.".to_string());
 
     if keys.is_empty() && remap_out.is_empty() && modtap_out.is_empty() && snaptap_out.is_empty()
-        && turbo.is_none()
+        && dks_out.is_empty() && turbo.is_none()
     {
         return Err(
             "nothing to import: the profile has no actuation, Rapid Trigger or remap settings on keys this board has"
@@ -554,6 +625,7 @@ pub fn build_plan(
         remap: remap_out,
         modtap: modtap_out,
         snaptap: snaptap_out,
+        dks: dks_out,
         turbo,
         skipped_positions,
         notes,
@@ -587,6 +659,16 @@ mod tests {
         assert_eq!(usage_from_byte(41), Some(44)); // Space
         assert_eq!(usage_from_byte(99), Some(224)); // Left Ctrl
         assert_eq!(usage_from_byte(0), None);
+    }
+
+    #[test]
+    fn parses_wooting_keycode_and_number_shapes() {
+        assert_eq!(keycode_usage(&serde_json::json!({ "byte": 4 })), Some(7)); // D
+        assert_eq!(keycode_usage(&serde_json::json!(4)), Some(7));
+        assert_eq!(keycode_usage(&serde_json::json!({ "byte": 0 })), None);
+        assert_eq!(number_value(&serde_json::json!(0.7)), Some(0.7));
+        assert_eq!(number_value(&serde_json::json!({ "value": 1.2 })), Some(1.2));
+        assert_eq!(number_value(&serde_json::json!(null)), None);
     }
 
     #[test]
