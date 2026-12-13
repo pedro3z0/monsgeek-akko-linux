@@ -1079,6 +1079,33 @@
         <div class="mono" id="benchOut" style="padding:10px 0;">Not run yet.</div>
       </div>
     </div>
+
+    <div class="two-col" style="margin-top:16px;">
+      <div class="card">
+        <div class="card-hdr">
+          <div>
+            <h2>Press Counts</h2>
+            <p class="sub">Per key, counted when it crosses its actuation point.</p>
+          </div>
+          <button class="chip" id="pressResetBtn">Reset</button>
+        </div>
+        <div class="depth-list" id="pressCounts">
+          <span class="sub">Start the live monitor to count presses.</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-hdr">
+          <div>
+            <h2>Press Log</h2>
+            <p class="sub">Most recent first, with the depth it reached.</p>
+          </div>
+        </div>
+        <div class="depth-list" id="pressLog">
+          <span class="sub">No presses yet.</span>
+        </div>
+      </div>
+    </div>
   </section>
 </main>
 
@@ -1110,6 +1137,10 @@ const state = {
   keyColorsBeforePreview: null,
   perkeyOverride: null,
   depthHold: new Map(),
+  // Press counter/log: per-key down state, counts and recent events.
+  pressDown: new Map(),
+  pressCounts: new Map(),
+  pressLog: [],
   lastClick: null,
 };
 
@@ -1836,6 +1867,76 @@ function updateLiveGauge() {
   }
 }
 
+// Count a press on the rising edge past actuation, and keep a short event log.
+function updatePressLog() {
+  const keys = state.snap?.keys || [];
+  const threshold = (idx) => {
+    const k = keys.find((x) => x.index === idx);
+    return Math.max(0.10, k ? k.actuation_mm : 0.0);
+  };
+  const touched = new Set([...state.depthHold.keys(), ...state.pressDown.keys()]);
+  let changed = false;
+  for (const idx of touched) {
+    const held = state.depthHold.get(idx);
+    const mm = held ? held.mm : 0;
+    const down = mm >= threshold(idx);
+    const was = state.pressDown.get(idx) || false;
+    if (down && !was) {
+      const k = keys.find((x) => x.index === idx);
+      const name = k ? k.name : `#${idx}`;
+      state.pressCounts.set(idx, (state.pressCounts.get(idx) || 0) + 1);
+      state.pressLog.unshift({ name, idx, mm, at: new Date() });
+      if (state.pressLog.length > 60) state.pressLog.length = 60;
+      changed = true;
+    }
+    state.pressDown.set(idx, down);
+  }
+  if (changed || !document.getElementById("pressCounts").dataset.drawn) {
+    renderPressLog();
+  }
+}
+
+function renderPressLog() {
+  const counts = document.getElementById("pressCounts");
+  const entries = [...state.pressCounts.entries()].sort((a, b) => b[1] - a[1]);
+  counts.innerHTML = entries.length
+    ? ""
+    : `<span class="sub">Start the live monitor to count presses.</span>`;
+  for (const [idx, n] of entries) {
+    const k = (state.snap?.keys || []).find((x) => x.index === idx);
+    const row = document.createElement("div");
+    row.className = "depth-item";
+    row.innerHTML =
+      `<span style="width:72px;font-weight:700;">${k ? k.name : `#${idx}`}</span>` +
+      `<span class="mono" style="margin-left:auto;">× ${n}</span>`;
+    counts.appendChild(row);
+  }
+  counts.dataset.drawn = "1";
+
+  const log = document.getElementById("pressLog");
+  log.innerHTML = state.pressLog.length
+    ? ""
+    : `<span class="sub">No presses yet.</span>`;
+  for (const e of state.pressLog) {
+    const row = document.createElement("div");
+    row.className = "depth-item";
+    const t = e.at.toLocaleTimeString([], { hour12: false });
+    row.innerHTML =
+      `<span style="width:72px;font-weight:700;">${e.name}</span>` +
+      `<span class="sub" style="width:64px;">${e.mm.toFixed(2)} mm</span>` +
+      `<span class="mono" style="margin-left:auto;">${t}</span>`;
+    log.appendChild(row);
+  }
+}
+
+document.getElementById("pressResetBtn").onclick = () => {
+  state.pressCounts.clear();
+  state.pressDown.clear();
+  state.pressLog = [];
+  document.getElementById("pressCounts").dataset.drawn = "";
+  renderPressLog();
+};
+
 function setLiveDepth(enable) {
   const ovBtn = document.getElementById("liveOverlayBtn");
   const monBtn = document.getElementById("depthToggleBtn");
@@ -1844,6 +1945,8 @@ function setLiveDepth(enable) {
     clearTimeout(state.depthTimer);
     state.depthTimer = null;
     state.depthHold.clear();
+    // Forget the down state so the next session counts a held key again.
+    state.pressDown.clear();
     ovBtn.textContent = "Live Press Bars: Off";
     ovBtn.classList.remove("on");
     monBtn.textContent = "Start Live Monitor";
@@ -1898,6 +2001,7 @@ async function scheduleDepthPoll() {
       cap.classList.toggle("held", !!isHeld);
     }
     updateLiveGauge();
+    updatePressLog();
     if (samples.length) {
       const list = document.getElementById("depthList");
       list.innerHTML = "";
