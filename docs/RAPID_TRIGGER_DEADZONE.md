@@ -102,9 +102,13 @@ first press) gave release intervals of 2.96-3.01 (rel 2.80), 2.54-2.83 (1.50) an
 1.28-1.42 (1.00). These are confounded by the depth stream lagging the key event:
 on a fast lift the recorded depth at key-up is still near the bottom. The
 press-side bounds (1.5-1.8 mm at 2.00 mm actuation) show the lag directly.
-Conclusion so far: the release question is **open**; it needs a quasi-static
-lift (press to bottom, lift very slowly) to remove the lag. The probe now asks
-for exactly that.
+
+A third run with quasi-static lifts gave 3.00-3.31 (2.80), 1.62-1.79 (1.50) and
+1.16-1.23 (1.00). Every phase is now 0.1-0.3 mm above the *absolute* configured
+value, while the band model would predict 1.8/0.5/1.0; the evidence leans toward
+an absolute release point. It is not conclusive because the depth stream still
+lags the key event. Conclusion so far: **open**, leaning absolute. Holding the
+key at a fixed depth (statics rather than a sweep) would settle it.
 
 ---
 
