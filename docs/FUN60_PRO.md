@@ -406,12 +406,15 @@ The very light 25 gf initial force is why a resting finger already sits
 ~0.3 mm into the stroke ("switches rest ~0.3 mm depressed", §5/CLI `depth`): the
 spring barely resists a hand.
 
-**Travel range.** Total travel is 3.4 mm and the vendor driver exposes
-actuation from 0.1 to 3.4 mm (with no bottom deadzone the practical ceiling is
-~3.3 mm). The firmware models 0-4.00 mm in 0.01 mm units and the protocol's
-generic maximum is 4.0 mm, so a host that accepts 4.0 mm can write an actuation
-point the switch can never reach. The driver now caps at 3.4 mm for dev_id 2304
-(`KeyboardInterface::max_travel_mm`).
+**Travel range.** Total travel is 3.4 mm and that is the calibration /
+normalization span. The vendor app exposes *settable* actuation and release
+only up to 3.3 mm: with no bottom deadzone the last 0.1 mm cannot be reached
+reliably. The driver models both: `KeyboardInterface::max_travel_mm` returns
+3.4 mm for dev_id 2304 (used by calibration and the analog scaling), while the
+web UI's `trigger_max_mm` is 3.3 mm and is what act/release/RT values are
+validated and clamped against. The protocol's generic maximum is 4.0 mm, so a
+host that accepts 4.0 mm can write an actuation point the switch can never
+reach.
 
 **Precision claims.** Marketing says "0.005 mm RT" and Amazon says 0.005 mm
 actuation steps; this v309 unit reports precision from the version word

@@ -116,6 +116,10 @@ pub struct BoardContext {
     /// Usable travel for trigger settings (3.4 mm on the FUN60 Pro's Glare
     /// switches, 4.0 mm elsewhere). Cached: it depends only on the device id.
     pub max_travel_mm: f32,
+    /// Ceiling for actuation/release/RT settings. Calibration spans the full
+    /// physical travel, but the vendor app reserves the last 0.1 mm because
+    /// with no bottom deadzone it cannot be reached reliably (3.3 mm here).
+    pub trigger_max_mm: f32,
 }
 
 #[derive(Serialize)]
@@ -189,6 +193,8 @@ pub struct StatusSnapshot {
     pub keys: Vec<KeySnapshot>,
     /// Actuation ceiling for this board (3.4 mm on the FUN60 Pro).
     pub max_travel_mm: f32,
+    /// Ceiling the vendor app uses for settable act/release/RT (3.3 mm here).
+    pub trigger_max_mm: f32,
 }
 
 #[derive(Serialize)]
@@ -728,11 +734,19 @@ pub fn connect_board() -> Result<BoardContext, Box<dyn std::error::Error>> {
 
     let patch = kb.get_patch_info().ok().flatten();
     let max_travel_mm = kb.max_travel_mm();
+    // The vendor app stops actuation/release 0.1 mm short of the physical
+    // bottom; calibration still uses the full travel.
+    let trigger_max_mm = if dev_id == 2304 {
+        (max_travel_mm - 0.1).max(0.1)
+    } else {
+        max_travel_mm
+    };
 
     Ok(BoardContext {
         kb: std::sync::Arc::new(kb),
         dev_id,
         max_travel_mm,
+        trigger_max_mm,
         version: version.format_dotted(),
         version_raw: version.raw,
         precision,
@@ -902,6 +916,7 @@ pub fn read_snapshot(ctx: &BoardContext) -> Result<StatusSnapshot, KeyboardError
         priority_keys,
         priority_cols,
         max_travel_mm: ctx.max_travel_mm,
+        trigger_max_mm: ctx.trigger_max_mm,
         patch: patch.map(|p| {
             let standard_rt = p.capabilities & (1 << 7) != 0;
             let turbo = p.has_turbo();
@@ -1130,7 +1145,7 @@ pub fn apply_key_settings(
     };
     let prec = ctx.precision;
     let max_keys = ctx.kb.matrix_positions();
-    let max_mm = ctx.max_travel_mm;
+    let max_mm = ctx.trigger_max_mm;
     for (name, value) in [
         ("actuation", actuation_mm),
         ("release", release_mm),

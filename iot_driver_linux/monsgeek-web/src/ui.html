@@ -1657,7 +1657,7 @@ function renderStatus(snap) {
   document.getElementById("rtStabSel").value = String(snap.options.rt_stability);
   // The inspector's hardcoded 3.80 ceiling exceeds this board's real travel
   // (3.40 mm on the FUN60 Pro), so typed values could bypass the range.
-  const maxMm = Number(snap.max_travel_mm || 3.8).toFixed(2);
+  const maxMm = Number(snap.trigger_max_mm || snap.max_travel_mm || 3.8).toFixed(2);
   for (const id of ["kActRange", "kAct", "kRelRange", "kRel",
                    "kRtPressRange", "kRtPress", "kRtLiftRange", "kRtLift"]) {
     const el = document.getElementById(id);
