@@ -378,6 +378,8 @@ static inline void ensure_patch_init(void) {
 #define KEY_MODE_ADDR       ((volatile uint8_t  *)0x200028BCu)
 #define KEY_ACT_ADDR        ((volatile uint32_t *)0x200028C0u)
 #define KEY_REL_ADDR        ((volatile uint32_t *)0x200028C4u)
+#define KEY_RTP_ADDR        ((volatile uint32_t *)0x200028C8u)
+#define KEY_RTL_ADDR        ((volatile uint32_t *)0x200028CCu)
 #define KEY_DEPTH_ADDR      ((volatile uint32_t *)0x200047B8u)
 #define RT_SLOT_BASE        0x2000201Cu
 #define RT_ARMED_OFF        0x2B4u
@@ -417,8 +419,14 @@ static uint8_t g_rt_state[RT_STATE_COUNT];
 
 
 
-static inline uint32_t std_rt_hysteresis(uint32_t act, uint32_t rel) {
-    uint32_t h = (rel > 0u && rel < act) ? (act - rel) : STD_RT_HYST_DEFAULT;
+static inline uint32_t std_rt_hysteresis(uint32_t act, uint32_t rel, uint32_t rtl) {
+    /* The RT lift sensitivity is the band that belongs to Rapid Trigger. The
+     * release point is an absolute depth (measured), so it is only a fallback
+     * for when RT sensitivity has not been set. */
+    uint32_t h = rtl;
+    if (h == 0u) {
+        h = (rel > 0u && rel < act) ? (act - rel) : STD_RT_HYST_DEFAULT;
+    }
     if (h < STD_RT_HYST_MIN) {
         h = STD_RT_HYST_MIN;
     }
@@ -487,7 +495,7 @@ int handle_rt_eval(uint32_t row, uint32_t col) {
          * clearing the armed flag all the way up to actuation left light
          * re-presses unable to fire, i.e. a stuck key. Between the band and
          * actuation stock may re-arm normally. */
-        uint32_t h2 = std_rt_hysteresis(act, *KEY_REL_ADDR);
+        uint32_t h2 = std_rt_hysteresis(act, *KEY_REL_ADDR, *KEY_RTL_ADDR);
         uint32_t floor2 = (act > h2) ? (act - h2) : 1u;
         if (d <= floor2) {
             *rt_armed_ptr = 0u;
@@ -500,7 +508,7 @@ int handle_rt_eval(uint32_t row, uint32_t col) {
 
     /* PRESSED: release once the key leaves the actuation band. */
     if (d < act) {
-        uint32_t h = std_rt_hysteresis(act, *KEY_REL_ADDR);
+        uint32_t h = std_rt_hysteresis(act, *KEY_REL_ADDR, *KEY_RTL_ADDR);
         uint32_t floor = (act > h) ? (act - h) : 1u;
         if (d <= floor) {
             uint8_t is_pressed = (uint8_t)((KEY_PRESSED_BITMAP[col] >> row) & 1u);
@@ -539,7 +547,7 @@ int handle_snaptap_eval(uint32_t row, uint32_t col) {
 
     uint32_t d = *KEY_DEPTH_ADDR;
     uint32_t act = *KEY_ACT_ADDR;
-    uint32_t h = std_rt_hysteresis(act, *KEY_REL_ADDR);
+    uint32_t h = std_rt_hysteresis(act, *KEY_REL_ADDR, *KEY_RTL_ADDR);
     uint32_t disarm_floor = (act > h) ? (act - h) : 1u;
 
     if (d <= disarm_floor) {
