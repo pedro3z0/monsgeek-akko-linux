@@ -3168,6 +3168,25 @@ document.getElementById("layerBackupBtn").onclick = async () => {
       const r = await api("/api/layers?" + qs);
       out.layers[v] = (r.keys || []).map(e => e.raw);
     }
+    // Everything else that makes up a profile, so a restore is complete.
+    const snap = state.snap || (await api("/api/status"));
+    out.settings = {
+      options: snap.options,
+      led: snap.led,
+      turbo_mode: snap.turbo_mode,
+      rt_flavour: snap.rt_flavour,
+      priority_keys: snap.priority_keys,
+      keys: (snap.keys || []).map((k) => ({
+        index: k.index,
+        actuation_mm: k.actuation_mm,
+        release_mm: k.release_mm,
+        rt_press_mm: k.rt_press_mm,
+        rt_lift_mm: k.rt_lift_mm,
+        bottom_deadzone_mm: k.bottom_deadzone_mm,
+        mode: k.mode,
+        rt: k.rapid_trigger,
+      })),
+    };
     const blob = new Blob([JSON.stringify(out, null, 2)], { type: "application/json" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
@@ -3199,6 +3218,50 @@ document.getElementById("layerRestoreFile").onchange = async (e) => {
       if (!entries.length) continue;
       hint.textContent = `Restoring ${v}...`;
       await api("/api/layers/restore", "POST", { profile, layer, fn_sys, entries });
+    }
+
+    const s = data.settings;
+    if (s) {
+      await api("/api/profile", "POST", { profile });
+      if (s.options) {
+        await api("/api/options", "POST", {
+          anti_mistouch: s.options.anti_mistouch,
+          rt_stability: s.options.rt_stability,
+          wasd_swap: s.options.wasd_swap,
+        });
+      }
+      if (s.led) {
+        const hex = "#" + [s.led.r, s.led.g, s.led.b]
+          .map((x) => x.toString(16).padStart(2, "0")).join("");
+        await api("/api/led", "POST", {
+          mode: s.led.mode, brightness: s.led.brightness,
+          speed: s.led.speed, rainbow: s.led.rainbow, hex_color: hex,
+        });
+      }
+      if (s.rt_flavour !== null && s.rt_flavour !== undefined) {
+        await api("/api/rt-flavour", "POST", { mode: s.rt_flavour });
+      }
+      if (s.turbo_mode !== null && s.turbo_mode !== undefined) {
+        await api("/api/turbo", "POST", { mode: s.turbo_mode });
+      }
+      if ((s.priority_keys || []).length) {
+        await api("/api/priority-scan", "POST", { keys: s.priority_keys });
+      }
+      const ks = s.keys || [];
+      for (let i = 0; i < ks.length; i++) {
+        const k = ks[i];
+        hint.textContent = `Restoring triggers ${i + 1}/${ks.length}...`;
+        await api("/api/key", "POST", {
+          keys: [k.index],
+          actuation_mm: k.actuation_mm,
+          release_mm: k.release_mm,
+          rt_press_mm: k.rt_press_mm,
+          rt_lift_mm: k.rt_lift_mm,
+          bottom_deadzone_mm: k.bottom_deadzone_mm,
+          mode: k.mode,
+          rt: k.rt,
+        });
+      }
     }
     toast("Backup restored");
     await loadLayers();
