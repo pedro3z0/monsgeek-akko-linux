@@ -483,6 +483,38 @@ pub fn read_layer(
     Ok(out)
 }
 
+/// Restore a whole keymatrix/Fn view from a backup (full 4-byte entries).
+///
+/// Writes every entry first and reads the view back once: a per-key read-back
+/// would turn a restore into hundreds of round trips.
+pub fn restore_layer_view(
+    ctx: &BoardContext,
+    profile: u8,
+    layer: u8,
+    fn_sys: Option<u8>,
+    entries: &[(u8, [u8; 4])],
+) -> Result<Vec<LayerEntry>, String> {
+    let prof = Profile::try_from(profile).map_err(|e| e.to_string())?;
+    let km_layer = match fn_sys {
+        Some(_) => None,
+        None => Some(KeymatrixLayer::try_from(layer).map_err(|e| e.to_string())?),
+    };
+    for (key, raw) in entries {
+        match fn_sys {
+            Some(sys) => ctx
+                .kb
+                .set_fn_config_for_sys(sys.min(1), prof, *key, *raw)
+                .map_err(|e| format!("key {key}: {e}"))?,
+            None => ctx
+                .kb
+                .set_keymatrix_config(prof, *key, km_layer.expect("set when fn_sys is None"), *raw, true)
+                .map_err(|e| format!("key {key}: {e}"))?,
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    read_layer(ctx, profile, layer, fn_sys)
+}
+
 /// Assign a standard HID usage to one key on a keymatrix view, then read it
 /// back from the device.
 ///

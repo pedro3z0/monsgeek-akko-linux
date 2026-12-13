@@ -1162,6 +1162,8 @@
           </select>
           <button id="layerReloadBtn">Reload</button>
           <button class="chip" id="layerBackupBtn">Download Backup</button>
+          <button class="chip" id="layerRestoreBtn">Restore Backup</button>
+          <input type="file" id="layerRestoreFile" accept="application/json,.json" style="display:none" />
         </div>
       </div>
       <div class="kbd-frame">
@@ -3174,6 +3176,38 @@ document.getElementById("layerBackupBtn").onclick = async () => {
     URL.revokeObjectURL(a.href);
     toast("Backup downloaded");
   } catch (err) { toast(err.message, true); }
+};
+
+document.getElementById("layerRestoreBtn").onclick = () =>
+  document.getElementById("layerRestoreFile").click();
+document.getElementById("layerRestoreFile").onchange = async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const hint = document.getElementById("layerHint");
+  try {
+    const data = JSON.parse(await file.text());
+    const profile = Number(data.profile ?? 0);
+    const views = Object.keys(data.layers || {});
+    if (!views.length) throw new Error("backup has no layers");
+    for (const v of views) {
+      const isFn = v.startsWith("fn");
+      const layer = isFn ? 0 : Number(v.slice(2));
+      const fn_sys = isFn ? Number(v.slice(2)) : null;
+      const entries = (data.layers[v] || [])
+        .map((raw, key) => ({ key, raw }))
+        .filter((x) => Array.isArray(x.raw) && x.raw.length === 4);
+      if (!entries.length) continue;
+      hint.textContent = `Restoring ${v}...`;
+      await api("/api/layers/restore", "POST", { profile, layer, fn_sys, entries });
+    }
+    toast("Backup restored");
+    await loadLayers();
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    e.target.value = "";
+    hint.textContent = "Restore finished.";
+  }
 };
 
 // Diagnostics

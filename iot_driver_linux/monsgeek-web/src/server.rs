@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 use crate::board::{
     self, BoardContext, apply_key_settings, apply_led_settings, apply_options,
     apply_priority_preset, apply_rate, hid_usage_list, keys_columns, parse_hex_rgb, parse_mode,
-    poll_max_calibration, read_key_colors, read_layer, read_snapshot, run_bench,
-    run_rest_calibration, sample_depth_burst, update_key_colors, write_layer_key,
+    poll_max_calibration, read_key_colors, read_layer, read_snapshot, restore_layer_view,
+    run_bench, run_rest_calibration, sample_depth_burst, update_key_colors, write_layer_key,
 };
 
 const UI_HTML: &str = include_str!("ui.html");
@@ -37,6 +37,20 @@ struct OptionsReq {
 #[derive(Deserialize)]
 struct ProfileReq {
     profile: u8,
+}
+
+#[derive(Deserialize)]
+struct RawLayerEntry {
+    key: u8,
+    raw: [u8; 4],
+}
+
+#[derive(Deserialize)]
+struct RestoreLayerReq {
+    profile: u8,
+    layer: u8,
+    fn_sys: Option<u8>,
+    entries: Vec<RawLayerEntry>,
 }
 
 #[derive(Deserialize)]
@@ -404,6 +418,21 @@ fn handle_connection(
                 )
             })?;
             Ok(json!({ "ok": true, "key": entry }))
+        }),
+        ("POST", "/api/layers/restore") => parse_json::<RestoreLayerReq>(&req.body).and_then(|r| {
+            audit(format!(
+                "layers-restore profile={} layer={} fn={:?} entries={}",
+                r.profile,
+                r.layer,
+                r.fn_sys,
+                r.entries.len()
+            ));
+            let entries: Vec<(u8, [u8; 4])> =
+                r.entries.into_iter().map(|e| (e.key, e.raw)).collect();
+            let keys = with_board(state, |ctx| {
+                restore_layer_view(ctx, r.profile, r.layer, r.fn_sys, &entries)
+            })?;
+            Ok(json!({ "ok": true, "keys": keys }))
         }),
         ("POST", "/api/rt-flavour") => parse_json::<RtFlavourReq>(&req.body).and_then(|r| {
             with_board(state, |ctx| {
