@@ -266,7 +266,9 @@ impl AnalogReader {
                             }
                         }
                         Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
-                            thread::sleep(Duration::from_millis(2));
+                            // Polling sleep is added input latency; 250us is
+                            // cheap on this dedicated thread.
+                            thread::sleep(Duration::from_micros(250));
                         }
                         Err(tokio::sync::broadcast::error::TryRecvError::Lagged(n)) => {
                             let _ = n; // dropped events are superseded by the next frame

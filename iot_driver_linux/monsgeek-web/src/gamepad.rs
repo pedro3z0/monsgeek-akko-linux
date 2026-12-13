@@ -217,6 +217,11 @@ fn shape_axis(v: f32, curve: f32, mix: f32) -> i32 {
     (curved * 32767.0).round() as i32
 }
 
+/// Percent (0-100) to a 0.0-0.99 deadzone fraction.
+fn deadzone_fraction(percent: f32) -> f32 {
+    (percent / 100.0).clamp(0.0, 0.99)
+}
+
 /// Circular deadzone with a Schmitt band (a per-axis one leaves a square hole).
 /// Returns the rescaled vector; `active` carries the hysteresis between calls.
 fn radial(dx: f32, dy: f32, dz: f32, active: &mut bool) -> (f32, f32) {
@@ -351,7 +356,10 @@ impl GamepadRuntime {
                                     }
                                 }
 
-                                let dz = deadzone.clamp(0.0, 0.99);
+                                // deadzone is a percentage; treating 5 as a
+                                // 0-1 fraction clamped it to 0.99 and made
+                                // every nonzero setting feel dead.
+                                let dz = deadzone_fraction(deadzone);
                                 let (nx, ny) = radial(
                                     sticks[0] - sticks[1],
                                     sticks[2] - sticks[3],
@@ -392,7 +400,9 @@ impl GamepadRuntime {
                             }
                         }
                         Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
-                            thread::sleep(Duration::from_millis(2));
+                            // 2ms cost up to 2ms of input latency per event;
+                            // 250us is still cheap on a dedicated thread.
+                            thread::sleep(Duration::from_micros(250));
                         }
                         Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
                             // Events were dropped, so a release may be lost and
@@ -497,6 +507,19 @@ pub fn is_running() -> bool {
 ///
 /// The caller must not hold the board request lock across this call: the
 /// background thread uses the same transport.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deadzone_percent_is_scaled_to_a_fraction() {
+        assert!((deadzone_fraction(5.0) - 0.05).abs() < 1e-6);
+        assert_eq!(deadzone_fraction(0.0), 0.0);
+        // Never reaches 1.0 (that would divide by zero when rescaling).
+        assert_eq!(deadzone_fraction(200.0), 0.99);
+    }
+}
+
 pub fn apply(
     settings: GamepadSettings,
     kb: Arc<KeyboardInterface>,
