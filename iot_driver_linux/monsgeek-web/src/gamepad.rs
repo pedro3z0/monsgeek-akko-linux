@@ -138,15 +138,8 @@ impl GamepadSettings {
 const MAX_BINDINGS: usize = 32;
 
 /// Bipolar axis from two unipolar key depths, with deadzone and response curve.
-fn axis_value(pos: f32, neg: f32, deadzone: f32, curve: f32, mix: f32) -> i32 {
-    let combined = (pos - neg).clamp(-1.0, 1.0);
-    let dz = deadzone.clamp(0.0, 0.99);
-    let v = if combined.abs() < dz {
-        0.0
-    } else {
-        let sign = combined.signum();
-        sign * ((combined.abs() - dz) / (1.0 - dz))
-    };
+/// Apply the response curve to an already-deadzoned value.
+fn shape_axis(v: f32, curve: f32, mix: f32) -> i32 {
     let sign = v.signum();
     let x = v.abs().clamp(0.0, 1.0);
     let exp = x.powf(curve);
@@ -214,6 +207,7 @@ impl GamepadRuntime {
                     (GamepadButton::X, false),
                     (GamepadButton::Y, false),
                 ];
+                let mut radial_active = false;
                 while !flag.load(Ordering::Relaxed) {
                     match events.try_recv() {
                         Ok(ts) => {
@@ -255,9 +249,26 @@ impl GamepadRuntime {
                                     }
                                 }
 
+                                // Circular deadzone over the X/Y pair (a per-axis
+                                // one leaves a square hole), with a Schmitt band
+                                // so the stick does not flicker at the edge.
+                                let dx = sticks[0] - sticks[1];
+                                let dy = sticks[2] - sticks[3];
+                                let mag = (dx * dx + dy * dy).sqrt();
+                                let dz = deadzone.clamp(0.0, 0.99);
+                                let eff = if radial_active { dz * 0.8 } else { dz };
+                                let (nx, ny) = if mag <= eff {
+                                    radial_active = false;
+                                    (0.0, 0.0)
+                                } else {
+                                    radial_active = true;
+                                    let scale =
+                                        ((mag - eff) / (1.0 - eff).max(1e-6)) / mag;
+                                    (dx * scale, dy * scale)
+                                };
                                 let axes = [
-                                    (AxisId::X, axis_value(sticks[0], sticks[1], deadzone, curve, curve_mix)),
-                                    (AxisId::Y, axis_value(sticks[2], sticks[3], deadzone, curve, curve_mix)),
+                                    (AxisId::X, shape_axis(nx, curve, curve_mix)),
+                                    (AxisId::Y, shape_axis(ny, curve, curve_mix)),
                                     (AxisId::Z, trigger_value(triggers[0])),
                                     (AxisId::RZ, trigger_value(triggers[1])),
                                 ];
