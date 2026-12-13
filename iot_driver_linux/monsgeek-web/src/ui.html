@@ -527,6 +527,54 @@
   .gp-dpad .gp-ctl { padding: 0; font-size: 11px; }
   .gp-sys { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; max-width: 190px; }
   .gp-sys .gp-ctl { padding: 4px 7px; font-size: 11px; }
+
+  /* Xbox-style controller layout */
+  .gp2-pad {
+    position: relative; isolation: isolate;
+    width: 100%; max-width: 440px; height: 262px; margin: 0 auto;
+    border-radius: 42% 42% 34% 34% / 56% 56% 44% 44%;
+    background: linear-gradient(180deg, #26262e, #141418);
+    border: 1px solid var(--border);
+    box-shadow: inset 0 2px 0 rgba(255,255,255,.05), 0 14px 30px rgba(0,0,0,.5);
+  }
+  .gp2-pad::before, .gp2-pad::after {
+    content: ""; position: absolute; bottom: -8px; width: 78px; height: 108px;
+    background: #17171c; border: 1px solid var(--border);
+    border-radius: 48% 48% 42% 42%; z-index: -1;
+  }
+  .gp2-pad::before { left: 14px; transform: rotate(8deg); }
+  .gp2-pad::after { right: 14px; transform: rotate(-8deg); }
+  .gp2-shoulder { position: absolute; top: 8px; display: flex; gap: 6px; }
+  .gp2-shoulder.left { left: 16px; } .gp2-shoulder.right { right: 16px; }
+  .gp2-shoulder .gp-ctl { min-width: 54px; height: 30px; border-radius: 10px 10px 6px 6px; }
+  .gp2-stick, .gp2-dpad {
+    position: absolute; width: 88px; height: 88px; border-radius: 50%;
+    background: #0e0e12; border: 1px solid var(--border);
+    box-shadow: inset 0 2px 8px rgba(0,0,0,.7);
+  }
+  .gp2-stick.left { left: 42px; top: 62px; }
+  .gp2-stick.right { right: 44px; top: 154px; }
+  .gp2-dpad { left: 48px; top: 154px; border-radius: 14px; }
+  .gp2-stick .gp-ctl, .gp2-dpad .gp-ctl {
+    position: absolute; width: 28px; height: 28px; border-radius: 7px;
+    padding: 0; font-size: 10px; display: flex; align-items: center; justify-content: center;
+  }
+  .gp2-stick .up, .gp2-dpad .up { left: 30px; top: 1px; }
+  .gp2-stick .down, .gp2-dpad .down { left: 30px; bottom: 1px; }
+  .gp2-stick .leftb, .gp2-dpad .leftb { left: 1px; top: 30px; }
+  .gp2-stick .rightb, .gp2-dpad .rightb { right: 1px; top: 30px; }
+  .gp2-stick .center { left: 30px; top: 30px; width: 28px; height: 28px; border-radius: 50%; }
+  .gp2-face { position: absolute; right: 40px; top: 50px; width: 96px; height: 96px; }
+  .gp2-face .gp-ctl { position: absolute; width: 32px; height: 32px; border-radius: 50%; padding: 0; }
+  .gp2-face .y { left: 32px; top: 0; color: #f4d07a; }
+  .gp2-face .b { right: 0; top: 32px; color: #f47a7a; }
+  .gp2-face .x { left: 0; top: 32px; color: #7aaef4; }
+  .gp2-face .a { left: 32px; bottom: 0; color: #7ad17a; }
+  .gp2-sys {
+    position: absolute; left: 50%; top: 96px; transform: translateX(-50%);
+    display: flex; flex-direction: column; gap: 6px; align-items: center;
+  }
+  .gp2-sys .gp-ctl { font-size: 10px; padding: 4px 7px; }
 </style>
 </head>
 <body>
@@ -2097,6 +2145,10 @@ const GP_CONTROLS = [
   ["x_neg", "Left Stick X-"],
   ["y_pos", "Left Stick Y+"],
   ["y_neg", "Left Stick Y-"],
+  ["rx_pos", "Right Stick X+"],
+  ["rx_neg", "Right Stick X-"],
+  ["ry_pos", "Right Stick Y+"],
+  ["ry_neg", "Right Stick Y-"],
   ["left_trigger", "Left Trigger"],
   ["right_trigger", "Right Trigger"],
   ["button_a", "A Button"],
@@ -2156,34 +2208,33 @@ function renderGamepad() {
       }</button>`;
   };
   host.innerHTML = `
-    <div class="gp-pad">
-      <div class="gp-triggers">
-        ${chip("left_trigger", "LT", "gp-trigger")}${chip("right_trigger", "RT", "gp-trigger")}
+    <div class="gp2-pad">
+      <div class="gp2-shoulder left">
+        ${chip("left_trigger", "LT", "")}${chip("button_lb", "LB", "")}
       </div>
-      <div class="gp-bumpers">
-        ${chip("button_lb", "LB", "")}${chip("button_rb", "RB", "")}
+      <div class="gp2-shoulder right">
+        ${chip("button_rb", "RB", "")}${chip("right_trigger", "RT", "")}
       </div>
-      <div class="gp-main">
-        <div class="gp-stick">
-          ${chip("y_pos", "Y+", "gp-up")}${chip("x_neg", "X-", "gp-left")}
-          ${chip("x_pos", "X+", "gp-right")}${chip("y_neg", "Y-", "gp-down")}
-          ${chip("button_l3", "L3", "gp-center")}
-        </div>
-        <div class="gp-face">
-          ${chip("button_y", "Y", "gp-y")}${chip("button_b", "B", "gp-b")}
-          ${chip("button_x", "X", "gp-x")}${chip("button_a", "A", "gp-a")}
-        </div>
+      <div class="gp2-stick left">
+        ${chip("y_pos", "\u25B2", "up")}${chip("x_neg", "\u25C0", "leftb")}
+        ${chip("x_pos", "\u25B6", "rightb")}${chip("y_neg", "\u25BC", "down")}
+        ${chip("button_l3", "L3", "center")}
       </div>
-      <div class="gp-lower">
-        <div class="gp-dpad">
-          <span></span>${chip("dpad_up", "\u25B2", "")}<span></span>
-          ${chip("dpad_left", "\u25C0", "")}<span></span>${chip("dpad_right", "\u25B6", "")}
-          <span></span>${chip("dpad_down", "\u25BC", "")}<span></span>
-        </div>
-        <div class="gp-sys">
-          ${chip("button_back", "Back", "")}${chip("button_guide", "Guide", "")}
-          ${chip("button_start", "Start", "")}${chip("button_r3", "R3", "")}
-        </div>
+      <div class="gp2-dpad">
+        ${chip("dpad_up", "\u25B2", "up")}${chip("dpad_left", "\u25C0", "leftb")}
+        ${chip("dpad_right", "\u25B6", "rightb")}${chip("dpad_down", "\u25BC", "down")}
+      </div>
+      <div class="gp2-face">
+        ${chip("button_y", "Y", "y")}${chip("button_b", "B", "b")}
+        ${chip("button_x", "X", "x")}${chip("button_a", "A", "a")}
+      </div>
+      <div class="gp2-stick right">
+        ${chip("ry_pos", "\u25B2", "up")}${chip("rx_neg", "\u25C0", "leftb")}
+        ${chip("rx_pos", "\u25B6", "rightb")}${chip("ry_neg", "\u25BC", "down")}
+        ${chip("button_r3", "R3", "center")}
+      </div>
+      <div class="gp2-sys">
+        ${chip("button_back", "Back", "")}${chip("button_guide", "Guide", "")}${chip("button_start", "Start", "")}
       </div>
     </div>
     <div class="sub" style="margin-top:10px;">Click a control, then click a key on the keyboard below. A key drives only one control.</div>`;

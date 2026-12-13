@@ -23,6 +23,10 @@ pub enum GamepadControl {
     XNeg,
     YPos,
     YNeg,
+    RxPos,
+    RxNeg,
+    RyPos,
+    RyNeg,
     LeftTrigger,
     RightTrigger,
     ButtonA,
@@ -44,11 +48,15 @@ pub enum GamepadControl {
 
 impl GamepadControl {
     /// All controls, in UI order.
-    pub const ALL: [GamepadControl; 21] = [
+    pub const ALL: [GamepadControl; 25] = [
         GamepadControl::XPos,
         GamepadControl::XNeg,
         GamepadControl::YPos,
         GamepadControl::YNeg,
+        GamepadControl::RxPos,
+        GamepadControl::RxNeg,
+        GamepadControl::RyPos,
+        GamepadControl::RyNeg,
         GamepadControl::LeftTrigger,
         GamepadControl::RightTrigger,
         GamepadControl::ButtonA,
@@ -191,6 +199,21 @@ fn shape_axis(v: f32, curve: f32, mix: f32) -> i32 {
     (curved * 32767.0).round() as i32
 }
 
+/// Circular deadzone with a Schmitt band (a per-axis one leaves a square hole).
+/// Returns the rescaled vector; `active` carries the hysteresis between calls.
+fn radial(dx: f32, dy: f32, dz: f32, active: &mut bool) -> (f32, f32) {
+    let mag = (dx * dx + dy * dy).sqrt();
+    let eff = if *active { dz * 0.8 } else { dz };
+    if mag <= eff {
+        *active = false;
+        (0.0, 0.0)
+    } else {
+        *active = true;
+        let scale = ((mag - eff) / (1.0 - eff).max(1e-6)) / mag;
+        (dx * scale, dy * scale)
+    }
+}
+
 /// Unipolar trigger position (-32767..32767, the pad backend maps it to 0..255).
 fn trigger_value(depth: f32) -> i32 {
     let d = depth.clamp(0.0, 1.0);
@@ -208,9 +231,18 @@ impl GamepadRuntime {
         settings: GamepadSettings,
         precision: Precision,
     ) -> Result<Self, String> {
-        let mut joystick =
-            VirtualJoystick::new("MonsGeek Gamepad", &[AxisId::X, AxisId::Y, AxisId::Z, AxisId::RZ])
-                .map_err(|e| format!("virtual gamepad: {e}"))?;
+        let mut joystick = VirtualJoystick::new(
+            "MonsGeek Gamepad",
+            &[
+                AxisId::X,
+                AxisId::Y,
+                AxisId::Z,
+                AxisId::RZ,
+                AxisId::RX,
+                AxisId::RY,
+            ],
+        )
+        .map_err(|e| format!("virtual gamepad: {e}"))?;
         let mut events = kb
             .subscribe_events()
             .ok_or("keyboard has no vendor event channel")?;
@@ -248,6 +280,7 @@ impl GamepadRuntime {
                     .map(|&b| (b, false))
                     .collect();
                 let mut radial_active = false;
+                let mut radial_active_r = false;
                 while !flag.load(Ordering::Relaxed) {
                     match events.try_recv() {
                         Ok(ts) => {
@@ -266,7 +299,7 @@ impl GamepadRuntime {
                                     .clamp(0.0, 1.0);
                                 depths[key_index as usize & 127] = depth;
 
-                                let mut sticks = [0f32; 4]; // X+, X-, Y+, Y-
+                                let mut sticks = [0f32; 8]; // X+, X-, Y+, Y-, RX+, RX-, RY+, RY-
                                 let mut triggers = [0f32; 2]; // LT, RT
                                 let mut buttons = [false; GamepadButton::COUNT];
                                 for b in &bindings {
@@ -280,6 +313,10 @@ impl GamepadRuntime {
                                         GamepadControl::XNeg => sticks[1] = sticks[1].max(v),
                                         GamepadControl::YPos => sticks[2] = sticks[2].max(v),
                                         GamepadControl::YNeg => sticks[3] = sticks[3].max(v),
+                                        GamepadControl::RxPos => sticks[4] = sticks[4].max(v),
+                                        GamepadControl::RxNeg => sticks[5] = sticks[5].max(v),
+                                        GamepadControl::RyPos => sticks[6] = sticks[6].max(v),
+                                        GamepadControl::RyNeg => sticks[7] = sticks[7].max(v),
                                         GamepadControl::LeftTrigger => {
                                             triggers[0] = triggers[0].max(v)
                                         }
@@ -290,26 +327,24 @@ impl GamepadRuntime {
                                     }
                                 }
 
-                                // Circular deadzone over the X/Y pair (a per-axis
-                                // one leaves a square hole), with a Schmitt band
-                                // so the stick does not flicker at the edge.
-                                let dx = sticks[0] - sticks[1];
-                                let dy = sticks[2] - sticks[3];
-                                let mag = (dx * dx + dy * dy).sqrt();
                                 let dz = deadzone.clamp(0.0, 0.99);
-                                let eff = if radial_active { dz * 0.8 } else { dz };
-                                let (nx, ny) = if mag <= eff {
-                                    radial_active = false;
-                                    (0.0, 0.0)
-                                } else {
-                                    radial_active = true;
-                                    let scale =
-                                        ((mag - eff) / (1.0 - eff).max(1e-6)) / mag;
-                                    (dx * scale, dy * scale)
-                                };
+                                let (nx, ny) = radial(
+                                    sticks[0] - sticks[1],
+                                    sticks[2] - sticks[3],
+                                    dz,
+                                    &mut radial_active,
+                                );
+                                let (nrx, nry) = radial(
+                                    sticks[4] - sticks[5],
+                                    sticks[6] - sticks[7],
+                                    dz,
+                                    &mut radial_active_r,
+                                );
                                 let axes = [
                                     (AxisId::X, shape_axis(nx, curve, curve_mix)),
                                     (AxisId::Y, shape_axis(ny, curve, curve_mix)),
+                                    (AxisId::RX, shape_axis(nrx, curve, curve_mix)),
+                                    (AxisId::RY, shape_axis(nry, curve, curve_mix)),
                                     (AxisId::Z, trigger_value(triggers[0])),
                                     (AxisId::RZ, trigger_value(triggers[1])),
                                 ];
