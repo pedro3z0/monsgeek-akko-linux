@@ -892,6 +892,62 @@
         </select>
       </div>
     </div>
+
+    <div class="card" style="margin-top:16px;">
+      <div class="card-hdr">
+        <div>
+          <h2>Advanced Key Features</h2>
+          <p class="sub">DKS, Mod-Tap and Toggle for the selected key. Select exactly one key on the keyboard above.</p>
+        </div>
+        <span class="sub" id="advKeyName">No key selected</span>
+      </div>
+      <div class="setting-row">
+        <div>
+          <div class="slider-label">Key Type</div>
+          <div class="slider-desc">DKS fires up to four outputs across press and release depth. Mod-Tap taps one key and holds another. Toggle latches the key.</div>
+        </div>
+        <select id="advMode">
+          <option value="dks">DKS (Dynamic Keystroke)</option>
+          <option value="modtap">Mod-Tap</option>
+          <option value="toggle_hold">Toggle Hold</option>
+          <option value="toggle_dots">Toggle Dots</option>
+        </select>
+      </div>
+
+      <div id="dksEditor" style="margin-top:12px;">
+        <div class="btn-row" style="align-items:center;">
+          <label class="sub">Trigger travel</label>
+          <input type="number" id="dksTravel" min="0.10" max="3.80" step="0.05" value="0.70" style="width:90px;" />
+          <span class="sub">mm</span>
+          <label class="sub" style="margin-left:12px;"><input type="checkbox" id="dksRt" /> Rapid Trigger</label>
+        </div>
+        <div class="sub" style="margin:8px 0;">Each row is one output. The four selects are the phase roles: press shallow, press full, release full, release shallow.</div>
+        <div id="dksRows"></div>
+      </div>
+
+      <div id="modtapEditor" style="display:none;margin-top:12px;">
+        <div class="btn-row" style="align-items:center;">
+          <label class="sub">Decision time</label>
+          <input type="number" id="mtMs" min="0" max="2550" step="10" value="200" style="width:90px;" />
+          <span class="sub">ms</span>
+        </div>
+        <div class="btn-row" style="margin-top:8px;">
+          <label class="sub">Tap output</label>
+          <select id="mtTap" style="min-width:170px;"></select>
+          <label class="sub">Hold output (layer 1)</label>
+          <select id="mtHold" style="min-width:170px;"></select>
+        </div>
+      </div>
+
+      <div id="toggleEditor" style="display:none;margin-top:12px;">
+        <div class="sub">Toggle needs no extra table: the key keeps its normal output and latches it.</div>
+      </div>
+
+      <div class="btn-row" style="margin-top:12px;">
+        <button class="primary" id="advApplyBtn" disabled>Apply</button>
+        <span class="sub" id="advHint"></span>
+      </div>
+    </div>
     <div class="two-col" style="margin-top:16px;">
       <div class="card">
         <div class="card-hdr">
@@ -1846,7 +1902,9 @@ function setCalPill(text) {
   document.getElementById("calStatePill").textContent = text;
 }
 
-function syncInspector() {  const title = document.getElementById("editorTitle");
+function syncInspector() {
+  renderAdvanced().catch(() => {});
+  const title = document.getElementById("editorTitle");
   const sub = document.getElementById("editorSub");
   const applyBtn = document.getElementById("applyKeyBtn");
   const presetBtn = document.getElementById("presetRtBtn");
@@ -2591,6 +2649,142 @@ document.getElementById("applyKeyBtn").onclick = async () => {
     state.mutating = false;
     btn.disabled = false;
     btn.textContent = label;
+  }
+};
+
+// Advanced key features: DKS, Mod-Tap and Toggle for one selected key.
+const ADV_ACTIONS = [
+  ["0", "none"],
+  ["1", "single"],
+  ["2", "until next"],
+  ["3", "across"],
+];
+
+async function ensureHidUsages() {
+  if (state.hidUsages) return state.hidUsages;
+  const r = await api("/api/hid-usages");
+  state.hidUsages = new Map((r.usages || []).map(u => [u.code, u.name]));
+  return state.hidUsages;
+}
+
+function fillUsageSelect(sel, usages, selected, emptyLabel) {
+  sel.innerHTML = "";
+  if (emptyLabel) {
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = emptyLabel;
+    sel.appendChild(opt);
+  }
+  for (const [code, name] of usages) {
+    if (!code) continue;
+    const opt = document.createElement("option");
+    opt.value = String(code);
+    opt.textContent = name;
+    sel.appendChild(opt);
+  }
+  if (selected != null) sel.value = String(selected);
+}
+
+function advKey() {
+  if (!state.snap || state.selected.size !== 1) return null;
+  const idx = [...state.selected][0];
+  return state.snap.keys.find(k => k.index === idx) || null;
+}
+
+async function renderAdvanced(force) {
+  const key = advKey();
+  const mode = document.getElementById("advMode").value;
+  document.getElementById("advKeyName").textContent = key ? key.name : "No key selected";
+  document.getElementById("advApplyBtn").disabled = !key;
+  document.getElementById("dksEditor").style.display = mode === "dks" ? "" : "none";
+  document.getElementById("modtapEditor").style.display = mode === "modtap" ? "" : "none";
+  document.getElementById("toggleEditor").style.display = mode.startsWith("toggle") ? "" : "none";
+  if (!key) return;
+  if (!force && state.advKey === key.index && state.advMode === mode) return;
+  state.advKey = key.index;
+  state.advMode = mode;
+  const usages = await ensureHidUsages();
+  if (mode === "dks") {
+    const view = await api(`/api/dks?key=${key.index}`);
+    document.getElementById("dksTravel").value = Number(view.travelMm).toFixed(2);
+    document.getElementById("dksRt").checked = !!view.rapidTrigger;
+    const host = document.getElementById("dksRows");
+    host.innerHTML = "";
+    for (let i = 0; i < 4; i++) {
+      const row = (view.rows || [])[i] || { usage: 0, actions: [0, 0, 0, 0] };
+      const div = document.createElement("div");
+      div.className = "btn-row";
+      div.style.margin = "6px 0";
+      const out = document.createElement("select");
+      out.className = "dks-out";
+      fillUsageSelect(out, usages, row.usage || null, "(no output)");
+      div.appendChild(out);
+      for (let p = 0; p < 4; p++) {
+        const act = document.createElement("select");
+        act.className = "dks-act";
+        for (const [value, label] of ADV_ACTIONS) {
+          const opt = document.createElement("option");
+          opt.value = value;
+          opt.textContent = label;
+          act.appendChild(opt);
+        }
+        act.value = String(row.actions[p] || 0);
+        div.appendChild(act);
+      }
+      host.appendChild(div);
+    }
+  } else if (mode === "modtap") {
+    const r = await api("/api/modtap");
+    document.getElementById("mtMs").value = (r.times || [])[key.index] ?? 200;
+    fillUsageSelect(document.getElementById("mtTap"), usages, null, "leave unchanged");
+    fillUsageSelect(document.getElementById("mtHold"), usages, null, "leave unchanged");
+  }
+}
+
+document.getElementById("advMode").onchange = () => {
+  state.advMode = null;
+  renderAdvanced(true).catch(err => toast(err.message, true));
+};
+
+document.getElementById("advApplyBtn").onclick = async () => {
+  const key = advKey();
+  if (!key || state.mutating) return;
+  const mode = document.getElementById("advMode").value;
+  const btn = document.getElementById("advApplyBtn");
+  btn.disabled = true;
+  state.mutating = true;
+  try {
+    if (mode === "dks") {
+      const rows = [...document.querySelectorAll("#dksRows > div")].map(div => ({
+        usage: Number(div.querySelector(".dks-out").value) || 0,
+        actions: [...div.querySelectorAll(".dks-act")].map(s => Number(s.value) || 0),
+      }));
+      await api("/api/dks", "POST", {
+        key: key.index,
+        travel_mm: Number(document.getElementById("dksTravel").value),
+        rt: document.getElementById("dksRt").checked,
+        rows,
+      });
+    } else if (mode === "modtap") {
+      const tap = document.getElementById("mtTap").value;
+      const hold = document.getElementById("mtHold").value;
+      await api("/api/modtap", "POST", {
+        key: key.index,
+        ms: Number(document.getElementById("mtMs").value),
+        tap: tap ? Number(tap) : undefined,
+        hold: hold ? Number(hold) : undefined,
+      });
+    } else {
+      await api("/api/key", "POST", { keys: [key.index], mode });
+    }
+    toast(`Applied ${mode} to ${key.name}`);
+    queueRefresh();
+    await renderAdvanced(true);
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+    state.mutating = false;
   }
 };
 

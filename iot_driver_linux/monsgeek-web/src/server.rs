@@ -7,10 +7,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::board::{
-    self, BoardContext, apply_key_settings, apply_led_settings, apply_options,
-    apply_priority_preset, apply_rate, hid_usage_list, keys_columns, parse_hex_rgb, parse_mode,
-    poll_max_calibration, read_key_colors, read_layer, read_snapshot, restore_layer_view,
-    run_bench, run_rest_calibration, sample_depth_burst, update_key_colors, write_layer_key,
+    self, BoardContext, apply_dks, apply_key_settings, apply_led_settings, apply_modtap,
+    apply_options, apply_priority_preset, apply_rate, hid_usage_list, keys_columns, parse_hex_rgb,
+    parse_mode, poll_max_calibration, read_dks, read_key_colors, read_layer, read_modtap_times,
+    read_snapshot, restore_layer_view, run_bench, run_rest_calibration, sample_depth_burst,
+    update_key_colors, write_layer_key,
 };
 
 const UI_HTML: &str = include_str!("ui.html");
@@ -72,6 +73,28 @@ struct RateReq {
 #[derive(Deserialize)]
 struct WootingImportReq {
     code: String,
+}
+
+#[derive(Deserialize)]
+struct DksRowReq {
+    usage: u8,
+    actions: [u8; 4],
+}
+
+#[derive(Deserialize)]
+struct DksReq {
+    key: u8,
+    travel_mm: f32,
+    rt: Option<bool>,
+    rows: Vec<DksRowReq>,
+}
+
+#[derive(Deserialize)]
+struct ModTapReq {
+    key: u8,
+    ms: u16,
+    tap: Option<u8>,
+    hold: Option<u8>,
 }
 
 #[derive(Deserialize)]
@@ -552,6 +575,34 @@ fn handle_connection(
                 plan.skipped_positions
             ));
             serde_json::to_value(plan).map_err(|e| e.to_string())
+        }),
+        ("GET", "/api/dks") => query_opt_u64(&req.query, "key")
+            .ok_or_else(|| "missing key parameter".to_string())
+            .and_then(|v| u8::try_from(v).map_err(|_| "key out of range".to_string()))
+            .and_then(|key| with_board(state, |ctx| read_dks(ctx, key)))
+            .map(|view| json!(view)),
+        ("POST", "/api/dks") => parse_json::<DksReq>(&req.body).and_then(|r| {
+            audit(format!(
+                "dks key={} travel={} rt={:?} rows={}",
+                r.key,
+                r.travel_mm,
+                r.rt,
+                r.rows.len()
+            ));
+            let rows: Vec<(u8, [u8; 4])> =
+                r.rows.into_iter().map(|row| (row.usage, row.actions)).collect();
+            with_board(state, |ctx| apply_dks(ctx, r.key, r.travel_mm, r.rt, &rows))
+                .map(|view| json!(view))
+        }),
+        ("GET", "/api/modtap") => with_board(state, |ctx| read_modtap_times(ctx))
+            .map(|times| json!({ "ok": true, "times": times })),
+        ("POST", "/api/modtap") => parse_json::<ModTapReq>(&req.body).and_then(|r| {
+            audit(format!(
+                "modtap key={} ms={} tap={:?} hold={:?}",
+                r.key, r.ms, r.tap, r.hold
+            ));
+            with_board(state, |ctx| apply_modtap(ctx, r.key, r.ms, r.tap, r.hold))
+                .map(|ms| json!({ "ok": true, "ms": ms }))
         }),
         ("POST", "/api/key") => parse_json::<KeyReq>(&req.body).and_then(|r| {
             let parsed_mode = match r.mode.as_deref() {

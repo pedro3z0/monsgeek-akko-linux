@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use monsgeek_keyboard::{
-    BenchmarkTelemetry, KeyboardError, KeyboardInterface, KeyMode, KeyTriggerSettings,
+    BenchmarkTelemetry, DksAction, KeyMode, KeyTriggerSettings, KeyboardError, KeyboardInterface,
     KeyboardOptions, LedMode, ModeByte, PatchInfo, Precision, ProtocolFamily, RgbColor,
     TravelDepth,
 };
@@ -1192,6 +1192,115 @@ pub fn apply_key_settings(
         }
     }
     Ok(())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DksRowView {
+    pub usage: u8,
+    pub name: String,
+    /// Four segment roles, indexed by DKS phase: press-shallow, press-full,
+    /// release-full, release-shallow (0 none, 1 single, 2 until next, 3 across).
+    pub actions: [u8; 4],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DksKeyView {
+    pub key: u8,
+    pub name: String,
+    pub travel_mm: f32,
+    pub rapid_trigger: bool,
+    pub rows: Vec<DksRowView>,
+}
+
+pub fn read_dks(ctx: &BoardContext, key: u8) -> Result<DksKeyView, String> {
+    if !ctx.real_keys.contains(&(key as usize)) {
+        return Err(format!("#{key} is not an analog key on this board"));
+    }
+    let config = ctx.kb.get_dks_config(key).map_err(|e| e.to_string())?;
+    let rapid_trigger = ctx
+        .kb
+        .get_key_trigger(key)
+        .map(|t| t.rapid_trigger)
+        .unwrap_or(false);
+    Ok(DksKeyView {
+        key,
+        name: ctx.kb.matrix_key_name(key as usize).to_string(),
+        travel_mm: TravelDepth::from_raw(config.trigger_point_travel_raw).to_mm(ctx.precision),
+        rapid_trigger,
+        rows: config
+            .bindings
+            .iter()
+            .map(|binding| DksRowView {
+                usage: binding.config[2],
+                name: hid_usage_name(binding.config[2]).to_string(),
+                actions: std::array::from_fn(|i| binding.phase_actions[i] as u8),
+            })
+            .collect(),
+    })
+}
+
+/// Write DKS travel, four output rows and phase roles, and put the key in DKS
+/// mode. `rows` is (HID usage, four phase roles); a usage of 0 clears the row.
+pub fn apply_dks(
+    ctx: &BoardContext,
+    key: u8,
+    travel_mm: f32,
+    rapid_trigger: Option<bool>,
+    rows: &[(u8, [u8; 4])],
+) -> Result<DksKeyView, String> {
+    if !ctx.real_keys.contains(&(key as usize)) {
+        return Err(format!("#{key} is not an analog key on this board"));
+    }
+    let mut trigger = ctx.kb.get_key_trigger(key).map_err(|e| e.to_string())?;
+    let mut config = ctx.kb.get_dks_config(key).map_err(|e| e.to_string())?;
+    config.trigger_point_travel_raw = TravelDepth::from_mm(travel_mm, ctx.precision).raw();
+    for (i, &(usage, actions)) in rows.iter().take(4).enumerate() {
+        config.bindings[i].config = [0, 0, usage, 0];
+        config.bindings[i].phase_actions = std::array::from_fn(|p| DksAction::from_u8(actions[p]));
+    }
+    trigger.mode = KeyMode::DynamicKeystroke;
+    if let Some(rt) = rapid_trigger {
+        trigger.rapid_trigger = rt;
+    }
+    ctx.kb.set_key_trigger(&trigger).map_err(|e| e.to_string())?;
+    ctx.kb
+        .set_dks_config(key, &config, Some(trigger.rapid_trigger))
+        .map_err(|e| e.to_string())?;
+    read_dks(ctx, key)
+}
+
+pub fn read_modtap_times(ctx: &BoardContext) -> Result<Vec<u16>, String> {
+    ctx.kb.get_modtap_times().map_err(|e| e.to_string())
+}
+
+/// Mod-Tap decision time plus optional tap (base layer) and hold (layer 1)
+/// outputs. `None` leaves that layer untouched.
+pub fn apply_modtap(
+    ctx: &BoardContext,
+    key: u8,
+    ms: u16,
+    tap: Option<u8>,
+    hold: Option<u8>,
+) -> Result<u16, String> {
+    if !ctx.real_keys.contains(&(key as usize)) {
+        return Err(format!("#{key} is not an analog key on this board"));
+    }
+    let mut trigger = ctx.kb.get_key_trigger(key).map_err(|e| e.to_string())?;
+    trigger.mode = KeyMode::ModTap;
+    ctx.kb.set_key_trigger(&trigger).map_err(|e| e.to_string())?;
+    let ms = ms / 10 * 10;
+    ctx.kb.set_modtap_time(key, ms).map_err(|e| e.to_string())?;
+    let profile = ctx.kb.get_profile().unwrap_or_default();
+    for (layer, usage) in [(0u8, tap), (1u8, hold)] {
+        let Some(usage) = usage else { continue };
+        let layer = KeymatrixLayer::try_from(layer).map_err(|e| e.to_string())?;
+        ctx.kb
+            .set_keymatrix(profile, key, usage, true, layer)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(ms)
 }
 
 pub fn apply_rate(ctx: &BoardContext, hz: u16) -> Result<(), String> {
