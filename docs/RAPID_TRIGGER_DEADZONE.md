@@ -70,6 +70,20 @@ flowchart TD
   removes it; a smaller one cannot help. The firmware's 0.10 mm rest gate also means
   RT at ≤0.1 mm actuation can never leave the IDLE state.
 
+### Calibration persistence across flashes
+
+- Calibration is stored at flash `0x08032000` and survives a factory reset
+  (`docs/PROTOCOL.md` memory map), but a firmware flash enters the bootloader,
+  which wipes app config; in practice every flash is followed by a full
+  recalibration.
+- No HID command exposes a backup or restore of that table: `0x1C`/`0x1E` only
+  start and stop a sweep, and `0xFE` reads calibration values on some targets but
+  is the live-depth table here. Restoring it would need bootloader-level flash
+  access, so it is not implemented.
+- `scripts/release_probe.py` exists to settle the remaining release-point
+  question on hardware: it prints the depth at which a key actually releases for
+  several release settings, distinguishing an absolute point from a band.
+
 ---
 
 ## 3. Firmware Hook Implementation (`firmwares/2304-v309/patch/`)
