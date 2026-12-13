@@ -89,6 +89,7 @@ static uint8_t  g_scan_is_prio_slot;
 static uint8_t  g_scanned_rows_mask;
 static uint8_t  g_key_cbc[84];     /* per-key 8-sample ring index 0..7 */
 static int8_t   g_adc_vel[84];     /* per-key movement accumulator for filter tier */
+static uint16_t g_adc_out[84];     /* per-key last reported value (Schmitt) */
 
 /* ── Max-calibration progress latch ──────────────────────────────────────────
  * Stock v309 exposes per-key travel depth through GET_MULTI_MAGNETISM sub-cmd
@@ -407,12 +408,7 @@ typedef void (*fn_key_event_t)(uint8_t col, uint32_t row, uint32_t zero, uint32_
  * releases at the same depth no matter how hard the key was hit. */
 static uint8_t g_rt_state[RT_STATE_COUNT];
 
-/* Flavour 2 (relative / Wooting-like RT): track the last peak while pressed
- * and the last valley after a release, so release/re-fire follow movement
- * instead of an absolute band. */
-static uint16_t g_rt_peak[RT_STATE_COUNT];
-static uint16_t g_rt_valley[RT_STATE_COUNT];
-static uint8_t  g_rt_rel_dir[RT_STATE_COUNT]; /* 0 idle, 1 pressed, 2 released */
+
 
 static inline uint32_t std_rt_hysteresis(uint32_t act, uint32_t rel) {
     uint32_t h = (rel > 0u && rel < act) ? (act - rel) : STD_RT_HYST_DEFAULT;
@@ -431,68 +427,6 @@ static inline uint32_t std_rt_hysteresis(uint32_t act, uint32_t rel) {
         h = act / 2u;
     }
     return h;
-}
-
-/* Relative RT: release at peak - sensitivity, re-arm at the actuation point.
- * The re-arm stays actuation-bounded (not fully continuous) so it cannot
- * chatter below the press point; the release side is what follows movement. */
-static void handle_rt_relative(uint32_t row, uint32_t col) {
-    uint32_t idx = (col * 6u) + row;
-    uint32_t d = *KEY_DEPTH_ADDR;
-    uint32_t act = *KEY_ACT_ADDR;
-    uint32_t rel = *KEY_REL_ADDR;
-    uint32_t sens = (rel > 0u && rel < act) ? (act - rel) : STD_RT_HYST_DEFAULT;
-    if (sens < STD_RT_HYST_MIN) sens = STD_RT_HYST_MIN;
-    if (sens > STD_RT_HYST_MAX) sens = STD_RT_HYST_MAX;
-
-    uint32_t slot_off = (col * 12u) + (row * 2u);
-    volatile uint16_t *armed =
-        (volatile uint16_t *)(RT_SLOT_BASE + slot_off + RT_ARMED_OFF);
-
-    uint8_t dir = g_rt_rel_dir[idx];
-    if (d <= RT_REST_COUNTS) {
-        g_rt_rel_dir[idx] = 0u;
-        g_rt_peak[idx] = 0u;
-        g_rt_valley[idx] = 0u;
-        return;
-    }
-    if (dir == 0u) {
-        if (d >= act) {
-            g_rt_rel_dir[idx] = 1u;
-            g_rt_peak[idx] = (uint16_t)d;
-        }
-        return;
-    }
-    if (dir == 1u) {
-        if (d > g_rt_peak[idx]) {
-            g_rt_peak[idx] = (uint16_t)d;
-        }
-        if (d < g_rt_peak[idx] && ((uint32_t)g_rt_peak[idx] - d) >= sens) {
-            uint8_t is_pressed = (uint8_t)((KEY_PRESSED_BITMAP[col] >> row) & 1u);
-            if (is_pressed != 0u) {
-                KEY_PRESSED_BITMAP[col] &= (uint8_t)~(1u << row);
-                FN_KEY_EVENT((uint8_t)col, row, 0u, 0u);
-            }
-            *armed = 0u;
-            g_rt_rel_dir[idx] = 2u;
-            g_rt_valley[idx] = (uint16_t)d;
-        }
-        return;
-    }
-    /* Released. Re-arm at actuation, never at the old peak: requiring a
-     * return to the deepest press made a key unresponsive after any deep
-     * stroke (the "stuck while strafing" report). Below actuation keep it
-     * disarmed so the release cannot chatter. */
-    if (d < g_rt_valley[idx]) {
-        g_rt_valley[idx] = (uint16_t)d;
-    }
-    if (d >= act) {
-        g_rt_rel_dir[idx] = 1u;
-        g_rt_peak[idx] = (uint16_t)d;
-        *armed = 1u;
-        return;
-    }
-    *armed = 0u;
 }
 
 int handle_rt_eval(uint32_t row, uint32_t col) {
@@ -898,6 +832,7 @@ void handle_adc_filter(uint32_t col, uint32_t row) {
     volatile uint16_t *adc_out  = (volatile uint16_t *)(0x20003108u + slot_off);
     volatile uint16_t *prev_ema = (volatile uint16_t *)(0x20003300u + slot_off);
 
+    uint32_t key_idx = (col * 6u) + row;
     uint32_t prev = *prev_ema;
     uint32_t out;
     if (prev == 0u) {
@@ -908,7 +843,6 @@ void handle_adc_filter(uint32_t col, uint32_t row) {
          * noise (1/8 EMA, ~7 samples of lag); accumulating same-direction
          * deltas lets it reach the faster tiers, while alternating noise
          * cancels out and stays heavily smoothed. */
-        uint32_t key_idx = (col * 6u) + row;
         int32_t delta = (int32_t)mid - (int32_t)prev;
         int32_t vel = g_adc_vel[key_idx];
         if (delta == 0) {
@@ -923,7 +857,9 @@ void handle_adc_filter(uint32_t col, uint32_t row) {
         g_adc_vel[key_idx] = (int8_t)vel;
         uint32_t speed = (uint32_t)(vel < 0 ? -vel : vel);
         if (speed <= 5u) {
-            out = (mid + (7u * prev) + 4u) >> 3;
+            /* Lighter rest smoothing (1/4). The output deadband below does the
+             * noise rejection that used to cost ~4ms of lag at 1/8. */
+            out = (mid + (3u * prev) + 2u) >> 2;
         } else if (speed <= 12u) {
             out = (mid + prev + 1u) >> 1;
         } else {
@@ -931,7 +867,17 @@ void handle_adc_filter(uint32_t col, uint32_t row) {
         }
     }
 
-    *adc_out  = (uint16_t)out;
+    /* Report through a +/-1 count deadband: residual noise cannot cross a
+     * threshold back and forth, and the cost is one count of quantization,
+     * not milliseconds of filter lag. prev_ema keeps the true estimate. */
+    uint32_t last = g_adc_out[key_idx];
+    uint32_t report = out;
+    if (out + 1u < last || out > last + 1u) {
+        g_adc_out[key_idx] = (uint16_t)out;
+    } else {
+        report = last;
+    }
+    *adc_out  = (uint16_t)report;
     *prev_ema = (uint16_t)out;
 }
 
