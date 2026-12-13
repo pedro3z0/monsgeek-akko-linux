@@ -1,0 +1,37 @@
+[package]
+name = "monsgeek-gui"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0"
+description = "GTK4 GUI for MonsGeek/Akko magnetic Hall Effect keyboard configuration"
+repository = "https://github.com/pedro3z0/monsgeek-akko-linux"
+keywords = ["keyboard", "hid", "monsgeek", "akko", "gtk4", "gui"]
+categories = ["gui", "hardware-support"]
+
+[dependencies]
+# GUI
+gtk4 = "0.1"
+glib = "0.14"
+gio = "0.14"
+cairo-rs = "0.14"
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Errors
+thiserror = "2.0"
+
+# Serialization
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+# Device access
+hidapi = "2.6"
+
+# Async runtime for background I/O
+futures = "0.3"
+
+# Workspace crates (transport + keyboard protocol)
+monsgeek-transport = { path = "../iot_driver_linux/monsgeek-transport" }
+monsgeek-keyboard = { path = "../iot_driver_linux/monsgeek-keyboard" }
