@@ -1046,6 +1046,45 @@ pub fn sample_depth_burst(
     Ok(latest.into_values().collect())
 }
 
+/// One timestamped depth event, for correlating the depth stream with an
+/// external observation (the OS key state, in `scripts/release_probe.py`).
+#[derive(Serialize)]
+pub struct DepthTraceSample {
+    /// Milliseconds since the trace started.
+    pub t_ms: u32,
+    pub index: u8,
+    pub depth_raw: u16,
+}
+
+/// Record every depth event for `duration_ms` with its arrival time.
+///
+/// Unlike [`sample_depth_burst`] this keeps the whole series instead of the
+/// latest value per key, so a press/release can be lined up with an external
+/// timestamp to within the USB report interval.
+pub fn trace_depth_burst(
+    ctx: &BoardContext,
+    duration_ms: u64,
+) -> Result<Vec<DepthTraceSample>, KeyboardError> {
+    ctx.kb.start_magnetism_report()?;
+    let start = std::time::Instant::now();
+    let deadline = start + std::time::Duration::from_millis(duration_ms.clamp(100, 10_000));
+    let factor = ctx.precision.factor() as f64;
+    let mut out = Vec::new();
+    while std::time::Instant::now() < deadline {
+        match ctx.kb.read_key_depth(15, factor) {
+            Ok(Some(ev)) => out.push(DepthTraceSample {
+                t_ms: start.elapsed().as_millis() as u32,
+                index: ev.key_index,
+                depth_raw: ev.depth_raw,
+            }),
+            Ok(None) => {}
+            Err(_) => break,
+        }
+    }
+    let _ = ctx.kb.stop_magnetism_report();
+    Ok(out)
+}
+
 /// Collect depth events while the keys are idle to characterise sensor drift.
 ///
 /// Read-only: it enables/disables the magnetism report and writes nothing.

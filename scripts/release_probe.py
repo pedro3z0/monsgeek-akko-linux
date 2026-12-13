@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Measure the depth at which a key actually releases.
 
-The OS key state is the firmware's final output, so pairing it with the depth
-stream shows where the firmware releases the key for a given release-point
-setting. That distinguishes an absolute release point (release at `rel`) from a
-hysteresis band (release at `act - rel`).
+The OS key state is the firmware's final output. Instead of polling the depth
+API (which lags by up to one poll interval), this asks the server to record every
+timestamped depth event while a thread timestamps the OS key transitions, then
+aligns both streams on the first press. The release threshold is reported as the
+interval between the last depth while the key was down and the depth at which
+the OS saw it go up.
 
 Windows-only (GetAsyncKeyState), run while monsgeek-web is serving:
 
@@ -17,6 +19,7 @@ original values at the end.
 import ctypes
 import json
 import sys
+import threading
 import time
 import urllib.request
 
@@ -33,7 +36,7 @@ def api(path, payload=None):
         headers={'Content-Type': 'application/json'},
         method='GET' if payload is None else 'POST',
     )
-    with urllib.request.urlopen(request, timeout=10) as response:
+    with urllib.request.urlopen(request, timeout=20) as response:
         return json.load(response)
 
 
@@ -52,24 +55,40 @@ def set_key(actuation=None, release=None):
 
 
 def record(seconds):
+    """Trace depth on the server while timestamping OS key transitions."""
     user32 = ctypes.windll.user32
     transitions = []
-    last_down = None
-    last_depth = None
-    end = time.time() + seconds
-    while time.time() < end:
-        down = bool(user32.GetAsyncKeyState(VK) & 0x8000)
-        try:
-            samples = api('/api/depth?ms=30').get('samples', [])
-        except Exception:  # noqa: BLE001 - a missed poll must not end the test
-            samples = []
-        for sample in samples:
-            if sample['index'] == KEY_INDEX:
-                last_depth = sample['depth_raw']
-        if last_down is not None and down != last_down and last_depth is not None:
-            transitions.append((down, last_depth))
-        last_down = down
-    return transitions
+    stop = threading.Event()
+
+    def watch():
+        last = None
+        while not stop.is_set():
+            down = bool(user32.GetAsyncKeyState(VK) & 0x8000)
+            if last is not None and down != last:
+                transitions.append((time.perf_counter(), down))
+            last = down
+            time.sleep(0.001)
+
+    watcher = threading.Thread(target=watch, daemon=True)
+    watcher.start()
+    client_start = time.perf_counter()
+    try:
+        trace = api(f'/api/depth-trace?ms={int(seconds * 1000)}').get('samples', [])
+    finally:
+        stop.set()
+        watcher.join()
+    return client_start, [s for s in trace if s['index'] == KEY_INDEX], transitions
+
+
+def depth_before_after(trace, target_ms):
+    before = after = None
+    for sample in trace:
+        if sample['t_ms'] <= target_ms:
+            before = sample
+        else:
+            after = sample
+            break
+    return before, after
 
 
 def phase(label, actuation, release):
@@ -78,11 +97,25 @@ def phase(label, actuation, release):
     print(f'\n[{label}] actuation={actuation:.2f} mm  release={release:.2f} mm')
     print('Press and release the A key slowly three times, then let it rest.')
     input('Press Enter when ready... ')
-    transitions = record(10)
-    presses = [depth / 100 for down, depth in transitions if down]
-    releases = [depth / 100 for down, depth in transitions if not down]
-    print('  press depths   (mm):', [f'{v:.2f}' for v in presses])
-    print('  release depths (mm):', [f'{v:.2f}' for v in releases])
+    client_start, trace, transitions = record(8)
+
+    # Align the two clocks on the first press: the OS sees the key go down when
+    # the depth first rises well into the stroke.
+    offset_ms = 0.0
+    first_down = next((t for t, down in transitions if down), None)
+    first_rise = next((s['t_ms'] for s in trace if s['depth_raw'] >= 150), None)
+    if first_down is not None and first_rise is not None:
+        offset_ms = (first_down - client_start) * 1000.0 - first_rise
+
+    print(f'  trace events: {len(trace)}  os transitions: {len(transitions)}  '
+          f'clock offset: {offset_ms:.0f} ms')
+    for number, (stamp, down) in enumerate(transitions, 1):
+        target = (stamp - client_start) * 1000.0 - offset_ms
+        before, after = depth_before_after(trace, target)
+        lo = min((before or {}).get('depth_raw', 0), (after or {}).get('depth_raw', 0)) / 100
+        hi = max((before or {}).get('depth_raw', 0), (after or {}).get('depth_raw', 0)) / 100
+        kind = 'press  ' if down else 'release'
+        print(f'  {kind} #{number}: threshold between {lo:.2f} and {hi:.2f} mm')
 
 
 def main():
@@ -96,8 +129,6 @@ def main():
     finally:
         set_key(original['actuation_mm'], original['release_mm'])
         print('\nOriginal settings restored.')
-    print('If release is absolute, the release depth tracks the configured value; '
-          'if it is a band, it sits near actuation minus that value.')
 
 
 if __name__ == '__main__':

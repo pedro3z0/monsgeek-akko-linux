@@ -11,7 +11,7 @@ use crate::board::{
     apply_options, apply_priority_preset, apply_rate, hid_usage_list, keys_columns, parse_hex_rgb,
     parse_mode, poll_max_calibration, read_dks, read_key_colors, read_layer, read_modtap_times,
     read_snapshot, restore_layer_view, run_bench, run_rest_calibration, sample_depth_burst,
-    update_key_colors, write_layer_key,
+    trace_depth_burst, update_key_colors, write_layer_key,
 };
 
 const UI_HTML: &str = include_str!("ui.html");
@@ -686,6 +686,14 @@ fn handle_connection(
             let ms = query_u64(&req.query, "ms", 100);
             with_board(state, |ctx| {
                 sample_depth_burst(ctx, ms)
+                    .map(|samples| json!({ "samples": samples }))
+                    .map_err(|e| e.to_string())
+            })
+        }
+        ("GET", "/api/depth-trace") => {
+            let ms = query_u64(&req.query, "ms", 3000);
+            with_board(state, |ctx| {
+                trace_depth_burst(ctx, ms)
                     .map(|samples| json!({ "samples": samples }))
                     .map_err(|e| e.to_string())
             })
