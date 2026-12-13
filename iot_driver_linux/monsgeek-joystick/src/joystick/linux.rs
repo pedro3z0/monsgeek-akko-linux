@@ -1,44 +1,23 @@
-//! Virtual joystick device using evdev/uinput
-//!
-//! Creates a virtual gamepad device that appears as a standard joystick
-//! to games and applications.
+//! Linux virtual joystick using evdev/uinput.
 
+use super::{AXIS_MAX, AXIS_MIN, GamepadButton, JoystickError};
 use crate::config::AxisId;
 use evdev::{
     AbsInfo, AbsoluteAxisType, AttributeSet, InputEvent, Key, UinputAbsSetup,
     uinput::{VirtualDevice, VirtualDeviceBuilder},
 };
 use std::collections::HashMap;
-use thiserror::Error;
-
-/// Joystick axis value range (standard for most games)
-pub const AXIS_MIN: i32 = -32767;
-pub const AXIS_MAX: i32 = 32767;
-
-/// Errors from virtual joystick operations
-#[derive(Debug, Error)]
-pub enum JoystickError {
-    #[error("Failed to create virtual device: {0}")]
-    CreateDevice(#[source] std::io::Error),
-    #[error("Failed to emit event: {0}")]
-    EmitEvent(#[source] std::io::Error),
-    #[error("Device not initialized")]
-    NotInitialized,
-}
 
 /// Virtual joystick device
 pub struct VirtualJoystick {
     device: VirtualDevice,
     /// Current axis values (for change detection)
     axis_values: HashMap<AxisId, i32>,
+    button_values: HashMap<GamepadButton, bool>,
 }
 
 impl VirtualJoystick {
     /// Create a new virtual joystick device
-    ///
-    /// # Arguments
-    /// * `name` - Device name (shown in `evtest` and game controller settings)
-    /// * `axes` - Which axes to enable on the device
     pub fn new(name: &str, axes: &[AxisId]) -> Result<Self, JoystickError> {
         let mut builder = VirtualDeviceBuilder::new()
             .map_err(JoystickError::CreateDevice)?
@@ -69,48 +48,27 @@ impl VirtualJoystick {
         for &axis_id in axes {
             axis_values.insert(axis_id, 0);
         }
+        let mut button_values = HashMap::new();
+        for b in [GamepadButton::A, GamepadButton::B, GamepadButton::X, GamepadButton::Y] {
+            button_values.insert(b, false);
+        }
 
         Ok(Self {
             device,
             axis_values,
+            button_values,
         })
     }
 
-    /// Set an axis value
-    ///
-    /// Only emits events if the value has changed.
-    ///
-    /// # Arguments
-    /// * `axis` - Which axis to update
-    /// * `value` - Value in range [-32767, 32767]
-    pub fn set_axis(&mut self, axis: AxisId, value: i32) -> Result<(), JoystickError> {
-        let clamped = value.clamp(AXIS_MIN, AXIS_MAX);
-
-        // Only emit if changed
-        if self.axis_values.get(&axis) == Some(&clamped) {
-            return Ok(());
-        }
-
-        self.axis_values.insert(axis, clamped);
-
-        let code = axis_id_to_code(axis);
-        let event = InputEvent::new_now(evdev::EventType::ABSOLUTE, code.0, clamped);
-
-        self.device
-            .emit(&[event])
-            .map_err(JoystickError::EmitEvent)?;
-
-        Ok(())
-    }
-
-    /// Set multiple axis values at once (more efficient)
-    pub fn set_axes(&mut self, values: &[(AxisId, i32)]) -> Result<(), JoystickError> {
+    /// Apply axes and buttons as one event batch.
+    pub fn update(
+        &mut self,
+        axes: &[(AxisId, i32)],
+        buttons: &[(GamepadButton, bool)],
+    ) -> Result<(), JoystickError> {
         let mut events = Vec::new();
-
-        for &(axis, value) in values {
+        for &(axis, value) in axes {
             let clamped = value.clamp(AXIS_MIN, AXIS_MAX);
-
-            // Only include if changed
             if self.axis_values.get(&axis) != Some(&clamped) {
                 self.axis_values.insert(axis, clamped);
                 let code = axis_id_to_code(axis);
@@ -121,17 +79,65 @@ impl VirtualJoystick {
                 ));
             }
         }
-
+        for &(button, pressed) in buttons {
+            if self.button_values.get(&button) != Some(&pressed) {
+                self.button_values.insert(button, pressed);
+                events.push(InputEvent::new_now(
+                    evdev::EventType::KEY,
+                    button_to_key(button).0,
+                    if pressed { 1 } else { 0 },
+                ));
+            }
+        }
         if !events.is_empty() {
             self.device
                 .emit(&events)
                 .map_err(JoystickError::EmitEvent)?;
         }
-
         Ok(())
     }
 
-    /// Get the device path (e.g., /dev/input/eventX)
+    /// Set an axis value. Only emits events if the value changed.
+    pub fn set_axis(&mut self, axis: AxisId, value: i32) -> Result<(), JoystickError> {
+        let clamped = value.clamp(AXIS_MIN, AXIS_MAX);
+
+        if self.axis_values.get(&axis) == Some(&clamped) {
+            return Ok(());
+        }
+        self.axis_values.insert(axis, clamped);
+
+        let code = axis_id_to_code(axis);
+        let event = InputEvent::new_now(evdev::EventType::ABSOLUTE, code.0, clamped);
+        self.device
+            .emit(&[event])
+            .map_err(JoystickError::EmitEvent)?;
+        Ok(())
+    }
+
+    /// Set multiple axis values at once (more efficient).
+    pub fn set_axes(&mut self, values: &[(AxisId, i32)]) -> Result<(), JoystickError> {
+        let mut events = Vec::new();
+        for &(axis, value) in values {
+            let clamped = value.clamp(AXIS_MIN, AXIS_MAX);
+            if self.axis_values.get(&axis) != Some(&clamped) {
+                self.axis_values.insert(axis, clamped);
+                let code = axis_id_to_code(axis);
+                events.push(InputEvent::new_now(
+                    evdev::EventType::ABSOLUTE,
+                    code.0,
+                    clamped,
+                ));
+            }
+        }
+        if !events.is_empty() {
+            self.device
+                .emit(&events)
+                .map_err(JoystickError::EmitEvent)?;
+        }
+        Ok(())
+    }
+
+    /// Get the device path (e.g., /dev/input/eventX).
     pub fn device_path(&mut self) -> Option<std::path::PathBuf> {
         self.device
             .enumerate_dev_nodes_blocking()
@@ -140,13 +146,23 @@ impl VirtualJoystick {
             .ok()
     }
 
-    /// Get current axis value
+    /// Get current axis value.
     pub fn get_axis(&self, axis: AxisId) -> i32 {
         self.axis_values.get(&axis).copied().unwrap_or(0)
     }
 }
 
-/// Convert our AxisId to evdev AbsoluteAxisType
+/// Convert our button to an evdev gamepad key.
+fn button_to_key(button: GamepadButton) -> Key {
+    match button {
+        GamepadButton::A => Key::BTN_SOUTH,
+        GamepadButton::B => Key::BTN_EAST,
+        GamepadButton::X => Key::BTN_NORTH,
+        GamepadButton::Y => Key::BTN_WEST,
+    }
+}
+
+/// Convert our AxisId to evdev AbsoluteAxisType.
 fn axis_id_to_code(axis: AxisId) -> AbsoluteAxisType {
     match axis {
         AxisId::X => AbsoluteAxisType::ABS_X,
@@ -166,7 +182,6 @@ mod tests {
     #[ignore] // Requires uinput access (run with: cargo test -- --ignored)
     fn test_create_joystick() {
         let axes = vec![AxisId::X, AxisId::Y];
-        let joystick = VirtualJoystick::new("Test Joystick", &axes);
-        assert!(joystick.is_ok());
+        assert!(VirtualJoystick::new("Test Joystick", &axes).is_ok());
     }
 }

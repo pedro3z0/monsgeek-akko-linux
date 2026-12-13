@@ -526,11 +526,32 @@ pub fn triggers(keyboard: &KeyboardInterface) -> CommandResult {
     Ok(())
 }
 
+/// Convert a user-supplied millimetre value, rejecting what `from_mm` would
+/// silently saturate: NaN/negative becomes raw 0 (actuation 0 reads as "always
+/// pressed"), and a huge value wraps to 65535.
+fn travel_checked(
+    keyboard: &KeyboardInterface,
+    name: &str,
+    mm: f32,
+    precision: Precision,
+    allow_zero: bool,
+) -> Result<TravelDepth, String> {
+    let min_ok = if allow_zero { mm >= 0.0 } else { mm > 0.0 };
+    let max_mm = keyboard.max_travel_mm();
+    if !mm.is_finite() || !min_ok || mm > max_mm {
+        return Err(format!(
+            "{name} must be {}0-{max_mm:.1}mm (got {mm})",
+            if allow_zero { "" } else { "above " }
+        ));
+    }
+    Ok(TravelDepth::from_mm(mm, precision))
+}
+
 /// Set actuation point for all keys
 pub fn set_actuation(keyboard: &KeyboardInterface, mm: f32) -> CommandResult {
     let precision = keyboard.get_precision().unwrap_or_default();
     // `from_mm` rounds; `(mm * factor) as u16` truncated, so 1.05mm stored as 104.
-    let travel = TravelDepth::from_mm(mm, precision);
+    let travel = travel_checked(keyboard, "actuation", mm, precision, false)?;
     match keyboard.set_actuation_all(travel) {
         Ok(_) => println!(
             "Actuation point set to {mm:.2}mm (raw: {}) for all keys",
@@ -579,19 +600,33 @@ fn standard_rt_plan(
             "RT sensitivity must be above 0mm (got {sensitivity_mm})"
         ));
     }
-    let rel_mm = release_mm.unwrap_or(actuation_mm);
-    if !rel_mm.is_finite() || rel_mm <= 0.0 {
-        return Err(format!("release must be above 0mm (got {rel_mm})"));
+    if let Some(rel_mm) = release_mm {
+        if !rel_mm.is_finite() || rel_mm <= 0.0 {
+            return Err(format!("release must be above 0mm (got {rel_mm})"));
+        }
     }
 
     let actuation = TravelDepth::from_mm(actuation_mm, precision).raw();
     let sensitivity = TravelDepth::from_mm(sensitivity_mm, precision).raw();
-    let release = TravelDepth::from_mm(rel_mm, precision).raw();
 
     if sensitivity == 0 {
         return Err(format!(
             "{sensitivity_mm:.3}mm rounds to 0 units at {} precision",
             precision.as_str()
+        ));
+    }
+
+    // Standard RT is defined by release = actuation - sensitivity. Defaulting
+    // release to actuation (the old behaviour) left no un-arm band at all, so
+    // the key re-fired inside its own hysteresis and chattered.
+    let release = match release_mm {
+        Some(mm) => TravelDepth::from_mm(mm, precision).raw(),
+        None => actuation.saturating_sub(sensitivity),
+    };
+    if release == 0 || release >= actuation {
+        return Err(format!(
+            "actuation {actuation_mm:.3}mm / sensitivity {sensitivity_mm:.3}mm leaves no \
+             usable release point (release must be > 0 and below actuation)"
         ));
     }
 
@@ -630,14 +665,14 @@ pub fn set_rt(
             let all = keyboard
                 .get_all_triggers()
                 .map_err(|e| format!("reading trigger tables: {e}"))?;
-            let total = all
-                .press_travel
-                .len()
-                .max(all.lift_travel.len())
-                .max(all.rt_press.len())
-                .max(all.rt_lift.len())
-                .max(all.key_modes.len());
+            // key_modes used to be the full page read (128 entries on an
+            // 84-position matrix), so max() walked past the matrix and wrote
+            // phantom keys. Bound by the real matrix.
+            let total = keyboard.matrix_positions() as usize;
             for idx in 0..total {
+                if keyboard.is_non_analog(idx) {
+                    continue;
+                }
                 let cur_mode = ModeByte::from_u8(all.key_modes.get(idx).copied().unwrap_or(0));
                 let settings = KeyTriggerSettings {
                     key_index: idx as u8,
@@ -694,23 +729,27 @@ pub fn set_rt(
     }
 
     match value.to_lowercase().as_str() {
-        "off" | "0" | "disable" => match keyboard.set_rapid_trigger_all(false) {
-            Ok(_) => println!("Rapid Trigger disabled for all keys"),
-            Err(e) => eprintln!("Failed to disable Rapid Trigger: {e}"),
-        },
+        "off" | "0" | "disable" => keyboard
+            .set_rapid_trigger_all(false)
+            .map(|_| println!("Rapid Trigger disabled for all keys"))
+            .map_err(|e| format!("Failed to disable Rapid Trigger: {e}"))?,
         "on" | "enable" => {
             let sensitivity = TravelDepth::from_mm(0.3, precision);
-            let _ = keyboard.set_rapid_trigger_all(true);
-            let _ = keyboard.set_rt_press_all(sensitivity);
-            let _ = keyboard.set_rt_lift_all(sensitivity);
+            keyboard
+                .set_rapid_trigger_all(true)
+                .and_then(|_| keyboard.set_rt_press_all(sensitivity))
+                .and_then(|_| keyboard.set_rt_lift_all(sensitivity))
+                .map_err(|e| format!("Failed to enable Rapid Trigger: {e}"))?;
             println!("Rapid Trigger enabled with 0.3mm sensitivity for all keys");
         }
         _ => {
             let mm: f32 = value.parse().unwrap_or(0.3);
-            let sensitivity = TravelDepth::from_mm(mm, precision);
-            let _ = keyboard.set_rapid_trigger_all(true);
-            let _ = keyboard.set_rt_press_all(sensitivity);
-            let _ = keyboard.set_rt_lift_all(sensitivity);
+            let sensitivity = travel_checked(keyboard, "RT sensitivity", mm, precision, false)?;
+            keyboard
+                .set_rapid_trigger_all(true)
+                .and_then(|_| keyboard.set_rt_press_all(sensitivity))
+                .and_then(|_| keyboard.set_rt_lift_all(sensitivity))
+                .map_err(|e| format!("Failed to enable Rapid Trigger: {e}"))?;
             println!("Rapid Trigger enabled with {mm:.2}mm sensitivity for all keys");
         }
     }
@@ -766,9 +805,15 @@ fn stock_flavour(keyboard: &KeyboardInterface) -> Result<bool, String> {
     let t = keyboard
         .get_all_triggers()
         .map_err(|e| format!("reading trigger tables: {e}"))?;
-    let press = t.press_travel.first().copied().unwrap_or(0) as u32;
-    let lift = t.lift_travel.first().copied().unwrap_or(0) as u32;
-    let sens = t.rt_press.first().copied().unwrap_or(0) as u32;
+    // Position 0 is a matrix gap on some boards (FUN60 Pro), so its zeroed
+    // travel would always look like "no mapping". Sample the first real analog
+    // key instead.
+    let sample = (0..keyboard.matrix_positions() as usize)
+        .find(|&i| !keyboard.is_non_analog(i))
+        .unwrap_or(0);
+    let press = t.press_travel.get(sample).copied().unwrap_or(0) as u32;
+    let lift = t.lift_travel.get(sample).copied().unwrap_or(0) as u32;
+    let sens = t.rt_press.get(sample).copied().unwrap_or(0) as u32;
     if sens == 0 || press == 0 {
         return Err("the trigger table is all zeros — set a mapping first \
                     (`set-rt standard <act> <sens>`) or pass an explicit flavour"
@@ -809,15 +854,12 @@ fn apply_stock_flavour(keyboard: &KeyboardInterface, continuous: bool) -> Result
     let all = keyboard
         .get_all_triggers()
         .map_err(|e| format!("reading trigger tables: {e}"))?;
-    let total = all
-        .press_travel
-        .len()
-        .max(all.lift_travel.len())
-        .max(all.rt_press.len())
-        .max(all.rt_lift.len())
-        .max(all.key_modes.len());
+    let total = keyboard.matrix_positions() as usize;
     let mut changed = 0u32;
     for idx in 0..total {
+        if keyboard.is_non_analog(idx) {
+            continue;
+        }
         let cur_mode = ModeByte::from_u8(all.key_modes.get(idx).copied().unwrap_or(0));
         let same = all.press_travel.get(idx).copied().unwrap_or(u16::MAX) == act.raw()
             && all.lift_travel.get(idx).copied().unwrap_or(u16::MAX) == lift.raw()
@@ -882,36 +924,42 @@ pub fn rt_flavour(keyboard: &KeyboardInterface, mode: Option<&str>) -> CommandRe
             }
         }
         Some(m) => {
-            let continuous = match m.to_lowercase().as_str() {
-                "continuous" | "crt" | "cont" | "1" | "stock" => true,
-                "traditional" | "trad" | "classic" | "normal" | "0" => false,
+            let mode: u8 = match m.to_lowercase().as_str() {
+                "continuous" | "crt" | "cont" | "1" | "stock" => 1,
+                "relative" | "rel" | "2" | "wooting" => 2,
+                "traditional" | "trad" | "classic" | "normal" | "0" => 0,
                 other => {
                     return Err(format!(
-                        "unknown RT flavour {other:?} — use 'traditional' or 'continuous'"
+                        "unknown RT flavour {other:?} — use 'traditional', 'continuous' or 'relative'"
                     )
                     .into());
                 }
             };
+            let label = |m: u8| match m {
+                1 => "continuous (CRT)",
+                2 => "relative (Wooting-like)",
+                _ => "traditional (bounded)",
+            };
 
             if native {
                 keyboard
-                    .set_rt_flavour(continuous)
+                    .set_rt_flavour(mode)
                     .map_err(|e| format!("Failed to set RT flavour: {e}"))?;
                 let now = keyboard.get_rt_flavour().unwrap_or(u8::MAX);
-                println!(
-                    "Rapid Trigger flavour set to {} (engine switch)",
-                    if continuous { "continuous (CRT)" } else { "traditional" }
-                );
-                if now != u8::from(continuous) {
-                    println!("  warning: read back {now}, expected {}", u8::from(continuous));
+                println!("Rapid Trigger flavour set to {} (engine switch)", label(mode));
+                if now != mode {
+                    println!("  warning: read back {now}, expected {mode}");
                 }
             } else {
+                if mode == 2 {
+                    return Err("relative RT needs the patched firmware (engine switch)".into());
+                }
                 println!(
                     "Stock firmware: no flavour switch — writing the equivalent travel table \
                      for {}",
-                    if continuous { "continuous (CRT)" } else { "traditional" }
+                    label(mode)
                 );
-                apply_stock_flavour(keyboard, continuous)?;
+                apply_stock_flavour(keyboard, mode == 1)?;
                 // This firmware serves the previous table for up to ~2 s after a
                 // commit (docs/FUN60_PRO.md §7), so settle before verifying.
                 std::thread::sleep(std::time::Duration::from_millis(2100));
@@ -1166,7 +1214,7 @@ pub fn priority(keyboard: &KeyboardInterface, preset: Option<&str>) -> CommandRe
 pub fn set_release(keyboard: &KeyboardInterface, mm: f32) -> CommandResult {
     let precision = keyboard.get_precision().unwrap_or_default();
     // `from_mm` rounds; `(mm * factor) as u16` truncated, so 1.05mm stored as 104.
-    let travel = TravelDepth::from_mm(mm, precision);
+    let travel = travel_checked(keyboard, "release point", mm, precision, true)?;
     match keyboard.set_release_all(travel) {
         Ok(_) => println!(
             "Release point set to {mm:.2}mm (raw: {}) for all keys",
@@ -1181,7 +1229,7 @@ pub fn set_release(keyboard: &KeyboardInterface, mm: f32) -> CommandResult {
 pub fn set_bottom_deadzone(keyboard: &KeyboardInterface, mm: f32) -> CommandResult {
     let precision = keyboard.get_precision().unwrap_or_default();
     // `from_mm` rounds; `(mm * factor) as u16` truncated, so 1.05mm stored as 104.
-    let travel = TravelDepth::from_mm(mm, precision);
+    let travel = travel_checked(keyboard, "bottom deadzone", mm, precision, true)?;
     match keyboard.set_bottom_deadzone_all(travel) {
         Ok(_) => println!(
             "Bottom deadzone set to {mm:.2}mm (raw: {}) for all keys",
@@ -1196,7 +1244,7 @@ pub fn set_bottom_deadzone(keyboard: &KeyboardInterface, mm: f32) -> CommandResu
 pub fn set_top_deadzone(keyboard: &KeyboardInterface, mm: f32) -> CommandResult {
     let precision = keyboard.get_precision().unwrap_or_default();
     // `from_mm` rounds; `(mm * factor) as u16` truncated, so 1.05mm stored as 104.
-    let travel = TravelDepth::from_mm(mm, precision);
+    let travel = travel_checked(keyboard, "top deadzone", mm, precision, true)?;
     match keyboard.set_top_deadzone_all(travel) {
         Ok(_) => println!(
             "Top deadzone set to {mm:.2}mm (raw: {}) for all keys",
@@ -1221,6 +1269,7 @@ pub fn set_key_trigger(
     release: Option<f32>,
     rt_press: Option<f32>,
     rt_lift: Option<f32>,
+    bottom_deadzone: Option<f32>,
     mode: Option<KeyMode>,
     rt: Option<bool>,
     standard: Option<(f32, f32)>,
@@ -1241,7 +1290,16 @@ pub fn set_key_trigger(
 
     for key in resolved {
         set_one_key_trigger(
-            keyboard, key, actuation, release, rt_press, rt_lift, mode, rt, plan,
+            keyboard,
+            key,
+            actuation,
+            release,
+            rt_press,
+            rt_lift,
+            bottom_deadzone,
+            mode,
+            rt,
+            plan,
         )?;
     }
     Ok(())
@@ -1255,6 +1313,7 @@ fn set_one_key_trigger(
     release: Option<f32>,
     rt_press: Option<f32>,
     rt_lift: Option<f32>,
+    bottom_deadzone: Option<f32>,
     mode: Option<KeyMode>,
     rt: Option<bool>,
     plan: Option<StandardRtPlan>,
@@ -1321,6 +1380,17 @@ fn set_one_key_trigger(
                 TravelDepth::from_raw(settings.rt_press).format(precision),
                 TravelDepth::from_raw(settings.rt_lift).format(precision),
             );
+            if let Some(dz_mm) = bottom_deadzone {
+                let dz = TravelDepth::from_mm(dz_mm, precision);
+                if let Err(e) = keyboard.set_bottom_deadzone_key(key, dz) {
+                    eprintln!(
+                        "Failed to set bottom deadzone for {}: {e}",
+                        key_label(keyboard, key)
+                    );
+                } else {
+                    println!("  Bottom deadzone: {}", dz.format(precision));
+                }
+            }
             // Spell out the derived release point: under --standard the release
             // value is not something the user typed, and it is the whole point of
             // the mapping, so it should be visible per key.
@@ -1372,13 +1442,28 @@ pub fn set_snaptap(
         None => None,
     };
 
-    for key in resolve_keys(keyboard, keys)? {
+    let targets = resolve_keys(keyboard, keys)?;
+    // Pairing several keys to one partner writes A<->C then B<->C, leaving A
+    // pointing at C while C points at B. One pair at a time is the honest unit.
+    if partner.is_some() && targets.len() != 1 {
+        return Err(format!(
+            "--with pairs exactly one key, but the selector matched {}",
+            targets.len()
+        )
+        .into());
+    }
+
+    for key in targets {
         if clear {
             match keyboard.clear_snaptap(key) {
                 Ok(_) => println!("Cleared Snap-Tap binding for {}", key_label(keyboard, key)),
                 Err(e) => eprintln!("Failed to clear Snap-Tap binding: {e}"),
             }
         } else if let Some(partner) = partner {
+            // Drop any previous one-way bindings on either side first, so the
+            // old partner does not keep pointing at a key that moved on.
+            let _ = keyboard.clear_snaptap(key);
+            let _ = keyboard.clear_snaptap(partner);
             match keyboard.set_snaptap_pair(key, partner) {
                 Ok(_) => println!(
                     "Bound {} <-> {} as a Snap-Tap pair",

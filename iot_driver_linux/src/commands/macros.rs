@@ -156,9 +156,13 @@ pub fn assign_macro(
         }
     };
 
-    // Resolve key name to matrix index
+    // Resolve key name to matrix index. The connected board's own table is
+    // authoritative; the generic fallback is the M1 V5 TKL layout and names a
+    // different key on e.g. a 60% board.
     let key_index = if let Ok(idx) = key.parse::<u8>() {
         MatrixPos::new(idx)
+    } else if let Some(pos) = keyboard.matrix_key_index(key) {
+        MatrixPos::new(pos)
     } else if let Some(pos) = matrix::key_index_from_name(key) {
         pos
     } else {
@@ -167,6 +171,15 @@ pub fn assign_macro(
         );
         return Ok(());
     };
+
+    if key_index.get() >= keyboard.matrix_positions() {
+        eprintln!(
+            "Key index {} is out of range (max {})",
+            key_index.get(),
+            keyboard.matrix_positions().saturating_sub(1)
+        );
+        return Ok(());
+    }
 
     let key_name = keyboard.matrix_key_name(key_index.into());
     let layer = if fn_layer { Layer::Fn } else { Layer::Base };

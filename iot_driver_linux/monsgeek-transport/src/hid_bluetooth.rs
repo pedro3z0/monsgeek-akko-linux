@@ -229,6 +229,7 @@ fn query_bluez_battery(mac_or_serial: &str) -> Option<u8> {
             // Parse the decimal value in parentheses
             if let Some(start) = line.rfind('(')
                 && let Some(end) = line.rfind(')')
+                && end > start + 1
                 && let Ok(level) = line[start + 1..end].parse::<u8>()
             {
                 return Some(level.min(100));

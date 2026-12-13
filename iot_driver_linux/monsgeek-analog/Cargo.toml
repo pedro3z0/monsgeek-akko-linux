@@ -1,0 +1,15 @@
+[package]
+name = "monsgeek-analog"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0"
+description = "Analog key-value SDK for MonsGeek/Akko magnetic keyboards"
+
+[lib]
+name = "monsgeek_analog"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+monsgeek-transport = { path = "../monsgeek-transport" }
+monsgeek-keyboard = { path = "../monsgeek-keyboard" }
+tokio = { version = "1", features = ["sync"] }

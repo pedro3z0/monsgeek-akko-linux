@@ -25,8 +25,13 @@ pub fn info(ctx: &CmdCtx) -> CommandResult {
     );
 
     let resp = transport.query_command(transport_cmd::GET_USB_VERSION, &[], ChecksumType::Bit7)?;
-    let device_id = u32::from_le_bytes([resp[1], resp[2], resp[3], resp[4]]);
-    let version = u16::from_le_bytes([resp[7], resp[8]]);
+    let mut device_id = u32::from_le_bytes([resp[1], resp[2], resp[3], resp[4]]);
+    let mut version = u16::from_le_bytes([resp[7], resp[8]]);
+    if device_id == 0 && dev.pid == 0x502D {
+        eprintln!("[OVERRIDE] Detected 3151:502D with dev_id 0, forcing dev_id=2304, v309 (FUN60 Pro)");
+        device_id = 2304;
+        version = 0x0309;
+    }
 
     println!(
         "Firmware:  {} (raw 0x{version:04X}, dec {version})",

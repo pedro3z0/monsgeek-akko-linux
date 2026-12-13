@@ -20,14 +20,15 @@ pub const MAX_KEY_INDEX: u8 = 125;
 /// Maximum valid keymatrix layer index. 0 = base, 1 = layer1, 2 = Fn; DKS also
 /// uses layers 0-3 as its four modify-key binding slots (SET_KEYMATRIX byte 5).
 pub const MAX_LAYER: u8 = 3;
-/// Maximum valid macro slot index (0-49).
+/// Maximum macro slot index that is safe to *write* (0-15).
 ///
-/// The firmware's macro save function (Ghidra 0x08008384) writes 256 bytes per
-/// macro at `(macro_id & 7) * 0x100` within 2KB flash pages at
-/// `0x0802B800 + (macro_id >> 3) * 0x800`.  The 0x800-byte stack buffer cannot
-/// overflow (max offset 7*256+256 = 2048 = buffer size).  The web app supports
-/// 50 macros (maxMacro=50), fitting in 7 pages (14KB) below the userpic area.
-pub const MAX_MACRO_INDEX: u8 = 49;
+/// The flash storage region has room for 50 macros, but `flash_save_macro`'s
+/// single-event path indexes a 16-entry stack array with `macro_id` before
+/// copying to flash: `macro_id >= 16` overwrites the saved return address and
+/// executes arbitrary code on the MCU. This is the hardware limit documented in
+/// `docs/PROTOCOL.md` and `docs/bugs/oob_hazards.txt`; a slot above 15 must be
+/// rejected by the host, since the firmware does not check it.
+pub const MAX_MACRO_INDEX: u8 = 15;
 /// Maximum valid chunk page index (staging buffer holds ~9 chunks of 56 bytes).
 pub const MAX_CHUNK_PAGE: u8 = 9;
 /// Maximum payload bytes per chunk.
@@ -382,7 +383,7 @@ impl HidCommand for SetLedParams {
 
         vec![
             self.mode as u8,
-            SPEED_MAX - self.speed, // Invert speed for protocol
+            SPEED_MAX.saturating_sub(self.speed), // Invert speed for protocol
             self.brightness.min(BRIGHTNESS_MAX),
             option,
             r,
@@ -619,7 +620,7 @@ impl SetSleepTime {
 
     /// Create from minutes (convenience method)
     pub fn from_minutes(idle_mins: u16, deep_mins: u16) -> Self {
-        Self::uniform(idle_mins * 60, deep_mins * 60)
+        Self::uniform(idle_mins.saturating_mul(60), deep_mins.saturating_mul(60))
     }
 
     /// Disable all sleep timeouts
@@ -2867,7 +2868,9 @@ mod tests {
 
     #[test]
     fn test_set_macro_accepts_boundary_values() {
-        assert!(SetMacroCommand::new(49, 9, true, vec![0; 56]).is_ok());
+        assert!(SetMacroCommand::new(15, 9, true, vec![0; 56]).is_ok());
+        // Slots >= 16 overflow the firmware's 16-entry save stack.
+        assert!(SetMacroCommand::new(16, 0, true, vec![0; 56]).is_err());
     }
 
     #[test]

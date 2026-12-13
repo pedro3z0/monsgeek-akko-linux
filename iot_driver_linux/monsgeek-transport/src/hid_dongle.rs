@@ -72,8 +72,14 @@ impl Transport for HidDongleTransport {
         let device = self.device.lock();
         let mut buf = vec![0u8; REPORT_SIZE];
         buf[0] = 0;
-        device.get_feature_report(&mut buf)?;
-        Ok(buf[1..].to_vec())
+        let n = device.get_feature_report(&mut buf)?;
+        // Respect the real transfer length: hidapi may return a short reply,
+        // and slicing [1..] unconditionally used to pad it with zeros.
+        Ok(if n > 1 {
+            buf[1..n].to_vec()
+        } else {
+            Vec::new()
+        })
     }
 
     fn send_flush(&self) -> Result<(), TransportError> {

@@ -48,6 +48,14 @@ impl PatchInfo {
     pub fn has_priority_scan(&self) -> bool {
         self.capabilities & (1 << 10) != 0
     }
+
+    /// Firmware exposes a paged per-key peak-travel latch for max calibration
+    /// (`GET_CAL_LATCH`, opcode 0xA3). Without it the host can only read the
+    /// stock 0xFE table, which zeroes released keys.
+    pub fn has_cal_latch(&self) -> bool {
+        // Capability bit 11 (`cal_latch`), matching the firmware's CAPABILITIES mask.
+        self.capabilities & (1 << 11) != 0
+    }
 }
 
 /// Status of a single animation definition slot.
@@ -85,8 +93,9 @@ pub struct AnimStatus {
 // Re-export VendorEvent and TimestampedEvent for use by consumers (TUI notification handling)
 pub use monsgeek_transport::{TimestampedEvent, VendorEvent};
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::{Duration, Instant};
 
 use monsgeek_transport::protocol::{
     CommandTable, DefId, INPUT_REPORT_SIZE, KeymatrixLayer, Layer, LedPos, MacroSlot, Profile,
@@ -122,6 +131,14 @@ pub const SNAPTAP_UNBOUND: u8 = 0xFF;
 /// the written key. Measured floor is ~200 ms; this carries margin.
 const MAGNETISM_SETTLE_MS: u64 = 250;
 
+/// Minimum window after any committed magnetism write before reading tables back
+/// on `v309` firmware; reading sooner can return shifted/stale tables.
+const MAGNETISM_READ_GATE: Duration = Duration::from_millis(2000);
+
+/// Minimum window after `SET_REPORT` (0x03) before `GET_REPORT` (0x83) stops
+/// echoing the previous polling rate code on `v309`.
+const POLLING_RATE_READ_GATE: Duration = Duration::from_millis(400);
+
 /// Rapid Trigger flavour opcodes — a **ry5088-flasher firmware extension** (the
 /// custom open firmware at github.com/puremind/ry5088-flasher, `common/
 /// vendor_proto.c`). `RT_FLAVOUR_SET` writes byte 1 = 0 (traditional RT) or
@@ -154,25 +171,25 @@ pub struct BenchmarkTelemetry {
 }
 
 impl BenchmarkTelemetry {
-    /// Convert cycles @ 144 MHz to microseconds (µs)
+    /// Convert cycles @ 216 MHz (AT32F405 verified HCLK) to microseconds (µs)
     pub fn min_us(&self) -> f64 {
-        self.min_cycles as f64 / 144.0
+        self.min_cycles as f64 / 216.0
     }
     pub fn max_us(&self) -> f64 {
-        self.max_cycles as f64 / 144.0
+        self.max_cycles as f64 / 216.0
     }
     pub fn last_us(&self) -> f64 {
-        self.last_cycles as f64 / 144.0
+        self.last_cycles as f64 / 216.0
     }
     pub fn avg_us(&self) -> f64 {
-        self.avg_cycles as f64 / 144.0
+        self.avg_cycles as f64 / 216.0
     }
     pub fn jitter_us(&self) -> f64 {
-        (self.max_cycles.saturating_sub(self.min_cycles)) as f64 / 144.0
+        (self.max_cycles.saturating_sub(self.min_cycles)) as f64 / 216.0
     }
     pub fn freq_hz(&self) -> f64 {
         if self.avg_cycles > 0 {
-            144_000_000.0 / self.avg_cycles as f64
+            216_000_000.0 / self.avg_cycles as f64
         } else {
             0.0
         }
@@ -180,7 +197,7 @@ impl BenchmarkTelemetry {
 }
 
 /// Priority scan opcodes (firmware extension)
-/// 0x21 SET_PRIORITY_MASK: mode byte (0=off, 1=FPS/WASD, 2=MOBA, 0xFF=custom) + 8-byte LE mask
+/// 0x21 SET_PRIORITY_MASK: mode byte (0=off, 1=FPS/WASD, 2=MOBA, 3=custom 5-key list, 4=dynamic auto-5, 0xFF=mask) + 8-byte LE payload
 /// 0xA1 GET_PRIORITY_MASK: reads mode byte + 8-byte LE active mask
 pub const PRIORITY_MASK_SET: u8 = 0x21;
 pub const PRIORITY_MASK_GET: u8 = 0xA1;
@@ -215,6 +232,10 @@ pub struct KeyboardInterface {
     /// Command table for the active protocol family. The `ProtocolFamily` itself
     /// is not kept — it is only ever consulted to pick this table.
     commands: &'static CommandTable,
+    /// Last committed magnetism write timestamp (`v309` stale-table read gate).
+    last_mag_commit: Mutex<Option<Instant>>,
+    /// Last `SET_REPORT` polling-rate write timestamp (`v309` 400 ms read lag).
+    last_rate_write: Mutex<Option<Instant>>,
 }
 
 /// Userpic flash slots: the firmware keeps them in one 2 KB sector at 384 bytes each.
@@ -272,6 +293,26 @@ impl KeyboardInterface {
             polling_rates: Vec::new(),
             active_profile: AtomicU8::new(0),
             commands: protocol.commands(),
+            last_mag_commit: Mutex::new(None),
+            last_rate_write: Mutex::new(None),
+        }
+    }
+
+    fn record_write(slot: &Mutex<Option<Instant>>) {
+        if let Ok(mut guard) = slot.lock() {
+            *guard = Some(Instant::now());
+        }
+    }
+
+    fn wait_since(slot: &Mutex<Option<Instant>>, min_wait: Duration) {
+        let elapsed = slot
+            .lock()
+            .ok()
+            .and_then(|guard| guard.map(|t| t.elapsed()));
+        if let Some(el) = elapsed {
+            if el < min_wait {
+                std::thread::sleep(min_wait - el);
+            }
         }
     }
 
@@ -286,6 +327,19 @@ impl KeyboardInterface {
     /// Profile that keymatrix and Fn operations target.
     pub fn active_profile(&self) -> Profile {
         Profile::try_from(self.active_profile.load(Ordering::Relaxed)).unwrap_or_default()
+    }
+
+    /// Usable travel range for trigger settings, in millimetres.
+    ///
+    /// The FUN60 Pro's Akko Glare switch is a 3.4 mm-travel part and the vendor
+    /// driver caps actuation at 3.4 mm. Accepting 4.0 mm there lets a key be
+    /// configured beyond the point it can physically reach (it would never
+    /// actuate). Other boards keep the protocol's 4.0 mm maximum.
+    pub fn max_travel_mm(&self) -> f32 {
+        match self.get_device_id() {
+            Ok(2304) => 3.4,
+            _ => 4.0,
+        }
     }
 
     /// Pages this interface has read, for progress reporting.
@@ -433,39 +487,51 @@ impl KeyboardInterface {
 
     // === Device Info ===
 
-    /// Get device ID (unique identifier)
+    /// Get device ID (unique identifier), retrying once on a transient zeroed frame.
     pub fn get_device_id(&self) -> Result<u32, KeyboardError> {
-        let resp = self
-            .transport
-            .query_command(cmd::GET_USB_VERSION, &[], ChecksumType::Bit7)?;
+        for attempt in 0..2 {
+            let resp = self
+                .transport
+                .query_command(cmd::GET_USB_VERSION, &[], ChecksumType::Bit7)?;
 
-        if resp.len() < 5 || resp[0] != cmd::GET_USB_VERSION {
-            return Err(KeyboardError::UnexpectedResponse(
-                "Invalid device ID response".into(),
-            ));
+            if resp.len() < 5 || resp[0] != cmd::GET_USB_VERSION {
+                return Err(KeyboardError::UnexpectedResponse(
+                    "Invalid device ID response".into(),
+                ));
+            }
+
+            let device_id = u32::from_le_bytes([resp[1], resp[2], resp[3], resp[4]]);
+            if device_id != 0 || attempt == 1 {
+                return Ok(device_id);
+            }
+            std::thread::sleep(Duration::from_millis(20));
         }
-
-        let device_id = u32::from_le_bytes([resp[1], resp[2], resp[3], resp[4]]);
-        Ok(device_id)
+        unreachable!()
     }
 
-    /// Get firmware version
+    /// Get firmware version, retrying once if a stale frame yields version 0.
     pub fn get_version(&self) -> Result<FirmwareVersion, KeyboardError> {
-        // Use GET_USB_VERSION which returns device_id and version
-        let resp = self
-            .transport
-            .query_command(cmd::GET_USB_VERSION, &[], ChecksumType::Bit7)?;
+        for attempt in 0..2 {
+            // Use GET_USB_VERSION which returns device_id and version
+            let resp = self
+                .transport
+                .query_command(cmd::GET_USB_VERSION, &[], ChecksumType::Bit7)?;
 
-        if resp.len() < 9 || resp[0] != cmd::GET_USB_VERSION {
-            return Err(KeyboardError::UnexpectedResponse(
-                "Invalid version response".into(),
-            ));
+            if resp.len() < 9 || resp[0] != cmd::GET_USB_VERSION {
+                return Err(KeyboardError::UnexpectedResponse(
+                    "Invalid version response".into(),
+                ));
+            }
+
+            // GET_USB_VERSION response (after report ID stripped):
+            // [0] = cmd echo, [1..5] = device_id, [7..9] = version
+            let raw = u16::from_le_bytes([resp[7], resp[8]]);
+            if raw != 0 || attempt == 1 {
+                return Ok(FirmwareVersion::new(raw));
+            }
+            std::thread::sleep(Duration::from_millis(20));
         }
-
-        // GET_USB_VERSION response (after report ID stripped):
-        // [0] = cmd echo, [1..5] = device_id, [7..9] = version
-        let raw = u16::from_le_bytes([resp[7], resp[8]]);
-        Ok(FirmwareVersion::new(raw))
+        unreachable!()
     }
 
     /// Get battery info (dongle/wireless only)
@@ -529,6 +595,7 @@ impl KeyboardInterface {
 
     /// Get polling rate (RY5088-only, uses GET_REPORT)
     pub fn get_polling_rate(&self) -> Result<PollingRate, KeyboardError> {
+        Self::wait_since(&self.last_rate_write, POLLING_RATE_READ_GATE);
         let cmd_byte = self.commands.get_report.ok_or_else(|| {
             KeyboardError::NotSupported("Polling rate not available on this device".into())
         })?;
@@ -561,6 +628,7 @@ impl KeyboardInterface {
         // Payload starts one byte after the command, so pad to reach the code's slot.
         self.transport
             .send_command(cmd_byte, &[0, rate as u8], ChecksumType::Bit7)?;
+        Self::record_write(&self.last_rate_write);
         Ok(())
     }
 
@@ -947,7 +1015,9 @@ impl KeyboardInterface {
     /// Magnetism queries use a multi-page protocol:
     /// - Send: [sub_cmd, flag=1, page]
     /// - Response doesn't echo command, data starts at byte 0
-    fn get_magnetism(&self, sub_cmd: u8, num_pages: usize) -> Result<Vec<u8>, KeyboardError> {
+    /// Public so diagnostics can dump a raw table when a parsed read looks wrong.
+    pub fn get_magnetism(&self, sub_cmd: u8, num_pages: usize) -> Result<Vec<u8>, KeyboardError> {
+        Self::wait_since(&self.last_mag_commit, MAGNETISM_READ_GATE);
         let mut all_data = Vec::new();
 
         for page in 0..num_pages {
@@ -995,7 +1065,8 @@ impl KeyboardInterface {
         let bottom_dz = self
             .get_magnetism(mag_cmd::BOTTOM_DEADZONE, pages_u16)
             .unwrap_or_default();
-        let top_dz = if self.get_version().map(|v| v.raw >= 1024).unwrap_or(true)
+        // Fail closed: an unreadable identity is not evidence that 0xFB is safe.
+        let top_dz = if self.get_version().map(|v| v.raw >= 1024).unwrap_or(false)
             || self.get_patch_info().map(|p| p.is_some()).unwrap_or(false)
         {
             self.get_magnetism(mag_cmd::TOP_DEADZONE, pages_u16)
@@ -1010,7 +1081,9 @@ impl KeyboardInterface {
             lift_travel: TriggerSettings::decode_u16_values(&lift, kc),
             rt_press: TriggerSettings::decode_u16_values(&rt_press, kc),
             rt_lift: TriggerSettings::decode_u16_values(&rt_lift, kc),
-            key_modes: modes,
+            // The mode table is read in whole 64-byte pages; keep only real
+            // keys or callers iterate past the matrix and write phantom keys.
+            key_modes: modes[..kc.min(modes.len())].to_vec(),
             bottom_deadzone: TriggerSettings::decode_u16_values(&bottom_dz, kc),
             top_deadzone: TriggerSettings::decode_u16_values(&top_dz, kc),
         })
@@ -1023,6 +1096,23 @@ impl KeyboardInterface {
     /// Sends values in pages of 56 bytes each.
     /// Format: [sub_cmd, flag=1, page, commit, 0, 0, 0, data...]
     fn set_magnetism_u16(&self, sub_cmd: u8, values: &[u16]) -> Result<(), KeyboardError> {
+        if values.len() < self.key_count as usize {
+            return Err(KeyboardError::InvalidParameter(format!(
+                "need {} values, got {}",
+                self.key_count,
+                values.len()
+            )));
+        }
+        // FUN60 Pro (2304) acks the all-keys paged form but keeps serving the
+        // old table; the vendor app's per-key "simple" form is the one that
+        // lands. Route every bulk u16 write through it on that board.
+        if self.uses_per_key_magnetism() {
+            for (i, v) in values.iter().take(self.key_count as usize).enumerate() {
+                let is_last = i + 1 == self.key_count as usize;
+                self.set_magnetism_simple(sub_cmd, i as u8, is_last, &v.to_le_bytes())?;
+            }
+            return Ok(());
+        }
         // Convert u16 values to bytes (little-endian)
         let bytes: Vec<u8> = values
             .iter()
@@ -1042,17 +1132,50 @@ impl KeyboardInterface {
             };
 
             self.transport.send_with_delay(&cmd, 30)?;
+            if is_last {
+                Self::record_write(&self.last_mag_commit);
+            }
         }
 
         Ok(())
     }
 
-    /// Set magnetism values for all keys (u8 version, legacy)
+    /// Set magnetism values for all keys (u8 version, paged).
+    ///
+    /// The old single-report form silently truncated at `REPORT_SIZE - 2`
+    /// bytes: on an 82-key board only the first 62 key-mode bytes reached the
+    /// firmware (and the Bit7 checksum overwrote one of them). Page it exactly
+    /// like the u16 setter instead.
     fn set_magnetism_u8(&self, sub_cmd: u8, values: &[u8]) -> Result<(), KeyboardError> {
-        let mut data = vec![sub_cmd];
-        data.extend_from_slice(&values[..self.key_count as usize]);
-        self.transport
-            .send_command(cmd::SET_MULTI_MAGNETISM, &data, ChecksumType::Bit7)?;
+        let kc = self.key_count as usize;
+        if values.len() < kc {
+            return Err(KeyboardError::InvalidParameter(format!(
+                "need {kc} values, got {}",
+                values.len()
+            )));
+        }
+        if self.uses_per_key_magnetism() {
+            for (i, v) in values.iter().take(kc).enumerate() {
+                let is_last = i + 1 == kc;
+                self.set_magnetism_simple(sub_cmd, i as u8, is_last, &[*v])?;
+            }
+            return Ok(());
+        }
+        const PAGE_SIZE: usize = 56;
+        let bytes = &values[..kc];
+        let num_pages = bytes.len().div_ceil(PAGE_SIZE);
+        for (page, chunk) in bytes.chunks(PAGE_SIZE).enumerate() {
+            let is_last = page == num_pages - 1;
+            let pkt = SetMultiMagnetismCommand {
+                header: SetMultiMagnetismHeader::paged(sub_cmd, page as u8, is_last),
+                payload: chunk.to_vec(),
+            };
+            self.transport
+                .send_with_delay(&pkt, if is_last { MAGNETISM_SETTLE_MS } else { 30 })?;
+            if is_last {
+                Self::record_write(&self.last_mag_commit);
+            }
+        }
         Ok(())
     }
 
@@ -1106,6 +1229,13 @@ impl KeyboardInterface {
     /// non-paged form used by the webapp: `flag=0`, `page=key_index`,
     /// `commit=is_final`). Mirrors `_sendMagnetismInfoSimpleCMD` in the vendor
     /// web app exactly.
+    /// True for boards whose firmware ignores the all-keys paged magnetism
+    /// write (currently the FUN60 Pro, dev_id 2304), so callers use the
+    /// vendor app's per-key form instead.
+    fn uses_per_key_magnetism(&self) -> bool {
+        self.get_device_id().map(|id| id == 2304).unwrap_or(false)
+    }
+
     fn set_magnetism_simple(
         &self,
         sub_cmd: u8,
@@ -1124,6 +1254,9 @@ impl KeyboardInterface {
         // Mirrors the vendor web app's `vendorSleep()` after each simple-write batch.
         let settle_ms = if is_final { MAGNETISM_SETTLE_MS } else { 30 };
         self.transport.send_with_delay(&pkt, settle_ms)?;
+        if is_final {
+            Self::record_write(&self.last_mag_commit);
+        }
         Ok(())
     }
 
@@ -1348,6 +1481,25 @@ impl KeyboardInterface {
         Ok(())
     }
 
+    /// Set the bottom deadzone for a single key via per-key `set_magnetism_simple`.
+    pub fn set_bottom_deadzone_key(
+        &self,
+        key_index: u8,
+        travel: TravelDepth,
+    ) -> Result<(), KeyboardError> {
+        if !self.has_magnetism {
+            return Err(KeyboardError::NotSupported(
+                "Device does not have Hall Effect switches".into(),
+            ));
+        }
+        self.set_magnetism_simple(
+            mag_cmd::BOTTOM_DEADZONE,
+            key_index,
+            true,
+            &travel.raw().to_le_bytes(),
+        )
+    }
+
     /// Set the bottom deadzone for all keys — the distance from the bottom of
     /// travel that is ignored.
     pub fn set_bottom_deadzone_all(&self, travel: TravelDepth) -> Result<(), KeyboardError> {
@@ -1358,11 +1510,16 @@ impl KeyboardInterface {
     /// Set the top deadzone for all keys — the distance from the top of travel
     /// that is ignored.
     pub fn set_top_deadzone_all(&self, travel: TravelDepth) -> Result<(), KeyboardError> {
-        if self.get_version().map(|v| v.raw < 1024).unwrap_or(false)
-            && self.get_patch_info().map(|p| p.is_none()).unwrap_or(true)
-        {
-            // Stock firmware < 1024 does not support TOP_DEADZONE (0xFB) and corrupts memory if sent.
-            return Ok(());
+        // Fail closed: only write 0xFB when the firmware is positively known to
+        // support it (version >= 1024 or the patch answers). An unreadable
+        // version must never fall through to a write on stock v309, which the
+        // docs say corrupts memory.
+        let supported = self.get_version().map(|v| v.raw >= 1024).unwrap_or(false)
+            || self.get_patch_info().map(|p| p.is_some()).unwrap_or(false);
+        if !supported {
+            return Err(KeyboardError::NotSupported(
+                "top deadzone (0xFB) needs firmware >= 1024 or the MONSMOD patch".into(),
+            ));
         }
         let values = vec![travel.raw(); self.key_count as usize];
         self.set_magnetism_u16(mag_cmd::TOP_DEADZONE, &values)
@@ -1596,6 +1753,15 @@ impl KeyboardInterface {
             query.as_bytes(),
             ChecksumType::Bit7,
         )?;
+        // No command echo: a short/foreign frame would decode as plausible
+        // calibration and could mark keys calibrated forever.
+        if response.len() != INPUT_REPORT_SIZE {
+            return Err(KeyboardError::UnexpectedResponse(format!(
+                "calibration page {}: got {} bytes, expected {INPUT_REPORT_SIZE}",
+                page,
+                response.len()
+            )));
+        }
 
         // Decode 16-bit LE values from response (64 bytes = 32 values)
         let mut values = Vec::with_capacity(32);
@@ -1605,6 +1771,59 @@ impl KeyboardInterface {
             }
         }
         Ok(values)
+    }
+
+    /// Read one page of the MONSMOD per-key calibration latch (32 keys/page).
+    ///
+    /// Values are peak travel in raw firmware units (0.01 mm) captured while
+    /// max-travel calibration is active. Unlike [`Self::get_calibration_progress`],
+    /// released keys keep their peak, so a UI can track per-key completion.
+    pub fn get_cal_latch_progress(&self, page: u8) -> Result<Vec<u16>, KeyboardError> {
+        let response = self
+            .transport
+            .query_raw(cmd::GET_CAL_LATCH, &[page], ChecksumType::Bit7)?;
+        if response.len() != INPUT_REPORT_SIZE {
+            return Err(KeyboardError::UnexpectedResponse(format!(
+                "cal latch page {}: got {} bytes, expected {INPUT_REPORT_SIZE}",
+                page,
+                response.len()
+            )));
+        }
+
+        let mut values = Vec::with_capacity(32);
+        for chunk in response.chunks(2) {
+            if chunk.len() == 2 {
+                values.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+            }
+        }
+        Ok(values)
+    }
+
+    /// Read the newest 8 raw ADC samples for one matrix key (diagnostics).
+    ///
+    /// `col` 0-13, `row` 0-5. The values are the unfiltered ADC ring the
+    /// adaptive filter reads, newest first, so a host can inspect noise and
+    /// baseline drift without any calibration in between.
+    pub fn get_raw_adc(&self, col: u8, row: u8) -> Result<Vec<u16>, KeyboardError> {
+        // The reply carries no command echo, so a stale/foreign 64-byte report
+        // can be accepted as a page. The ADC is 12-bit, so anything above 4095
+        // is proof of a bad read: retry instead of reporting fiction.
+        for _ in 0..3 {
+            let response =
+                self.transport
+                    .query_raw(cmd::GET_RAW_ADC, &[col, row], ChecksumType::Bit7)?;
+            let values: Vec<u16> = response
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .take(8)
+                .collect();
+            if values.len() == 8 && values.iter().all(|&v| v <= 4095) {
+                return Ok(values);
+            }
+        }
+        Err(KeyboardError::UnexpectedResponse(
+            "raw ADC read kept returning out-of-range samples".into(),
+        ))
     }
 
     // === Factory Reset ===
@@ -1664,13 +1883,20 @@ impl KeyboardInterface {
         let resp = self
             .transport
             .query_command(RT_FLAVOUR_GET, &[], ChecksumType::Bit7)?;
-        Ok(resp.get(1).copied().unwrap_or(0) & 1)
+        // 0 = bounded/standard, 1 = continuous (stock CRT), 2 = relative.
+        Ok(resp.get(1).copied().unwrap_or(0) & 3u8)
     }
 
-    /// Set the Rapid Trigger flavour: `0` = traditional, `1` = continuous (CRT).
+    /// Set the Rapid Trigger flavour: `0` = bounded, `1` = continuous (CRT),
+    /// `2` = relative (Wooting-like peak/valley tracking).
     /// Firmware extension (`SET_RTMODE`, opcode 0x1F). See [`Self::get_rt_flavour`].
-    pub fn set_rt_flavour(&self, continuous: bool) -> Result<(), KeyboardError> {
-        let data = [if continuous { 1u8 } else { 0u8 }];
+    pub fn set_rt_flavour(&self, mode: u8) -> Result<(), KeyboardError> {
+        if mode > 2 {
+            return Err(KeyboardError::InvalidParameter(format!(
+                "RT flavour must be 0, 1 or 2 (got {mode})"
+            )));
+        }
+        let data = [mode];
         self.transport
             .send_command(RT_FLAVOUR_SET, &data, ChecksumType::Bit7)?;
         Ok(())
@@ -1684,8 +1910,9 @@ impl KeyboardInterface {
         let resp = self
             .transport
             .query_command(TURBO_MODE_GET, &[], ChecksumType::Bit7)?;
-        match resp.get(1).copied().unwrap_or(0) {
-            0 | 1 | 2 => Ok(resp[1]),
+        let mode = resp.get(1).copied().unwrap_or(0);
+        match mode {
+            0 | 1 | 2 => Ok(mode),
             other => Err(KeyboardError::UnexpectedResponse(format!(
                 "turbo mode out of range: {other}"
             ))),
@@ -1780,8 +2007,10 @@ impl KeyboardInterface {
         for i in 0..8 {
             data[1 + i] = ((mask >> (i * 8)) & 0xFF) as u8;
         }
+        // Must use ChecksumType::None: Bit7 overwrites payload byte 6 (report[8]) with
+        // a checksum, which would corrupt bits 40..47 of the 64-bit key bitmask.
         self.transport
-            .send_command(PRIORITY_MASK_SET, &data, ChecksumType::Bit7)?;
+            .send_command(PRIORITY_MASK_SET, &data, ChecksumType::None)?;
         Ok(())
     }
 
@@ -1885,7 +2114,7 @@ impl KeyboardInterface {
         }
     }
 
-    /// Write a key's 4-byte config to the Fn layer (SET_FN, 0x10).
+    /// Write a key's 4-byte config to the Fn layer (SET_FN, 0x10) on the Windows (`sys = 0`) table.
     ///
     /// The Fn layer is a separate store from the keymatrix; an all-zero entry there
     /// is transparent fall-through rather than silence. Every `SET_FN` marks the
@@ -1896,8 +2125,20 @@ impl KeyboardInterface {
         key_index: u8,
         config: [u8; 4],
     ) -> Result<(), KeyboardError> {
+        self.set_fn_config_for_sys(0, profile, key_index, config)
+    }
+
+    /// Write a key's 4-byte config to the Fn layer (SET_FN, 0x10) for an explicit
+    /// `sys`/OS table (`0` = Win, `1` = Mac) and profile/Fn-layer slot (`0..=3`).
+    pub fn set_fn_config_for_sys(
+        &self,
+        sys: u8,
+        profile: Profile,
+        key_index: u8,
+        config: [u8; 4],
+    ) -> Result<(), KeyboardError> {
         self.transport.send_with_delay(
-            &SetFnData::new(0, profile.get(), key_index, config)?,
+            &SetFnData::new(sys, profile.get(), key_index, config)?,
             MAGNETISM_SETTLE_MS,
         )?;
         Ok(())
@@ -1952,19 +2193,21 @@ impl KeyboardInterface {
         }
     }
 
-    /// Swap two keys
+    /// Swap two keys, exchanging their full 4-byte keymatrix entries.
+    ///
+    /// Swapping only the usage byte used to turn a chord, modifier or macro
+    /// binding into a plain key (`[0,0,usage,0]`). The entries are exchanged
+    /// verbatim so every binding type survives.
     pub fn swap_keys(
         &self,
         profile: Profile,
         key_a: u8,
-        code_a: u8,
+        entry_a: [u8; 4],
         key_b: u8,
-        code_b: u8,
+        entry_b: [u8; 4],
     ) -> Result<(), KeyboardError> {
-        // Set key_a to code_b
-        self.set_keymatrix(profile, key_a, code_b, true, KeymatrixLayer::BASE)?;
-        // Set key_b to code_a
-        self.set_keymatrix(profile, key_b, code_a, true, KeymatrixLayer::BASE)
+        self.set_keymatrix_config(profile, key_a, KeymatrixLayer::BASE, entry_b, true)?;
+        self.set_keymatrix_config(profile, key_b, KeymatrixLayer::BASE, entry_a, true)
     }
 
     // === Macros ===

@@ -38,6 +38,9 @@ pub struct Settings {
     /// Screen-sync capture region (normalized fractions of the screen).
     #[serde(default)]
     pub screen_region: Region,
+    /// Remembered hardware Fn+WASD → Arrow keys binding preference (`on` / `off`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fn_arrows: Option<bool>,
 }
 
 impl Default for Settings {
@@ -48,6 +51,7 @@ impl Default for Settings {
             screencast_restore_token: None,
             screen_calibration: ColorCalibration::default(),
             screen_region: Region::default(),
+            fn_arrows: None,
         }
     }
 }

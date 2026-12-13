@@ -1500,7 +1500,7 @@ pub async fn run(device_selector: Option<String>) -> io::Result<()> {
                                     InfoTag::AntiMistouch => app.toggle_anti_mistouch(),
                                     InfoTag::RtFlavour => {
                                         let cur = app.rt_flavour.unwrap_or(0);
-                                        app.set_rt_flavour_tui(1 - cur);
+                                        app.set_rt_flavour_tui((cur + 1) % 3);
                                     },
                                     InfoTag::RtStability => { if let Some(ref opts) = app.options.clone() { app.set_rt_stability(RT_STABILITY_SPINNER.decrement_u8(opts.rt_stability, coarse)); } }
                                     InfoTag::TurboMode => {
@@ -1581,7 +1581,7 @@ pub async fn run(device_selector: Option<String>) -> io::Result<()> {
                                     InfoTag::AntiMistouch => app.toggle_anti_mistouch(),
                                     InfoTag::RtFlavour => {
                                         let cur = app.rt_flavour.unwrap_or(0);
-                                        app.set_rt_flavour_tui(1 - cur);
+                                        app.set_rt_flavour_tui((cur + 1) % 3);
                                     },
                                     InfoTag::RtStability => { if let Some(ref opts) = app.options.clone() { app.set_rt_stability(RT_STABILITY_SPINNER.increment_u8(opts.rt_stability, coarse)); } }
                                     InfoTag::TurboMode => {

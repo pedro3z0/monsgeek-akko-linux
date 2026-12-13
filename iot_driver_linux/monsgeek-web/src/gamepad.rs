@@ -1,0 +1,344 @@
+//! Embedded gamepad mapper for the web UI.
+//!
+//! Each analog key is bound to one gamepad control (stick direction, trigger or
+//! face button), so the whole mapping lives in one table. Depth events drive a
+//! virtual pad (uinput on Linux, ViGEmBus Xbox 360 on Windows). One runtime at a
+//! time, guarded by the module-level `RUNTIME` mutex.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use monsgeek_joystick::{
+    AxisId, GamepadButton, VirtualJoystick,
+};
+use monsgeek_keyboard::{KeyboardInterface, Precision};
+use monsgeek_transport::VendorEvent;
+use serde::{Deserialize, Serialize};
+
+/// One gamepad control a key can drive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GamepadControl {
+    XPos,
+    XNeg,
+    YPos,
+    YNeg,
+    LeftTrigger,
+    RightTrigger,
+    ButtonA,
+    ButtonB,
+    ButtonX,
+    ButtonY,
+}
+
+impl GamepadControl {
+    /// All controls, in UI order.
+    pub const ALL: [GamepadControl; 10] = [
+        GamepadControl::XPos,
+        GamepadControl::XNeg,
+        GamepadControl::YPos,
+        GamepadControl::YNeg,
+        GamepadControl::LeftTrigger,
+        GamepadControl::RightTrigger,
+        GamepadControl::ButtonA,
+        GamepadControl::ButtonB,
+        GamepadControl::ButtonX,
+        GamepadControl::ButtonY,
+    ];
+}
+
+/// A key bound to a gamepad control.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GamepadBinding {
+    pub key: u8,
+    pub control: GamepadControl,
+}
+
+fn default_bindings() -> Vec<GamepadBinding> {
+    vec![
+        GamepadBinding { key: 21, control: GamepadControl::XPos }, // D
+        GamepadBinding { key: 9, control: GamepadControl::XNeg },  // A
+        GamepadBinding { key: 14, control: GamepadControl::YPos }, // W
+        GamepadBinding { key: 15, control: GamepadControl::YNeg }, // S
+    ]
+}
+
+/// Wire-friendly gamepad settings edited by the web UI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GamepadSettings {
+    pub enabled: bool,
+    pub deadzone_percent: f32,
+    pub curve_exponent: f32,
+    /// Rest baseline in mm. Normally 0 after calibration; raise it if resting
+    /// fingers keep the key partly depressed (visible as axis drift at
+    /// deadzone 0).
+    #[serde(default = "default_min_travel")]
+    pub min_travel_mm: f32,
+    /// Calibrated full travel for normalization.
+    #[serde(default = "default_max_travel")]
+    pub max_travel_mm: f32,
+    #[serde(default = "default_bindings")]
+    pub bindings: Vec<GamepadBinding>,
+}
+
+fn default_min_travel() -> f32 {
+    // Calibration zeroes the released position, so true rest is ~0 (measured
+    // ~0.06 mm). Raise this only if fingers resting on the light spring push
+    // the key down and keep an axis slightly off-centre.
+    0.0
+}
+fn default_max_travel() -> f32 {
+    3.4
+}
+
+impl Default for GamepadSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            deadzone_percent: 5.0,
+            curve_exponent: 1.0,
+            min_travel_mm: default_min_travel(),
+            max_travel_mm: default_max_travel(),
+            bindings: default_bindings(),
+        }
+    }
+}
+
+impl GamepadSettings {
+    /// Where the web UI's gamepad settings are persisted.
+    fn path() -> Option<std::path::PathBuf> {
+        dirs::config_dir().map(|d| d.join("monsgeek").join("gamepad.json"))
+    }
+
+    fn load() -> Option<Self> {
+        let path = Self::path()?;
+        let bytes = std::fs::read(path).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    fn save(&self) -> Result<(), String> {
+        let Some(path) = Self::path() else {
+            return Ok(()); // no config dir: run without persistence
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let json = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        std::fs::write(path, json).map_err(|e| e.to_string())
+    }
+}
+
+/// Maximum number of bindings kept (matrix positions are far fewer).
+const MAX_BINDINGS: usize = 32;
+
+/// Bipolar axis from two unipolar key depths, with deadzone and response curve.
+fn axis_value(pos: f32, neg: f32, deadzone: f32, curve: f32) -> i32 {
+    let combined = (pos - neg).clamp(-1.0, 1.0);
+    let dz = deadzone.clamp(0.0, 0.99);
+    let v = if combined.abs() < dz {
+        0.0
+    } else {
+        let sign = combined.signum();
+        sign * ((combined.abs() - dz) / (1.0 - dz))
+    };
+    let curved = v.signum() * v.abs().powf(curve);
+    (curved * 32767.0).round() as i32
+}
+
+/// Unipolar trigger position (-32767..32767, the pad backend maps it to 0..255).
+fn trigger_value(depth: f32) -> i32 {
+    let d = depth.clamp(0.0, 1.0);
+    (-32767.0 + d * 65534.0).round() as i32
+}
+
+struct GamepadRuntime {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl GamepadRuntime {
+    fn start(
+        kb: Arc<KeyboardInterface>,
+        settings: GamepadSettings,
+        precision: Precision,
+    ) -> Result<Self, String> {
+        let mut joystick =
+            VirtualJoystick::new("MonsGeek Gamepad", &[AxisId::X, AxisId::Y, AxisId::Z, AxisId::RZ])
+                .map_err(|e| format!("virtual gamepad: {e}"))?;
+        let mut events = kb
+            .subscribe_events()
+            .ok_or("keyboard has no vendor event channel")?;
+        kb.start_magnetism_report()
+            .map_err(|e| format!("enable depth reporting: {e}"))?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let factor = precision.factor() as f32;
+        let bindings = settings.bindings;
+        let deadzone = settings.deadzone_percent;
+        let curve = settings.curve_exponent;
+        let max_travel = settings.max_travel_mm;
+        let min_travel = settings.min_travel_mm;
+        let span = (max_travel - min_travel).max(0.1);
+
+        let handle = thread::Builder::new()
+            .name("monsgeek-gamepad".into())
+            .spawn(move || {
+                let mut depths = [0f32; 128];
+                while !flag.load(Ordering::Relaxed) {
+                    match events.try_recv() {
+                        Ok(ts) => {
+                            if let VendorEvent::KeyDepth {
+                                key_index,
+                                depth_raw,
+                            } = ts.event
+                            {
+                                let depth = (((depth_raw as f32 / factor) - min_travel)
+                                    / span)
+                                    .clamp(0.0, 1.0);
+                                depths[key_index as usize & 127] = depth;
+
+                                let mut sticks = [0f32; 4]; // X+, X-, Y+, Y-
+                                let mut triggers = [0f32; 2]; // LT, RT
+                                let mut buttons = [false; 4]; // A, B, X, Y
+                                for b in &bindings {
+                                    let v = depths[b.key as usize & 127];
+                                    match b.control {
+                                        GamepadControl::XPos => sticks[0] = sticks[0].max(v),
+                                        GamepadControl::XNeg => sticks[1] = sticks[1].max(v),
+                                        GamepadControl::YPos => sticks[2] = sticks[2].max(v),
+                                        GamepadControl::YNeg => sticks[3] = sticks[3].max(v),
+                                        GamepadControl::LeftTrigger => {
+                                            triggers[0] = triggers[0].max(v)
+                                        }
+                                        GamepadControl::RightTrigger => {
+                                            triggers[1] = triggers[1].max(v)
+                                        }
+                                        GamepadControl::ButtonA => buttons[0] |= v >= 0.5,
+                                        GamepadControl::ButtonB => buttons[1] |= v >= 0.5,
+                                        GamepadControl::ButtonX => buttons[2] |= v >= 0.5,
+                                        GamepadControl::ButtonY => buttons[3] |= v >= 0.5,
+                                    }
+                                }
+
+                                let axes = [
+                                    (AxisId::X, axis_value(sticks[0], sticks[1], deadzone, curve)),
+                                    (AxisId::Y, axis_value(sticks[2], sticks[3], deadzone, curve)),
+                                    (AxisId::Z, trigger_value(triggers[0])),
+                                    (AxisId::RZ, trigger_value(triggers[1])),
+                                ];
+                                let btns = [
+                                    (GamepadButton::A, buttons[0]),
+                                    (GamepadButton::B, buttons[1]),
+                                    (GamepadButton::X, buttons[2]),
+                                    (GamepadButton::Y, buttons[3]),
+                                ];
+                                if joystick.update(&axes, &btns).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::TryRecvError::Closed) => break,
+                    }
+                }
+                let _ = kb.stop_magnetism_report();
+            })
+            .map_err(|e| e.to_string())?;
+
+        Ok(Self {
+            stop,
+            handle: Some(handle),
+        })
+    }
+}
+
+impl Drop for GamepadRuntime {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+static SETTINGS: LazyLock<Mutex<GamepadSettings>> =
+    LazyLock::new(|| Mutex::new(GamepadSettings::load().unwrap_or_default()));
+static RUNTIME: Mutex<Option<GamepadRuntime>> = Mutex::new(None);
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn get_settings() -> GamepadSettings {
+    lock(&SETTINGS).clone()
+}
+
+pub fn is_running() -> bool {
+    lock(&RUNTIME).is_some()
+}
+
+/// Validate, store and (re)start the mapper. Passing `enabled = false` stops it.
+///
+/// The caller must not hold the board request lock across this call: the
+/// background thread uses the same transport.
+pub fn apply(
+    settings: GamepadSettings,
+    kb: Arc<KeyboardInterface>,
+    precision: Precision,
+) -> Result<(), String> {
+    if settings.bindings.len() > MAX_BINDINGS {
+        return Err(format!("at most {MAX_BINDINGS} bindings are supported"));
+    }
+    if settings.enabled {
+        let max = kb.matrix_positions();
+        let mut seen = std::collections::HashSet::new();
+        for b in &settings.bindings {
+            if b.key >= max {
+                return Err(format!(
+                    "key index {} out of range (max {})",
+                    b.key,
+                    max.saturating_sub(1)
+                ));
+            }
+            if !seen.insert(b.key) {
+                return Err(format!("key #{} is bound twice", b.key));
+            }
+        }
+        if !settings.deadzone_percent.is_finite() || !(0.0..100.0).contains(&settings.deadzone_percent)
+        {
+            return Err("deadzone must be 0-99%".into());
+        }
+        if !settings.curve_exponent.is_finite() || !(0.1..=5.0).contains(&settings.curve_exponent) {
+            return Err("curve exponent must be 0.1-5.0".into());
+        }
+        if !settings.max_travel_mm.is_finite() || !(0.5..=4.0).contains(&settings.max_travel_mm) {
+            return Err("max travel must be 0.5-4.0mm".into());
+        }
+        if !settings.min_travel_mm.is_finite()
+            || settings.min_travel_mm < 0.0
+            || settings.min_travel_mm >= settings.max_travel_mm
+        {
+            return Err("rest travel must be >= 0 and below max travel".into());
+        }
+    }
+
+    // Stop any previous runtime before replacing the settings.
+    *lock(&RUNTIME) = None;
+    if !settings.enabled {
+        *lock(&SETTINGS) = settings.clone();
+        settings.save()?;
+        return Ok(());
+    }
+
+    let runtime = GamepadRuntime::start(kb, settings.clone(), precision)?;
+    *lock(&RUNTIME) = Some(runtime);
+    *lock(&SETTINGS) = settings.clone();
+    settings.save()?;
+    Ok(())
+}

@@ -1,7 +1,8 @@
 //! TUI application state
 
-use crate::config::{AxisId, JoystickConfig};
+use crate::config::{AxisId, AxisMappingMode, JoystickConfig};
 use crate::mapper::AxisMapper;
+use monsgeek_transport::protocol::{KeyRef, Layer, MatrixPos};
 use std::path::PathBuf;
 
 /// Current UI mode / tab
@@ -126,6 +127,34 @@ impl App {
             .collect()
     }
 
+    /// If the UI is waiting for a key, bind `key_index` to the selected
+    /// positive/negative mapping slot. Returns true when it consumed the press.
+    pub fn capture_key(&mut self, key_index: u8) -> bool {
+        if !self.awaiting_key_press {
+            return false;
+        }
+        if let SelectedElement::AxisProperty(axis_idx, prop) = self.selected {
+            if let Some(axis) = self.config.axes.get_mut(axis_idx) {
+                if let AxisMappingMode::TwoKey {
+                    positive_key,
+                    negative_key,
+                } = &mut axis.mapping
+                {
+                    let new_ref = KeyRef::new(MatrixPos::new(key_index), Layer::Base);
+                    match prop {
+                        AxisProperty::PositiveKey => *positive_key = new_ref,
+                        AxisProperty::NegativeKey => *negative_key = new_ref,
+                        _ => {}
+                    }
+                    self.config_dirty = true;
+                }
+            }
+        }
+        self.awaiting_key_press = false;
+        self.selected = SelectedElement::AxisList(0);
+        true
+    }
+
     /// Update a key depth value
     pub fn update_key_depth(&mut self, key_index: u8, depth_mm: f32) {
         self.mapper.update_key_depth(key_index, depth_mm);
@@ -243,7 +272,7 @@ impl App {
                 }
                 AxisProperty::Curve => {
                     axis.calibration.curve_exponent =
-                        (axis.calibration.curve_exponent + delta * 0.1).clamp(0.5, 3.0);
+                        (axis.calibration.curve_exponent + delta * 0.1).clamp(0.2, 5.0);
                     self.mark_dirty();
                 }
                 _ => {}

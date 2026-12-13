@@ -1,0 +1,2839 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>MonsGeek / Akko Web Configurator</title>
+<style>
+  :root {
+    /* Monochrome palette: near-black chrome, one light accent, colour reserved
+       for warnings only. */
+    --bg: #0a0a0c;
+    --panel: #121215;
+    --panel-2: #18181d;
+    --kbd-bezel: #0d0d10;
+    --cap-top: #212127;
+    --cap-side: #131316;
+    --border: #26262c;
+    --border-soft: #1c1c21;
+    --text: #f3f3f6;
+    --muted: #8b8b95;
+    --accent: #e9e9ee;
+    --accent-soft: rgba(233, 233, 238, 0.12);
+    --ok: #dcdce2;
+    --warn: #d8b878;
+    --bad: #d98a8a;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background:
+      radial-gradient(1100px 520px at 50% -180px, #17171c 0%, rgba(10, 10, 12, 0) 70%),
+      var(--bg);
+    color: var(--text);
+    font: 13.5px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 11px 24px;
+    background: rgba(18, 18, 21, 0.92);
+    border-bottom: 1px solid var(--border);
+    backdrop-filter: blur(8px);
+  }
+  .brand { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .brand-title { font-size: 15px; font-weight: 650; letter-spacing: 0.4px; }
+  .pill {
+    padding: 3px 10px;
+    border-radius: 999px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    font-size: 11.5px;
+    font-weight: 500;
+    letter-spacing: 0.2px;
+  }
+  .pill.ok { color: var(--ok); border-color: rgba(52, 211, 153, 0.35); background: rgba(52, 211, 153, 0.08); }
+  .pill.bad { color: var(--bad); border-color: rgba(248, 113, 113, 0.35); background: rgba(248, 113, 113, 0.08); }
+  .hdr-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+
+  nav.tabs {
+    display: flex;
+    gap: 6px;
+    padding: 10px 24px 0;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    overflow-x: auto;
+  }
+  .tab-btn {
+    background: transparent;
+    border: none;
+    border-bottom: 2px solid transparent;
+    border-radius: 0;
+    padding: 11px 15px;
+    color: var(--muted);
+    font-weight: 600;
+    font-size: 13px;
+    letter-spacing: 0.3px;
+    cursor: pointer;
+  }
+  .tab-btn:hover { color: var(--text); border-color: transparent; }
+  .tab-btn.active {
+    color: var(--text);
+    border-bottom-color: var(--accent);
+  }
+
+  main {
+    max-width: 1220px;
+    margin: 0 auto;
+    padding: 20px 24px 40px;
+  }
+  .tab-panel { display: none; gap: 18px; }
+  .tab-panel.active { display: grid; }
+
+  .card {
+    background: linear-gradient(180deg, #151519 0%, #111114 100%);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 18px 20px;
+    box-shadow: 0 1px 0 rgba(255, 255, 255, 0.03) inset, 0 10px 30px rgba(0, 0, 0, 0.25);
+  }
+  .card-hdr {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .card h2 {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 650;
+    letter-spacing: 0.3px;
+    text-transform: uppercase;
+    color: var(--text);
+  }
+  .sub { font-size: 12px; color: var(--muted); margin: 4px 0 0; }
+
+  select, input[type="number"], button {
+    font: inherit;
+    font-size: 12.5px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    color: var(--text);
+    padding: 6px 10px;
+  }
+  button { font-weight: 600; cursor: pointer; transition: border-color 120ms, background 120ms, color 120ms; }
+  button:hover:not(:disabled) { border-color: rgba(233, 233, 238, 0.45); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #0b0b0d; }
+  button.primary:hover:not(:disabled) { background: #ffffff; }
+  button.warn { border-color: rgba(216, 184, 120, 0.45); color: var(--warn); }
+  button:disabled { opacity: 0.4; cursor: not-allowed; }
+  .chip {
+    padding: 4px 10px;
+    font-size: 11.5px;
+    border-radius: 999px;
+  }
+  .chip.on { background: var(--accent-soft); border-color: rgba(233, 233, 238, 0.5); color: var(--text); }
+
+  /* Physical Keyboard Bezel & Keycaps */
+  .kbd-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  .kbd-frame {
+    background: var(--kbd-bezel);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 14px;
+    box-shadow: inset 0 2px 12px rgba(0, 0, 0, 0.55);
+    overflow-x: auto;
+  }
+  .kbd-rows {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 760px;
+  }
+  .kbd-row {
+    display: flex;
+    gap: 6px;
+    width: 100%;
+  }
+  .keycap {
+    position: relative;
+    height: 50px;
+    min-width: 0;
+    background: linear-gradient(180deg, #26262d 0%, #1c1c22 100%);
+    border: 1px solid #303038;
+    border-bottom: 3px solid var(--cap-side);
+    border-radius: 6px;
+    padding: 4px 7px;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    user-select: none;
+    overflow: hidden;
+    transition: transform 60ms, border-color 100ms, background 100ms, box-shadow 100ms;
+  }
+  .keycap:hover { border-color: #4a4a56; transform: translateY(-1px); }
+  .keycap.selected {
+    background: linear-gradient(180deg, #2f2f38 0%, #23232b 100%);
+    border-color: var(--accent);
+    border-bottom-color: #6a6a78;
+    box-shadow: 0 0 0 1px rgba(233, 233, 238, 0.45), 0 0 18px rgba(233, 233, 238, 0.08);
+  }
+  .keycap.muted-cap {
+    background: #101014;
+    border-color: #1e1e24;
+    border-bottom-color: #0a0a0d;
+    color: var(--muted);
+    opacity: 0.55;
+    cursor: default;
+  }
+  .keycap.muted-cap:hover { transform: none; border-color: #1e1e24; }
+  .key-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 4px;
+  }
+  .key-legend {
+    font-size: 11.5px;
+    font-weight: 650;
+    letter-spacing: 0.2px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .key-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  .key-rgb {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 0;
+    height: 5px;
+    pointer-events: none;
+    box-shadow: 0 1px 8px rgba(0, 0, 0, 0.55);
+  }
+  .key-rgb.inactive { opacity: 0.3; }
+  .dot-rt { background: var(--accent); box-shadow: 0 0 6px rgba(233, 233, 238, 0.5); }
+  .dot-st { background: #9a9aa6; }
+  .dot-prio { background: var(--warn); }
+  .key-sub {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 10px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .key-depth-fill {
+    position: absolute;
+    left: 0; right: 0; bottom: 0;
+    height: 2px;
+    background: linear-gradient(90deg, #9a9aa6, #f2f2f6);
+    transform-origin: left center;
+    transform: scaleX(0);
+    transition: transform 60ms linear, background 120ms;
+  }
+  .key-depth-fill.hot {
+    height: 3px;
+    background: linear-gradient(90deg, var(--warn), #f2f2f6);
+  }
+  /* Actuation point marked on the live depth bar so travel is readable at a glance. */
+  .key-act-tick {
+    position: absolute;
+    bottom: 0;
+    width: 1px;
+    height: 7px;
+    background: rgba(242, 242, 246, 0.45);
+    pointer-events: none;
+  }
+
+  /* Two-column editor layout under keyboard */
+  .two-col {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(330px, 1fr));
+    gap: 18px;
+  }
+  .slider-row {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: 8px 12px;
+    align-items: center;
+    padding: 10px 0;
+    border-bottom: 1px solid rgba(255,255,255,0.05);
+  }
+  .slider-row:last-of-type { border-bottom: none; }
+  .slider-label { font-weight: 600; font-size: 13.5px; }
+  .slider-desc { font-size: 12px; color: var(--muted); }
+  .slider-ctrl { display: flex; align-items: center; gap: 10px; grid-column: 1 / -1; }
+  .slider-ctrl input[type="range"] { flex: 1; accent-color: var(--accent); cursor: pointer; }
+  .slider-ctrl input[type="number"] { width: 78px; text-align: right; }
+
+  .setting-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 14px;
+    padding: 11px 0;
+    border-bottom: 1px solid rgba(255,255,255,0.05);
+  }
+  .setting-row:last-child { border-bottom: none; }
+  .toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+  }
+  .toggle input { width: 17px; height: 17px; accent-color: var(--accent); cursor: pointer; }
+  .img-opt {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: 9px;
+    font-weight: 650;
+    letter-spacing: 0.35px;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  .img-opt input, .img-opt select { width: 64px; font-size: 11px; }
+
+  details.adv {
+    margin-top: 12px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    background: rgba(255,255,255,0.02);
+  }
+  details.adv summary {
+    cursor: pointer;
+    font-weight: 600;
+    color: var(--muted);
+    font-size: 13px;
+  }
+
+  .btn-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }
+  .pair-item {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 9px 12px;
+    border-radius: 8px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    margin-bottom: 8px;
+  }
+  .depth-list { display: grid; gap: 8px; margin-top: 12px; }
+  .depth-item { display: flex; align-items: center; gap: 12px; font-size: 12.5px; }
+  .depth-track { flex: 1; height: 8px; background: #101014; border: 1px solid var(--border-soft); border-radius: 99px; overflow: hidden; }
+  .depth-fill { height: 100%; background: linear-gradient(90deg, #8f8f9a, #f2f2f6); }
+  .progress-bar { height: 8px; background: #101014; border: 1px solid var(--border-soft); border-radius: 99px; overflow: hidden; margin: 10px 0; }
+  .progress-fill { height: 100%; background: linear-gradient(90deg, #9a9aa6, #f2f2f6); width: 0%; transition: width 150ms; }
+
+  #toast {
+    position: fixed;
+    right: 20px;
+    bottom: 20px;
+    padding: 10px 15px;
+    border-radius: 9px;
+    background: #1b1b21;
+    border: 1px solid var(--border);
+    color: var(--text);
+    font-size: 12.5px;
+    display: none;
+    z-index: 30;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+  }
+
+  /* Hall-sensor calibration */
+  .cal-step {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 13px 14px;
+    border: 1px solid var(--border-soft);
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.012);
+    margin-bottom: 10px;
+    transition: border-color 160ms, background 160ms;
+  }
+  .cal-step.active { border-color: rgba(233, 233, 238, 0.34); background: rgba(233, 233, 238, 0.04); }
+  .cal-step.done { border-color: rgba(233, 233, 238, 0.2); }
+  .cal-step-num {
+    flex: 0 0 auto;
+    width: 26px;
+    height: 26px;
+    border-radius: 50%;
+    border: 1px solid var(--border);
+    display: grid;
+    place-items: center;
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+    transition: background 160ms, color 160ms, border-color 160ms;
+  }
+  .cal-step.active .cal-step-num { border-color: var(--accent); color: var(--text); }
+  .cal-step.done .cal-step-num { background: var(--accent); border-color: var(--accent); color: #0b0b0d; }
+  .cal-step-body { flex: 1 1 auto; min-width: 170px; }
+  .cal-bar { display: flex; flex-wrap: wrap; align-items: baseline; gap: 12px; margin: 6px 0 2px; }
+  .cal-count { font-size: 13px; font-weight: 650; font-variant-numeric: tabular-nums; letter-spacing: 0.2px; }
+  .cal-frame { margin-top: 14px; }
+  .cal-foot { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; margin-top: 10px; }
+
+  /* The calibration matrix lives in a half-width card, so it has to fit 14
+     columns without the keyboard's 760px minimum. Cells shrink and labels
+     ellipsize; the full key name is in the tooltip. */
+  #calRows { min-width: 0; }
+  #calRows .kbd-row { gap: 4px; }
+  #calRows .cal-cap { height: 42px; border-radius: 5px; padding: 3px 3px 5px; }
+  #calRows .cal-cap-label { font-size: 8px; letter-spacing: 0; }
+  #calRows .cal-cap-value { top: 2px; right: 4px; font-size: 7.5px; }
+
+  .cal-cap {
+    position: relative;
+    height: 46px;
+    min-width: 0;
+    border: 1px solid #2a2a31;
+    border-bottom: 3px solid #0f0f12;
+    border-radius: 6px;
+    background: #16161a;
+    overflow: hidden;
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+    padding: 4px 4px 6px;
+    transition: border-color 140ms, box-shadow 140ms;
+  }
+  .cal-cap-fill {
+    position: absolute;
+    left: 0; right: 0; bottom: 0;
+    height: 0%;
+    background: linear-gradient(180deg, rgba(233, 233, 238, 0.22), rgba(233, 233, 238, 0.08));
+    transition: height 130ms linear;
+  }
+  .cal-cap.done { border-color: rgba(233, 233, 238, 0.62); box-shadow: 0 0 0 1px rgba(233, 233, 238, 0.16); }
+  .cal-cap.done .cal-cap-fill { background: linear-gradient(180deg, rgba(242, 242, 246, 0.9), rgba(242, 242, 246, 0.45)); }
+  .cal-cap-threshold { position: absolute; left: 0; right: 0; bottom: 75%; border-top: 1px dashed rgba(255, 255, 255, 0.09); }
+  .cal-cap-label {
+    position: relative;
+    font-size: 9.5px;
+    font-weight: 650;
+    letter-spacing: 0.2px;
+    color: #c9c9d2;
+    max-width: 100%;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .cal-cap.done .cal-cap-label { color: #0c0c0f; }
+  .cal-cap-value {
+    position: absolute;
+    top: 3px;
+    right: 5px;
+    font-size: 8px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .cal-cap.done .cal-cap-value { color: #17171b; }
+  /* Motion: CSS-only, subtle, and off for reduced-motion users. */
+  .tab-panel.active { animation: panelIn .18s ease-out; }
+  @keyframes panelIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+  .keycap { transition: transform .12s ease, box-shadow .12s ease, border-color .12s ease, background .12s ease; }
+  .keycap:hover { transform: translateY(-1px); box-shadow: 0 4px 12px rgba(0, 0, 0, .35); }
+  button, .chip, select, input { transition: background .15s ease, border-color .15s ease, color .15s ease, box-shadow .15s ease, transform .08s ease; }
+  button:active, .chip:active { transform: scale(.97); }
+  .chip.on { animation: chipPop .18s ease-out; }
+  @keyframes chipPop { from { transform: scale(.95); } to { transform: scale(1); } }
+  .key-depth-fill { transition: width .08s linear; }
+  .progress-fill { transition: width .12s linear; }
+  .pill.ok { animation: breathe 2.6s ease-in-out infinite; }
+  @keyframes breathe { 0%, 100% { opacity: 1; } 50% { opacity: .7; } }
+  #gpBindings .chip:hover { transform: translateY(-1px); }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation: none !important; transition: none !important; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="brand-title" id="boardTitle">MonsGeek / Akko Configurator</span>
+    <span class="pill" id="connBadge">Connecting...</span>
+    <span class="pill" id="boardMeta" style="display:none;"></span>
+    <span class="pill ok" id="patchBadge" style="display:none;"></span>
+  </div>
+  <div class="hdr-actions">
+    <select id="profileSel" title="Hardware profile">
+      <option value="0">Profile 1</option>
+      <option value="1">Profile 2</option>
+      <option value="2">Profile 3</option>
+      <option value="3">Profile 4</option>
+    </select>
+    <select id="rateSel" title="USB Polling Rate"></select>
+    <button id="refreshBtn">Refresh</button>
+    <button id="reconnectBtn">Reconnect</button>
+  </div>
+</header>
+
+<nav class="tabs">
+  <button class="tab-btn active" data-tab="triggers">Key Triggers</button>
+  <button class="tab-btn" data-tab="snaptap">SnapTap (SOCD)</button>
+  <button class="tab-btn" data-tab="settings">Settings &amp; Calibration</button>
+  <button class="tab-btn" data-tab="layers">Layers</button>
+  <button class="tab-btn" data-tab="gamepad">Gamepad</button>
+  <button class="tab-btn" data-tab="diagnostics">Live Test &amp; Diagnostics</button>
+</nav>
+
+<main>
+  <!-- TAB 1: KEY TRIGGERS -->
+  <section class="tab-panel active" id="tab-triggers">
+    <div class="card">
+      <div class="kbd-toolbar">
+        <div>
+          <h2 style="display:inline-block;margin-right:10px;">Select Keys</h2>
+          <span class="sub" id="selHint">Click a key to inspect &amp; edit. Clicking another key adds it to the selection.</span>
+        </div>
+        <div class="btn-row">
+          <button class="chip" id="pickPrioBtn" title="Click keys on keyboard to toggle in Priority Scan (max 5)">Pick Priority Keys: Off (0/5)</button>
+          <button class="chip" id="selAllBtn" title="Select every analog key">Select All</button>
+          <button class="chip" id="quickWasdBtn">Select W A S D</button>
+          <button class="chip" id="clearSelBtn">Deselect All</button>
+          <button class="chip" id="liveOverlayBtn">Live Press Bars: Off</button>
+        </div>
+      </div>
+
+      <div class="btn-row" id="profileBtnRow" style="margin:10px 0 2px;">
+        <span class="sub">Profile:</span>
+      </div>
+
+      <div class="kbd-frame">
+        <div class="kbd-rows" id="kbdRows"></div>
+      </div>
+      <div class="btn-row" style="margin-top:10px;justify-content:space-between;">
+        <span class="sub">White dot = Rapid Trigger &nbsp;&bull;&nbsp; Grey dot = SnapTap &nbsp;&bull;&nbsp; Amber dot = Priority Scan (max 5) &nbsp;&bull;&nbsp; Number = Actuation (mm) &nbsp;&bull;&nbsp; Tick = actuation point &nbsp;&bull;&nbsp; Amber bar = past actuation</span>
+      </div>
+      <div class="btn-row" style="margin-top:10px;align-items:center;gap:8px;">
+        <span class="sub">Per-key RGB:</span>
+        <input type="color" id="paintColor" value="#ffffff" title="Paint color" style="width:36px;height:30px;padding:2px;border-radius:6px;border:1px solid var(--border);background:var(--panel-2);" />
+        <button class="chip" id="paintSelBtn" title="Apply the paint color to the selected keys">Paint Selected</button>
+        <button class="chip" id="clearRgbBtn" title="Set every key to black">Clear All RGB</button>
+        <button class="chip" id="importImgBtn" title="Map an image onto the key matrix">Import Image…</button>
+        <input type="file" id="imgFile" accept="image/*" style="display:none;" />
+        <label class="toggle" style="font-size:12px;" title="Trim transparent/near-black borders so the visible content fills the keyboard"><input type="checkbox" id="imgCropChk" checked /> Crop borders</label>
+        <label class="img-opt"><span>Gain</span>
+          <select id="imgGainSel" title="Overall brightness multiplier applied before the other adjustments">
+            <option value="1" selected>1x</option>
+            <option value="1.5">1.5x</option>
+            <option value="2">2x</option>
+            <option value="3">3x</option>
+          </select>
+        </label>
+        <label class="img-opt"><span>Contrast</span>
+          <input type="number" id="imgContrast" min="0.5" max="3" step="0.1" value="1.4" title="Separates shapes from the background; higher = more pronounced figures" />
+        </label>
+        <label class="img-opt"><span>Saturation</span>
+          <input type="number" id="imgSat" min="0" max="2" step="0.05" value="1.15" title="Color intensity: 0 = greyscale, above 1 = more vivid" />
+        </label>
+        <label class="img-opt"><span>Gamma</span>
+          <input type="number" id="imgGamma" min="0.4" max="2.5" step="0.05" value="0.9" title="Below 1 brightens thin/dark lines, above 1 darkens midtones" />
+        </label>
+        <span class="sub">Fn</span>
+        <input type="color" id="fnColorInp" value="#ffffff" title="Right Fn LED (non-analog key)" style="width:36px;height:30px;padding:2px;border-radius:6px;border:1px solid var(--border);background:var(--panel-2);" />
+        <span class="btn-row" id="rgbPreviewBar" style="display:none;margin:0;">
+          <button class="chip on" id="rgbApplyBtn">Apply Image</button>
+          <button class="chip" id="rgbCancelBtn">Cancel</button>
+        </span>
+        <span class="sub" id="rgbHint">Paint: per-key color. Import: Crop trims margins, Gain brightens, Contrast sharpens shapes, Saturation boosts color, Gamma lifts dark lines.</span>
+      </div>
+    </div>
+
+    <div class="card" id="gamepadCard">
+      <div class="card-hdr">
+        <div>
+          <h2>Gamepad Mapping</h2>
+          <p class="sub">Click a control on the pad, then click a key below to bind it. One key drives one control. Needs uinput (Linux) or ViGEmBus (Windows).</p>
+        </div>
+        <div class="btn-row">
+          <button class="primary" id="gpApplyBtn">Apply Gamepad</button>
+        </div>
+      </div>
+      <div class="two-col">
+        <div>
+          <div id="gpBindings"></div>
+        </div>
+        <div>
+          <div class="setting-row">
+            <div>
+              <div class="slider-label">Enable Gamepad</div>
+              <div class="slider-desc">Creates the virtual controller while the server runs.</div>
+            </div>
+            <label class="toggle"><input type="checkbox" id="gpEnable" /> Enabled</label>
+          </div>
+          <div class="slider-row">
+            <div>
+              <div class="slider-label">Deadzone</div>
+              <div class="slider-desc">Ignore small movements near the centre.</div>
+            </div>
+            <div class="slider-ctrl">
+              <input type="range" id="gpDeadzoneRange" min="0" max="50" step="1" />
+              <input type="number" id="gpDeadzone" min="0" max="99" step="1" />
+              <span class="sub">%</span>
+            </div>
+          </div>
+          <div class="slider-row">
+            <div>
+              <div class="slider-label">Response Curve</div>
+              <div class="slider-desc">1 = linear; above 1 gives finer control near the centre.</div>
+            </div>
+            <div class="slider-ctrl">
+              <input type="range" id="gpCurveRange" min="0.1" max="5" step="0.1" />
+              <input type="number" id="gpCurve" min="0.1" max="5" step="0.1" />
+            </div>
+          </div>
+          <div class="slider-row">
+            <div>
+              <div class="slider-label">Max Travel</div>
+              <div class="slider-desc">Full press depth used to scale analog values (3.4 mm for the FUN60's Glare switches).</div>
+            </div>
+            <div class="slider-ctrl">
+              <input type="number" id="gpMaxTravel" min="0.5" max="4" step="0.1" />
+              <span class="sub">mm &nbsp; Rest</span>
+              <input type="number" id="gpMinTravel" min="0" max="3" step="0.05" />
+              <span class="sub">mm</span>
+            </div>
+          </div>
+          <div class="sub" id="gpStatus" style="margin-top:8px;">stopped</div>
+        </div>
+      </div>
+
+      <div class="kbd-frame" style="margin-top:14px;">
+        <div class="kbd-rows" id="gpKbdRows"></div>
+      </div>
+    </div>
+
+    <div class="card" id="editorCard">
+      <div class="card-hdr">
+        <div>
+          <h2 id="editorTitle">No Key Selected</h2>
+          <p class="sub" id="editorSub">Click any key on the keyboard above to edit its actuation, Rapid Trigger, and bottom deadzone.</p>
+        </div>
+        <div class="btn-row">
+          <button id="presetRtBtn" disabled>Fill Precision RT</button>
+          <button id="presetStdBtn" disabled>Fill Standard Typing</button>
+          <button class="primary" id="applyKeyBtn" disabled>Save Changes</button>
+        </div>
+      </div>
+
+      <div class="two-col">
+        <div>
+          <div class="slider-row">
+            <div>
+              <div class="slider-label">Actuation Point</div>
+              <div class="slider-desc">How far down you press before the key registers.</div>
+            </div>
+            <div class="slider-ctrl">
+              <input type="range" id="kActRange" min="0.10" max="3.80" step="0.05" value="1.00" />
+              <input type="number" id="kAct" min="0.10" max="3.80" step="0.05" value="1.00" />
+              <span class="sub">mm</span>
+            </div>
+          </div>
+
+          <div class="slider-row">
+            <div>
+              <div class="slider-label">Release Point</div>
+              <div class="slider-desc">How far you lift before the key lets go (used when Rapid Trigger is off, and as the RT floor).</div>
+            </div>
+            <div class="slider-ctrl">
+              <input type="range" id="kRelRange" min="0.10" max="3.80" step="0.05" value="0.20" />
+              <input type="number" id="kRel" min="0.10" max="3.80" step="0.05" value="0.20" />
+              <span class="sub">mm</span>
+            </div>
+          </div>
+
+          <div class="slider-row">
+            <div>
+              <div class="slider-label">Bottom Deadzone</div>
+              <div class="slider-desc">Buffer at full bottom-out to avoid double presses when slamming a key (recommended ~0.10 mm).</div>
+            </div>
+            <div class="slider-ctrl">
+              <input type="range" id="kBdzRange" min="0.00" max="1.50" step="0.05" value="0.10" />
+              <input type="number" id="kBdz" min="0.00" max="1.50" step="0.05" value="0.10" />
+              <span class="sub">mm</span>
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <div class="setting-row" style="padding-top:2px;">
+            <div>
+              <div class="slider-label">Rapid Trigger</div>
+              <div class="slider-desc">Dynamically resets when lifted and re-actuates on press without waiting for a fixed point.</div>
+            </div>
+            <label class="toggle"><input type="checkbox" id="kRtChk" /> Enabled</label>
+          </div>
+
+          <div class="slider-row">
+            <div>
+              <div class="slider-label">Press Sensitivity (Downstroke)</div>
+              <div class="slider-desc">Distance to press again after releasing to trigger next keypress.</div>
+            </div>
+            <div class="slider-ctrl">
+              <input type="range" id="kRtPressRange" min="0.05" max="2.50" step="0.05" value="0.15" />
+              <input type="number" id="kRtPress" min="0.05" max="2.50" step="0.05" value="0.15" />
+              <span class="sub">mm</span>
+            </div>
+          </div>
+
+          <div class="slider-row">
+            <div>
+              <div class="slider-label">Lift Sensitivity (Upstroke Reset)</div>
+              <div class="slider-desc">Distance to lift before releasing the key.</div>
+            </div>
+            <div class="slider-ctrl">
+              <input type="range" id="kRtLiftRange" min="0.05" max="2.50" step="0.05" value="0.20" />
+              <input type="number" id="kRtLift" min="0.05" max="2.50" step="0.05" value="0.20" />
+              <span class="sub">mm</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="setting-row" style="margin-top:8px;">
+        <div>
+          <div class="slider-label">Key Type</div>
+          <div class="slider-desc">Normal and SnapTap are fully configurable here. DKS, Mod-Tap and Toggle need extra tables, so they are set with the CLI (<code>iot_driver dks</code>, <code>set-modtap-time</code>) for now.</div>
+        </div>
+        <select id="kMode">
+          <option value="normal">Normal</option>
+          <option value="snaptap">SnapTap</option>
+          <option value="dks" disabled>DKS (configure with CLI)</option>
+          <option value="modtap" disabled>Mod-Tap (configure with CLI)</option>
+          <option value="toggle_hold" disabled>Toggle Hold (configure with CLI)</option>
+          <option value="toggle_dots" disabled>Toggle Dots (configure with CLI)</option>
+        </select>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 2: SNAPTAP -->
+  <section class="tab-panel" id="tab-snaptap">
+    <div class="card">
+      <div class="card-hdr">
+        <div>
+          <h2>SnapTap (Last-Input Priority / SOCD)</h2>
+          <p class="sub">When two opposite movement keys (like A and D) are pressed at the same time, the last pressed key wins immediately so your character never stalls.</p>
+        </div>
+        <button class="primary" id="stQuickAdBtn">One-Click Pair A &harr; D</button>
+      </div>
+
+      <div class="two-col">
+        <div>
+          <h3 style="margin:0 0 10px;font-size:13.5px;">Create or Clear Pair</h3>
+          <div class="setting-row">
+            <span>First Key</span>
+            <select id="stKeyA"></select>
+          </div>
+          <div class="setting-row">
+            <span>Second Key</span>
+            <select id="stKeyB"></select>
+          </div>
+          <div class="btn-row" style="margin-top:12px;">
+            <button class="primary" id="stPairBtn">Link Pair</button>
+            <button id="stClearBtn">Unlink First Key</button>
+          </div>
+        </div>
+
+        <div>
+          <h3 style="margin:0 0 10px;font-size:13.5px;">Active Pairs</h3>
+          <div id="stActiveList"><span class="sub">No SnapTap pairs active.</span></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: SETTINGS & CALIBRATION -->
+  <section class="tab-panel" id="tab-settings">
+    <div class="two-col">
+      <div class="card">
+        <div class="card-hdr">
+          <div>
+            <h2>Firmware &amp; Tuning Settings</h2>
+            <p class="sub">Hardware options saved directly on the keyboard.</p>
+          </div>
+          <button class="primary" id="saveOptsBtn">Save Options</button>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="slider-label">Rapid Trigger Behavior</div>
+            <div class="slider-desc">Standard disables RT re-fire once lifted past actuation (best against counter-strafe chatter).</div>
+          </div>
+          <select id="rtFlavourSel">
+            <option value="0">Bounded RT (Recommended, releases just under actuation)</option>
+            <option value="1">Continuous RT (stock relative engine)</option>
+            <option value="2">Relative RT (Wooting-like, experimental)</option>
+          </select>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="slider-label">Priority Scan Boost (Up to 5 Keys, Saved to Flash)</div>
+            <div class="slider-desc" id="prioDesc">1:1 row-filtered priority scan boosts selected keys while keeping all other keys responsive.</div>
+            <div class="btn-row" id="prioChips" style="margin-top:8px;"></div>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:6px;align-items:flex-end;">
+            <select id="prioSel">
+              <option value="off">Off (Equal 14 cols full sweep)</option>
+              <option value="wasd">WASD (4 keys: W,A,S,D)</option>
+              <option value="ad">A + D Strafe Focus (2 keys)</option>
+              <option value="fps">FPS Core (W,A,S,D,LShift — 5 keys)</option>
+              <option value="moba">MOBA Preset (Q,W,E,R,Space — 5 keys)</option>
+              <option value="custom">Custom Keys (Use Selected / Picked)</option>
+            </select>
+            <div class="btn-row">
+              <button class="chip" id="prioFromSelBtn">Set Selected Keys (max 5)</button>
+              <button class="chip" id="prioPickSettingsBtn">Pick on Keyboard</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="slider-label">Turbo Mode (Saved to Flash)</div>
+            <div class="slider-desc">Reduces LED overhead for lowest scan latency and keeps your setting after unplugging.</div>
+          </div>
+          <select id="turboSel">
+            <option value="0">Off (Full RGB)</option>
+            <option value="1">On (LEDs Off)</option>
+            <option value="2">Dim LEDs (Default)</option>
+          </select>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="slider-label">RGB Lighting (Mode, Color, Brightness)</div>
+            <div class="slider-desc">Live animations require Turbo = Off. In Turbo = Dim, effects freeze as static ~25% light.</div>
+          </div>
+          <div class="btn-row">
+            <select id="ledModeSel">
+              <option value="0">Off</option>
+              <option value="1">Static</option>
+              <option value="2">Breathing</option>
+              <option value="3">Neon</option>
+              <option value="4">Wave</option>
+              <option value="5">Ripple</option>
+              <option value="8">Reactive</option>
+              <option value="13">Per-Key Picture</option>
+              <option value="25">Per-Key Color (live)</option>
+            </select>
+            <input type="color" id="ledColorInp" value="#ffffff" style="width:36px;height:32px;padding:2px;border-radius:6px;border:1px solid var(--border);background:var(--panel-2);" />
+            <label class="toggle" style="font-size:12px;"><input type="checkbox" id="ledRainbowChk" /> Rainbow</label>
+            <select id="ledBrtSel" title="Brightness level (0-4)">
+              <option value="0">0%</option>
+              <option value="1">25%</option>
+              <option value="2">50%</option>
+              <option value="3">75%</option>
+              <option value="4" selected>100%</option>
+            </select>
+            <select id="ledSpeedSel" title="Animation speed (0-4)">
+              <option value="0">Spd 0</option>
+              <option value="1">Spd 1</option>
+              <option value="2" selected>Spd 2</option>
+              <option value="3">Spd 3</option>
+              <option value="4">Spd 4</option>
+            </select>
+            <button class="chip" id="applyLedBtn">Apply RGB</button>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="slider-label">RT Stability Filter</div>
+            <div class="slider-desc">Minimum up/down reversal delta to ignore switch stem wobble.</div>
+          </div>
+          <select id="rtStabSel">
+            <option value="0">Off (0.04 mm v309 floor)</option>
+            <option value="1">Low (0.06 mm)</option>
+            <option value="2">Medium (0.10 mm)</option>
+            <option value="3">High (0.15 mm)</option>
+          </select>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="slider-label">Anti-Mistouch Guard</div>
+            <div class="slider-desc">Keeps extra guard during multi-key presses. Turn OFF for lowest-threshold movement.</div>
+          </div>
+          <label class="toggle"><input type="checkbox" id="antiMistouchChk" /> Enabled</label>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="slider-label">Swap WASD &amp; Arrow Keys</div>
+            <div class="slider-desc">Hardware swap of W/A/S/D with arrows.</div>
+          </div>
+          <label class="toggle"><input type="checkbox" id="wasdSwapChk" /> Enabled</label>
+        </div>
+      </div>
+
+      <div class="card" id="calCard">
+        <div class="card-hdr">
+          <div>
+            <h2>Hall Sensor Calibration</h2>
+            <p class="sub">Run both steps after a firmware flash, a switch swap, or whenever travel readings look inconsistent.</p>
+          </div>
+          <span class="pill" id="calStatePill">Idle</span>
+        </div>
+
+        <div class="cal-step" id="calStepRest">
+          <div class="cal-step-num">1</div>
+          <div class="cal-step-body">
+            <div class="slider-label">Rest zero</div>
+            <div class="slider-desc">Keep your hands completely off the keyboard while every key's resting position is measured.</div>
+          </div>
+          <button class="warn" id="calRestBtn">Calibrate Rest</button>
+        </div>
+
+        <div class="cal-step" id="calStepMax">
+          <div class="cal-step-num">2</div>
+          <div class="cal-step-body">
+            <div class="slider-label">Bottom-out travel</div>
+            <div class="slider-desc">Press Start, then press each key firmly to the bottom. Keys keep their peak travel once released.</div>
+          </div>
+          <div class="btn-row">
+            <button id="calMaxStartBtn">Start</button>
+            <button class="primary" id="calMaxFinishBtn" disabled>Finish &amp; Save</button>
+          </div>
+        </div>
+
+        <div class="cal-bar">
+          <span class="cal-count" id="calCount">0 / 0 keys</span>
+          <span class="sub" id="calStatus">Ready.</span>
+        </div>
+        <div class="progress-bar"><div class="progress-fill" id="calFill"></div></div>
+
+        <div class="kbd-frame cal-frame">
+          <div class="kbd-rows" id="calRows"></div>
+        </div>
+        <div class="cal-foot">
+          <span class="sub">Each key fills with its peak travel while the sweep is running.</span>
+          <span class="sub mono" id="calThreshold">Done at 3.00 mm +</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-top:16px;border-color:#5a2222;">
+      <div class="card-hdr">
+        <div>
+          <h2>Factory Reset</h2>
+          <p class="sub">Restores stock keyboard settings and clears Turbo, RT flavor, Priority Scan and the gamepad mapping. The firmware keeps the magnetic calibration.</p>
+        </div>
+        <button class="chip" id="factoryResetBtn">Reset to Defaults</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 5: LAYERS -->
+  <section class="tab-panel" id="tab-layers">
+    <div class="card">
+      <div class="card-hdr">
+        <div>
+          <h2>Key Layout Layers</h2>
+          <p class="sub">Per-profile assignments for the 4 key matrix layers and the Fn table (Windows/Mac). Click a key to remap it.</p>
+        </div>
+        <div class="btn-row">
+          <select id="layerProfileSel" title="Profile">
+            <option value="0">Profile 1</option>
+            <option value="1">Profile 2</option>
+            <option value="2">Profile 3</option>
+            <option value="3">Profile 4</option>
+          </select>
+          <select id="layerSel" title="Layer">
+            <option value="km0">Base (layer 0)</option>
+            <option value="km1">Layer 1</option>
+            <option value="km2">Layer 2</option>
+            <option value="km3">Layer 3</option>
+            <option value="fn0">Fn table (Windows)</option>
+            <option value="fn1">Fn table (Mac)</option>
+          </select>
+          <button id="layerReloadBtn">Reload</button>
+          <button class="chip" id="layerBackupBtn">Download Backup</button>
+        </div>
+      </div>
+      <div class="kbd-frame">
+        <div class="kbd-rows" id="layerRows"></div>
+      </div>
+      <div class="btn-row" style="margin-top:10px;">
+        <span class="sub" id="layerHint">Click a key to remap it.</span>
+      </div>
+      <div id="layerEditor" style="display:none;margin-top:12px;border-top:1px solid var(--border-soft);padding-top:12px;">
+        <div class="two-col">
+          <div>
+            <h3 id="layerKeyTitle" style="margin:0 0 10px;font-size:13.5px;">No key</h3>
+            <div class="setting-row">
+              <div>
+                <div class="slider-label">HID usage</div>
+                <div class="slider-desc">0 = transparent on overlay layers; on Base it disables the key.</div>
+              </div>
+              <div class="slider-ctrl">
+                <select id="layerUsage" style="min-width:240px;"></select>
+                <span class="sub" id="layerUsageName"></span>
+              </div>
+            </div>
+            <div class="btn-row" style="margin-top:10px;">
+              <button class="primary" id="layerApplyBtn">Apply to Key</button>
+              <button class="chip" id="layerCancelBtn">Cancel</button>
+            </div>
+          </div>
+          <div>
+            <div class="sub" id="layerRawInfo"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 5: GAMEPAD (the card is moved here at startup) -->
+  <section class="tab-panel" id="tab-gamepad"></section>
+
+  <!-- TAB 6: DIAGNOSTICS -->
+  <section class="tab-panel" id="tab-diagnostics">
+    <div class="two-col">
+      <div class="card">
+        <div class="card-hdr">
+          <div>
+            <h2>Live Key Travel Monitor</h2>
+            <p class="sub">Press any key to verify its live sensor reading in millimeters.</p>
+          </div>
+          <button id="depthToggleBtn">Start Live Monitor</button>
+        </div>
+        <div class="depth-list" id="depthList">
+          <span class="sub">Press Start Live Monitor, then tap keys on your keyboard.</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-hdr">
+          <div>
+            <h2>Scan Loop Benchmark</h2>
+            <p class="sub">Measures firmware Hall-matrix scan frequency and timing jitter using the MCU DWT timer.</p>
+          </div>
+          <button id="benchBtn">Run 1s Benchmark</button>
+        </div>
+        <div class="mono" id="benchOut" style="padding:10px 0;">Not run yet.</div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div id="toast"></div>
+
+<script>
+const state = {
+  snap: null,
+  selected: new Set(),
+  pickPriority: false,
+  // Which gamepad control the next key click binds, if any.
+  pickGamepadControl: null,
+  modeEdited: false,
+  bdzEdited: false,
+  liveDepthOn: false,
+  mutating: false,
+  refreshing: false,
+  refreshTimer: null,
+  depthTimer: null,
+  calTimer: null,
+  calRunning: false,
+  calPeaks: new Map(),
+  keyColors: new Map(),
+  imgCanvas: null,
+  layerData: null,
+  layerKey: null,
+  hidUsages: null,
+  pendingRgb: null,
+  keyColorsBeforePreview: null,
+  perkeyOverride: null,
+  depthHold: new Map(),
+  lastClick: null,
+};
+
+const LEGEND_MAP = {
+  Escape: "Esc",
+  Backspace: "Bksp",
+  CapsLock: "Caps",
+  LShift: "Shift",
+  RShift: "Shift",
+  LCtrl: "Ctrl",
+  RCtrl: "Ctrl",
+  LMeta: "Win",
+  LGUI: "Win",
+  RMeta: "Win",
+  RGUI: "Win",
+  LAlt: "Alt",
+  RAlt: "Alt",
+  Application: "Menu",
+  App: "Menu",
+  Insert: "Ins",
+  Delete: "Del",
+  PageUp: "PgUp",
+  PageDown: "PgDn",
+  PrintScr: "PrtSc",
+  ScrollLock: "ScrLk",
+};
+
+function shortLegend(name) {
+  return LEGEND_MAP[name] || name;
+}
+
+function keyFlexUnits(name, rowIndex, rowKeys, maxCol) {
+  if (name === "Space") return 6.25;
+  if (name === "Backspace") return 2.0;
+  if (name === "Enter") return 2.25;
+  if (name === "Tab" || name === "\\" || name === "|") return 1.5;
+  if (name === "CapsLock") return 1.75;
+  if (name === "LShift") return 2.25;
+  if (name === "RShift") {
+    const sharesWithUp = rowKeys.some(k => k.name === "Up");
+    return sharesWithUp ? 1.75 : 2.75;
+  }
+  if (rowIndex === 5) {
+    if (name === "LCtrl" || name === "LMeta" || name === "LGUI" || name === "LAlt") return 1.25;
+    if (name === "RAlt" || name === "Application" || name === "App" || name === "RCtrl" || name === "Fn" || name === "RMeta" || name === "RGUI") {
+      const compactMods = rowKeys.some(k => k.name === "Left" || k.name === "Down" || k.name === "Right") || maxCol > 13;
+      return compactMods ? 1.0 : 1.25;
+    }
+  }
+  return 1.0;
+}
+
+function toast(msg, isErr = false) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.style.borderColor = isErr ? "var(--bad)" : "var(--accent)";
+  el.style.display = "block";
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => { el.style.display = "none"; }, 2600);
+}
+
+async function api(path, method = "GET", body = null) {
+  const opts = { method, headers: {} };
+  if (body !== null) {
+    opts.headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(body);
+  }
+  const res = await fetch(path, opts);
+  const data = await res.json();
+  if (!res.ok || data.error) throw new Error(data.error || ("HTTP " + res.status));
+  return data;
+}
+
+// Tab switcher
+function activateTab(name) {
+  const btn = document.querySelector(`.tab-btn[data-tab="${name}"]`);
+  const panel = document.getElementById("tab-" + name);
+  if (!btn || !panel) return false;
+  for (const b of document.querySelectorAll(".tab-btn")) b.classList.remove("active");
+  for (const p of document.querySelectorAll(".tab-panel")) p.classList.remove("active");
+  btn.classList.add("active");
+  panel.classList.add("active");
+  // The priority picker only makes sense while the keyboard is on screen; drop
+  // it on any tab change so it can never hijack a later key click.
+  if (name !== "gamepad") {
+    state.pickGamepadControl = null;
+  }
+  if (name !== "triggers" && state.pickPriority) {
+    state.pickPriority = false;
+    if (state.snap) renderStatus(state.snap);
+  }
+  if (name === "layers" && state.snap) {
+    if (!state.layerData) {
+      document.getElementById("layerProfileSel").value = String(state.snap.profile);
+    }
+    ensureHidUsages().then(loadLayers).catch(() => loadLayers());
+  }
+  return true;
+}
+for (const btn of document.querySelectorAll(".tab-btn")) {
+  btn.addEventListener("click", () => {
+    activateTab(btn.dataset.tab);
+    history.replaceState(null, "", "#" + btn.dataset.tab);
+  });
+}
+// Deep link: /#settings or /#diagnostics survives a reload.
+activateTab(location.hash.replace("#", ""));
+window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && state.pickPriority) {
+    setPriorityPicker(false);
+    toast("Priority picker off");
+  }
+});
+
+// Pair slider + number inputs cleanly
+function linkRangeAndNumber(rangeId, numId) {
+  const r = document.getElementById(rangeId);
+  const n = document.getElementById(numId);
+  r.addEventListener("input", () => { n.value = Number(r.value).toFixed(2); });
+  n.addEventListener("input", () => { r.value = n.value; });
+}
+linkRangeAndNumber("kActRange", "kAct");
+linkRangeAndNumber("kBdzRange", "kBdz");
+linkRangeAndNumber("kRtPressRange", "kRtPress");
+linkRangeAndNumber("kRtLiftRange", "kRtLift");
+linkRangeAndNumber("kRelRange", "kRel");
+linkRangeAndNumber("gpDeadzoneRange", "gpDeadzone");
+linkRangeAndNumber("gpCurveRange", "gpCurve");
+
+// The bottom deadzone costs its own committed magnetism write (and a 250 ms
+// settle), so only push it when the user actually touched the field.
+for (const id of ["kBdz", "kBdzRange"]) {
+  document.getElementById(id).addEventListener("input", () => { state.bdzEdited = true; });
+}
+
+function renderStatus(snap) {
+  state.snap = snap;
+  // Follow the board's real travel (3.4 mm on the FUN60 Pro) instead of the
+  // generic 4.0 mm model, so sliders cannot offer an unreachable actuation.
+  if (snap.max_travel_mm) {
+    ACT_FULL_MM = snap.max_travel_mm;
+    CAL_FULL_RAW = Math.round(snap.max_travel_mm * 100);
+    for (const id of ["kActRange", "kAct", "kRelRange", "kRel"]) {
+      const el = document.getElementById(id);
+      if (el) el.max = snap.max_travel_mm.toFixed(2);
+    }
+  }
+  const conn = document.getElementById("connBadge");
+  const meta = document.getElementById("boardMeta");
+  const patch = document.getElementById("patchBadge");
+  if (!snap.connected) {
+    conn.textContent = "Disconnected";
+    conn.className = "pill bad";
+    meta.style.display = "none";
+    patch.style.display = "none";
+    return;
+  }
+
+  conn.textContent = "Connected";
+  conn.className = "pill ok";
+  document.getElementById("boardTitle").textContent = snap.display_name || "MonsGeek Keyboard";
+  meta.textContent = `${snap.polling_hz} Hz • FW ${snap.version} • ${snap.keys.length} keys (${snap.layout_source})`;
+  meta.style.display = "inline-block";
+
+  if (snap.patch) {
+    patch.textContent = `${snap.patch.name} v${snap.patch.version}`;
+    patch.style.display = "inline-block";
+  } else {
+    patch.style.display = "none";
+  }
+
+  document.getElementById("profileSel").value = String(snap.profile);
+
+  // Same switcher, on the main keyboard page where profile-scoped settings live.
+  const profileRow = document.getElementById("profileBtnRow");
+  profileRow.innerHTML =
+    `<span class="sub">Profile:</span>` +
+    [0, 1, 2, 3]
+      .map((p) => `<button class="chip${snap.profile === p ? " on" : ""}" data-prof="${p}">P${p + 1}</button>`)
+      .join("");
+  profileRow.querySelectorAll("[data-prof]").forEach((btn) => {
+    btn.onclick = async () => {
+      try {
+        await api("/api/profile", "POST", { profile: +btn.dataset.prof });
+        refresh();
+      } catch (e) {
+        toast(e.message, true);
+      }
+    };
+  });
+
+  const rateSel = document.getElementById("rateSel");
+  rateSel.innerHTML = "";
+  const rates = (snap.supported_rates && snap.supported_rates.length)
+    ? snap.supported_rates
+    : [snap.polling_hz || 1000];
+  for (const hz of rates) {
+    const opt = document.createElement("option");
+    opt.value = String(hz);
+    opt.textContent = hz >= 1000 ? `${hz / 1000} kHz` : `${hz} Hz`;
+    if (hz === snap.polling_hz) opt.selected = true;
+    rateSel.appendChild(opt);
+  }
+
+  const turboSel = document.getElementById("turboSel");
+  turboSel.disabled = snap.turbo_mode === null || snap.turbo_mode === undefined;
+  if (!turboSel.disabled) turboSel.value = String(snap.turbo_mode);
+
+  const rtFlavourSel = document.getElementById("rtFlavourSel");
+  rtFlavourSel.disabled = snap.rt_flavour === null || snap.rt_flavour === undefined;
+  if (!rtFlavourSel.disabled) rtFlavourSel.value = String(snap.rt_flavour);
+
+  const prioSel = document.getElementById("prioSel");
+  const hasPrio = snap.priority_mode !== null && snap.priority_mode !== undefined;
+  prioSel.disabled = !hasPrio;
+  const pKeys = snap.priority_keys || [];
+  const pNames = pKeys.map(idx => {
+    const found = (snap.keys || []).find(k => k.index === idx);
+    return found ? found.name : `#${idx}`;
+  });
+  const pickBtn = document.getElementById("pickPrioBtn");
+  pickBtn.disabled = !hasPrio;
+  pickBtn.textContent = `Pick Priority Keys: ${state.pickPriority ? "On" : "Off"} (${pKeys.length}/5)`;
+  pickBtn.classList.toggle("on", state.pickPriority);
+  const selHint = document.getElementById("selHint");
+  if (state.pickPriority) {
+    selHint.textContent = "PRIORITY PICKER ACTIVE: Click any key to add/remove Priority Scan (max 5). Click Pick Priority Keys again or press Esc when done.";
+    selHint.style.color = "var(--warn)";
+  } else if (state.selected.size > 1) {
+    selHint.textContent = `${state.selected.size} keys selected — edits apply to all of them. Click a selected key to remove it, or Deselect All.`;
+    selHint.style.color = "";
+  } else if (state.selected.size === 1) {
+    selHint.textContent = "1 key selected. Click another key to add it, or double-click a key to select only that key.";
+    selHint.style.color = "";
+  } else {
+    selHint.textContent = "Click a key to inspect & edit. Clicking another key adds it to the selection.";
+    selHint.style.color = "";
+  }
+
+  const chipsEl = document.getElementById("prioChips");
+  chipsEl.innerHTML = "";
+  if (hasPrio) {
+    const mode = snap.priority_mode;
+    if (mode === 0 || pKeys.length === 0) prioSel.value = "off";
+    else if (mode === 1) prioSel.value = "wasd";
+    else if (mode === 2) prioSel.value = "moba";
+    else if (pNames.length === 2 && pNames.includes("A") && pNames.includes("D")) prioSel.value = "ad";
+    else if (pNames.length === 5 && ["W","A","S","D","LShift"].every(x => pNames.includes(x))) prioSel.value = "fps";
+    else prioSel.value = "custom";
+
+    const prioDesc = document.getElementById("prioDesc");
+    if (mode === 0 || pKeys.length === 0) {
+      prioDesc.textContent = "Equal full-matrix scan across all 14 columns (~2,000+ Hz per key).";
+    } else {
+      prioDesc.textContent = `1:1 Row-filtered Priority Scan active on ${pKeys.length}/5 key(s) (${(snap.priority_cols || []).length} cols); background sweep keeps remaining keys > 1 kHz.`;
+    }
+
+    pKeys.forEach((idx, pos) => {
+      const btn = document.createElement("button");
+      btn.className = "chip on";
+      btn.textContent = `${pNames[pos]} ×`;
+      btn.title = "Remove from Priority Scan";
+      btn.onclick = () => savePriorityKeyList(pKeys.filter(x => x !== idx));
+      chipsEl.appendChild(btn);
+    });
+  }
+
+  document.getElementById("rtStabSel").value = String(snap.options.rt_stability);
+  document.getElementById("antiMistouchChk").checked = !!snap.options.anti_mistouch;
+  document.getElementById("wasdSwapChk").checked = !!snap.options.wasd_swap;
+  if (snap.led) {
+    const modeEl = document.getElementById("ledModeSel");
+    if ([...modeEl.options].some(o => Number(o.value) === snap.led.mode)) {
+      modeEl.value = String(snap.led.mode);
+    }
+    const toHex = (n) => Number(n || 0).toString(16).padStart(2, "0");
+    document.getElementById("ledColorInp").value = `#${toHex(snap.led.r)}${toHex(snap.led.g)}${toHex(snap.led.b)}`;
+    document.getElementById("ledRainbowChk").checked = !!snap.led.rainbow;
+    document.getElementById("ledBrtSel").value = String(Math.min(4, Math.max(0, snap.led.brightness ?? 4)));
+    document.getElementById("ledSpeedSel").value = String(Math.min(4, Math.max(0, snap.led.speed ?? 2)));
+  }
+
+  syncRgbDisplay(snap);
+  renderKeyboard(snap);
+  renderCalMatrix(snap);
+  renderSnapTap(snap);
+  syncInspector();
+}
+
+// The device does not report mode 25 (the frozen per-key frame), so treat a
+// stored picture plus a reported mode 0 as "per-key picture displayed".
+function currentLedMode(snap = state.snap) {
+  const m = snap?.led?.mode;
+  if ((m === 0 || m === undefined) && state.keyColors.size && state.perkeyOverride !== false) return 25;
+  return m ?? 0;
+}
+
+// Keep every RGB surface in step: LED dropdown, keycap strips and the hint.
+function syncRgbDisplay(snap = state.snap) {
+  const mode = currentLedMode(snap);
+  const modeSel = document.getElementById("ledModeSel");
+  if (modeSel) modeSel.value = String(mode);
+  const hint = document.getElementById("rgbHint");
+  if (hint) {
+    hint.textContent = (mode === 13 || mode === 25)
+      ? "Per-key picture displayed. Paint a color or import an image."
+      : "Per-key picture stored but an effect mode is displayed. Paint or import switches back to it.";
+  }
+}
+
+function renderKeyboard(snap) {
+  const container = document.getElementById("kbdRows");
+  container.innerHTML = "";
+  const validSet = new Set(snap.keys.map(k => k.index));
+  for (const idx of [...state.selected]) {
+    if (!validSet.has(idx)) state.selected.delete(idx);
+  }
+
+  const maxCol = snap.keys.reduce((m, k) => Math.max(m, k.col), 13);
+  const rows = [[], [], [], [], [], []];
+  for (const k of snap.keys) {
+    if (k.row < 6) rows[k.row].push(k);
+  }
+
+  for (let r = 0; r < 6; r++) {
+    const rowKeys = rows[r].slice().sort((a, b) => a.col - b.col);
+    if (rowKeys.length === 0) continue;
+
+    // Build visual sequence (insert physical Fn placeholder on 60% bottom row where Hall matrix omits Fn)
+    const items = [];
+    for (let i = 0; i < rowKeys.length; i++) {
+      const k = rowKeys[i];
+      items.push({ kind: "key", k });
+      if (
+        r === 5 &&
+        maxCol <= 13 &&
+        k.name === "RAlt" &&
+        rowKeys[i + 1] &&
+        rowKeys[i + 1].col === k.col + 2 &&
+        !rowKeys.some(x => x.name === "Fn")
+      ) {
+        items.push({ kind: "fn_placeholder" });
+      }
+    }
+
+    const rowDiv = document.createElement("div");
+    rowDiv.className = "kbd-row";
+    for (const item of items) {
+      if (item.kind === "fn_placeholder") {
+        const spacer = document.createElement("div");
+        spacer.className = "keycap muted-cap";
+        spacer.style.flex = "1.25 0 0";
+        spacer.title = "Fn layer key (non-analog hardware key)";
+        const fnHex = state.keyColors.get(71);
+        spacer.innerHTML = `${fnHex ? `<div class="key-rgb" style="background:${fnHex}"></div>` : ""}<div class="key-top"><span class="key-legend">Fn</span></div><div class="key-sub"><span>layer</span></div>`;
+        rowDiv.appendChild(spacer);
+        continue;
+      }
+
+      const k = item.k;
+      const units = keyFlexUnits(k.name, r, rowKeys, maxCol);
+      const cap = document.createElement("div");
+      cap.className = "keycap" + (state.selected.has(k.index) ? " selected" : "");
+      cap.style.flex = `${units} 0 0`;
+      cap.title =
+        `${k.name} (slot #${k.index})\n` +
+        `actuation ${k.actuation_mm.toFixed(2)}mm / release ${k.release_mm.toFixed(2)}mm\n` +
+        (k.rapid_trigger
+          ? `RT press ${k.rt_press_mm.toFixed(2)}mm / lift ${k.rt_lift_mm.toFixed(2)}mm`
+          : "Rapid Trigger off") +
+        `\nbottom deadzone ${k.bottom_deadzone_mm.toFixed(2)}mm`;
+      const prioSet = new Set((snap.priority_keys || []));
+      const rgbHex = state.keyColors.get(k.index);
+      const rgbActive = currentLedMode(snap) === 13 || currentLedMode(snap) === 25;
+      const actPct = Math.max(0, Math.min(100, (k.actuation_mm / ACT_FULL_MM) * 100));
+      const dots =
+        (prioSet.has(k.index) ? `<span class="key-dot dot-prio" title="Priority Scan Key (max 5)"></span>` : "") +
+        (k.rapid_trigger ? `<span class="key-dot dot-rt" title="Rapid Trigger On"></span>` : "") +
+        (k.snaptap_partner != null ? `<span class="key-dot dot-st" title="SnapTap Linked"></span>` : "");
+
+      cap.innerHTML = `
+        ${rgbHex ? `<div class="key-rgb${rgbActive ? "" : " inactive"}" style="background:${rgbHex}"></div>` : ""}
+        <div class="key-top">
+          <span class="key-legend">${shortLegend(k.name)}</span>
+          <span style="display:flex;gap:3px;">${dots}</span>
+        </div>
+        <div class="key-sub">
+          <span>${k.actuation_mm.toFixed(2)}&#8595; ${k.release_mm.toFixed(2)}&#8593;</span>
+          <span>${k.rapid_trigger ? `RT ${k.rt_press_mm.toFixed(2)}/${k.rt_lift_mm.toFixed(2)}` : ""}</span>
+        </div>
+        <div class="key-depth-fill" id="bar-${k.index}" data-act="${k.actuation_mm}"></div>
+        <div class="key-act-tick" style="left:${actPct.toFixed(1)}%" title="Actuation point ${k.actuation_mm.toFixed(2)} mm"></div>
+      `;
+
+      cap.addEventListener("click", () => {
+        if (state.pickGamepadControl) {
+          const control = state.pickGamepadControl;
+          // One key per control and one control per key: drop both old sides.
+          GP.bindings = GP.bindings.filter(
+            (b) => b.key !== k.index && b.control !== control,
+          );
+          GP.bindings.push({ key: k.index, control });
+          state.pickGamepadControl = null;
+          renderGamepad();
+          toast(`Bound ${k.name} to ${control}`);
+          return;
+        }
+        if (state.pickPriority) {
+          const cur = [...(state.snap.priority_keys || [])];
+          if (cur.includes(k.index)) {
+            savePriorityKeyList(cur.filter(x => x !== k.index));
+          } else if (cur.length >= 5) {
+            toast("Maximum 5 priority keys allowed (keeps non-priority keys fast)", true);
+          } else {
+            savePriorityKeyList([...cur, k.index]);
+          }
+          return;
+        }
+        // Selection is always additive: a click adds the key to the working set,
+        // a second click on the same key removes it. Double-click isolates.
+        const now = performance.now();
+        const doubleClick =
+          state.lastClick &&
+          state.lastClick.idx === k.index &&
+          now - state.lastClick.at < 400;
+        state.lastClick = { idx: k.index, at: now };
+        if (doubleClick) {
+          state.selected.clear();
+          state.selected.add(k.index);
+        } else if (state.selected.has(k.index)) {
+          state.selected.delete(k.index);
+        } else {
+          state.selected.add(k.index);
+        }
+        renderKeyboard(state.snap);
+        syncInspector();
+      });
+
+      rowDiv.appendChild(cap);
+    }
+    container.appendChild(rowDiv);
+  }
+}
+
+// ── Calibration matrix ──────────────────────────────────────────────────────
+// Same physical layout as the editor keyboard, but each cap is a travel gauge:
+// fill = peak depth reached since the sweep started, so a released key keeps
+// showing what it achieved instead of dropping back to zero.
+// Full travel is device-dependent (3.4 mm on the FUN60 Pro's Glare switches,
+// 4.0 mm elsewhere); renderStatus() replaces these from /api/status.
+var CAL_FULL_RAW = 400;   // full travel, in 0.01 mm units
+var ACT_FULL_MM = 3.8;    // scale for the actuation tick on each keycap
+const CAL_DONE_RAW = 300;   // mirrors CAL_DONE_DEPTH_RAW in board.rs
+
+function buildMatrixRows(snap) {
+  const maxCol = snap.keys.reduce((m, k) => Math.max(m, k.col), 13);
+  const rows = [[], [], [], [], [], []];
+  for (const k of snap.keys) {
+    if (k.row < 6) rows[k.row].push(k);
+  }
+  const out = [];
+  for (let r = 0; r < 6; r++) {
+    const rowKeys = rows[r].slice().sort((a, b) => a.col - b.col);
+    if (rowKeys.length === 0) continue;
+    const items = [];
+    for (let i = 0; i < rowKeys.length; i++) {
+      const k = rowKeys[i];
+      items.push({ kind: "key", k });
+      // 60% bottom row has a physical Fn key that the Hall matrix omits.
+      if (
+        r === 5 &&
+        maxCol <= 13 &&
+        k.name === "RAlt" &&
+        rowKeys[i + 1] &&
+        rowKeys[i + 1].col === k.col + 2 &&
+        !rowKeys.some(x => x.name === "Fn")
+      ) {
+        items.push({ kind: "fn_placeholder" });
+      }
+    }
+    out.push({ row: r, rowKeys, items });
+  }
+  return out;
+}
+
+function renderCalMatrix(snap) {
+  const container = document.getElementById("calRows");
+  if (!container || !snap) return;
+  const maxCol = snap.keys.reduce((m, k) => Math.max(m, k.col), 13);
+  container.innerHTML = "";
+  for (const { row, rowKeys, items } of buildMatrixRows(snap)) {
+    const rowDiv = document.createElement("div");
+    rowDiv.className = "kbd-row";
+    for (const item of items) {
+      if (item.kind === "fn_placeholder") {
+        const spacer = document.createElement("div");
+        spacer.className = "cal-cap";
+        spacer.style.flex = "1.25 0 0";
+        spacer.style.opacity = "0.4";
+        spacer.title = "Fn layer key (non-analog)";
+        spacer.innerHTML = `<span class="cal-cap-label">Fn</span>`;
+        rowDiv.appendChild(spacer);
+        continue;
+      }
+      const k = item.k;
+      const el = document.createElement("div");
+      el.className = "cal-cap";
+      el.dataset.idx = String(k.index);
+      el.style.flex = `${keyFlexUnits(k.name, row, rowKeys, maxCol)} 0 0`;
+      el.title = `${k.name} — press to the bottom`;
+      el.innerHTML =
+        `<div class="cal-cap-fill"></div>` +
+        `<div class="cal-cap-threshold"></div>` +
+        `<span class="cal-cap-value">0.00</span>` +
+        `<span class="cal-cap-label">${shortLegend(k.name)}</span>`;
+      rowDiv.appendChild(el);
+    }
+    container.appendChild(rowDiv);
+  }
+  applyCalValues(state.calPeaks);
+  if (!state.calRunning && state.calPeaks.size === 0) {
+    document.getElementById("calCount").textContent = `0 / ${snap.keys.length} keys`;
+  }
+}
+
+function applyCalValues(peaks) {
+  for (const el of document.querySelectorAll("#calRows .cal-cap[data-idx]")) {
+    const idx = Number(el.dataset.idx);
+    const v = peaks.get(idx) || 0;
+    const pct = Math.max(0, Math.min(100, (v / CAL_FULL_RAW) * 100));
+    el.querySelector(".cal-cap-fill").style.height = pct.toFixed(1) + "%";
+    el.querySelector(".cal-cap-value").textContent = (v / 100).toFixed(2);
+    el.classList.toggle("done", v >= CAL_DONE_RAW);
+  }
+}
+
+function updateCalMatrix(p) {
+  // Peaks only grow during one sweep, so merge with what we already show.
+  // Replacing the map each poll made a single stale page read look like values
+  // jumping to completely different keys.
+  const peaks = new Map(state.calRunning ? state.calPeaks : []);
+  for (const k of p.raw_counts || []) {
+    peaks.set(k.index, Math.max(peaks.get(k.index) || 0, k.value));
+  }
+  state.calPeaks = peaks;
+  applyCalValues(peaks);
+  const total = p.total || 0;
+  const pct = total ? Math.round((p.calibrated / total) * 100) : 0;
+  document.getElementById("calCount").textContent = `${p.calibrated} / ${total} keys`;
+  document.getElementById("calFill").style.width = pct + "%";
+}
+
+function setCalStep(step, mode) {
+  const el = document.getElementById(step);
+  if (!el) return;
+  el.classList.toggle("active", mode === "active");
+  el.classList.toggle("done", mode === "done");
+}
+
+function setCalPill(text) {
+  document.getElementById("calStatePill").textContent = text;
+}
+
+function syncInspector() {  const title = document.getElementById("editorTitle");
+  const sub = document.getElementById("editorSub");
+  const applyBtn = document.getElementById("applyKeyBtn");
+  const presetBtn = document.getElementById("presetRtBtn");
+  const presetStdBtn = document.getElementById("presetStdBtn");
+
+  if (!state.snap || state.selected.size === 0) {
+    title.textContent = "No Key Selected";
+    sub.textContent = "Click any key on the keyboard above to edit its actuation, Rapid Trigger, and bottom deadzone.";
+    applyBtn.disabled = true;
+    presetBtn.disabled = true;
+    presetStdBtn.disabled = true;
+    state.modeEdited = false;
+    return;
+  }
+
+  const byIdx = new Map(state.snap.keys.map(k => [k.index, k]));
+  const chosen = [...state.selected].map(i => byIdx.get(i)).filter(Boolean);
+  title.textContent = chosen.length === 1
+    ? `Editing Key: ${chosen[0].name}`
+    : `Editing ${chosen.length} Keys: ${chosen.map(k => k.name).join(", ")}`;
+  const first = chosen[0];
+  sub.textContent = chosen.length === 1 && first
+    ? `Saved: act ${first.actuation_mm.toFixed(2)}mm | ${first.rapid_trigger ? `RT ${first.rt_press_mm.toFixed(2)}/${first.rt_lift_mm.toFixed(2)}mm` : "RT Off"} | bottom DZ ${first.bottom_deadzone_mm.toFixed(2)}mm | mode ${first.mode}`
+    : "Editing multiple keys: unchanged modes (like SnapTap on A/D) are preserved unless you change Key Mode.";
+  applyBtn.disabled = false;
+  presetBtn.disabled = false;
+  presetStdBtn.disabled = false;
+  state.modeEdited = false;
+
+  if (!first) return;
+  const setPair = (rangeId, numId, val) => {
+    const s = Number(val).toFixed(2);
+    document.getElementById(numId).value = s;
+    document.getElementById(rangeId).value = s;
+  };
+  setPair("kActRange", "kAct", first.actuation_mm);
+  setPair("kBdzRange", "kBdz", first.bottom_deadzone_mm);
+  setPair("kRtPressRange", "kRtPress", first.rt_press_mm);
+  setPair("kRtLiftRange", "kRtLift", first.rt_lift_mm);
+  setPair("kRelRange", "kRel", first.release_mm);
+  document.getElementById("kMode").value = first.mode;
+  document.getElementById("kRtChk").checked = !!first.rapid_trigger;
+}
+
+function renderSnapTap(snap) {
+  const selA = document.getElementById("stKeyA");
+  const selB = document.getElementById("stKeyB");
+  const prevA = selA.value;
+  const prevB = selB.value;
+  selA.innerHTML = "";
+  selB.innerHTML = "";
+  const byIdx = new Map(snap.keys.map(k => [k.index, k]));
+
+  for (const k of snap.keys) {
+    for (const [sel, defName, prev] of [[selA, "A", prevA], [selB, "D", prevB]]) {
+      const opt = document.createElement("option");
+      opt.value = String(k.index);
+      opt.textContent = k.name;
+      if (prev === String(k.index) || (!prev && k.name === defName)) opt.selected = true;
+      sel.appendChild(opt);
+    }
+  }
+
+  const list = document.getElementById("stActiveList");
+  const seen = new Set();
+  const pairs = [];
+  for (const k of snap.keys) {
+    // Only list a pair when both keys exist and point at each other; a
+    // half-written or zeroed bind table used to invent pairs.
+    if (k.snaptap_partner != null && byIdx.has(k.snaptap_partner) && !seen.has(k.index)) {
+      seen.add(k.index);
+      seen.add(k.snaptap_partner);
+      pairs.push({ a: k, b: byIdx.get(k.snaptap_partner) });
+    }
+  }
+  if (!pairs.length) {
+    list.innerHTML = `<span class="sub">No SnapTap pairs active. Click <b>One-Click Pair A &harr; D</b> or choose two keys on the left.</span>`;
+    return;
+  }
+  list.innerHTML = "";
+  for (const p of pairs) {
+    const row = document.createElement("div");
+    row.className = "pair-item";
+    row.innerHTML = `<span><b>${p.a.name}</b> &harr; <b>${p.b ? p.b.name : "?"}</b></span>`;
+    const rm = document.createElement("button");
+    rm.textContent = "Remove";
+    rm.onclick = async () => {
+      try {
+        await api("/api/snaptap", "POST", { action: "clear", a: p.a.index });
+        await refresh();
+        toast(`Removed pair ${p.a.name}`);
+      } catch (e) { toast(e.message, true); }
+    };
+    row.appendChild(rm);
+    list.appendChild(row);
+  }
+}
+
+async function refresh(opts = {}) {
+  if (state.refreshing) return;
+  state.refreshing = true;
+  try { renderStatus(await api("/api/status")); }
+  catch (e) { if (!opts.quiet) toast(e.message, true); }
+  finally { state.refreshing = false; }
+}
+
+// A magnetism commit makes the firmware's trigger tables unreliable to read for
+// ~2 s (the driver enforces that gate). Re-reading the whole status right after
+// a save therefore used to freeze the UI for seconds, so the reconcile read is
+// scheduled *after* the gate instead: the control the user just touched is
+// updated locally in the meantime.
+function queueRefresh(delayMs = 2400) {
+  clearTimeout(state.refreshTimer);
+  state.refreshTimer = setTimeout(() => {
+    state.refreshTimer = null;
+    refresh({ quiet: true });
+  }, delayMs);
+}
+
+// Apply a change to the cached snapshot and redraw from it, without any HID I/O.
+function patchSnap(mut) {
+  if (!state.snap) return;
+  mut(state.snap);
+  renderStatus(state.snap);
+}
+
+function setLiveDepth(enable) {
+  const ovBtn = document.getElementById("liveOverlayBtn");
+  const monBtn = document.getElementById("depthToggleBtn");
+  if (!enable) {
+    state.liveDepthOn = false;
+    clearTimeout(state.depthTimer);
+    state.depthTimer = null;
+    state.depthHold.clear();
+    ovBtn.textContent = "Live Press Bars: Off";
+    ovBtn.classList.remove("on");
+    monBtn.textContent = "Start Live Monitor";
+    for (const b of document.querySelectorAll(".key-depth-fill")) {
+      b.style.transform = "scaleX(0)";
+      b.classList.remove("hot");
+    }
+    return;
+  }
+  state.liveDepthOn = true;
+  ovBtn.textContent = "Live Press Bars: On";
+  ovBtn.classList.add("on");
+  monBtn.textContent = "Stop Live Monitor";
+  document.getElementById("depthList").innerHTML =
+    `<span class="sub">Listening... press any key on the keyboard.</span>`;
+  scheduleDepthPoll();
+}
+
+async function scheduleDepthPoll() {
+  if (!state.liveDepthOn) return;
+  if (state.mutating) {
+    state.depthTimer = setTimeout(scheduleDepthPoll, 150);
+    return;
+  }
+  try {
+    const d = await api("/api/depth?ms=75");
+    if (!state.liveDepthOn) return;
+    const samples = d.samples || [];
+    // The firmware only streams a key when its depth *changes*, so a held key
+    // disappears from a 75 ms window and its bar would snap back to zero. Keep
+    // the last value briefly, drop it immediately on a real release, and let it
+    // expire so a missed release cannot stick forever.
+    const now = performance.now();
+    const byIdx = new Map(samples.map(s => [s.index, s]));
+    for (const [idx, e] of state.depthHold) {
+      if (now - e.at > 900 || e.mm < 0.05) state.depthHold.delete(idx);
+    }
+    for (const s of samples) state.depthHold.set(s.index, { mm: s.depth_mm, at: now });
+    for (const b of document.querySelectorAll(".key-depth-fill")) {
+      const idx = Number(b.id.replace("bar-", ""));
+      const held = state.depthHold.get(idx);
+      const mm = held ? held.mm : 0;
+      const pct = Math.max(0, Math.min(100, (mm / 3.8) * 100));
+      b.style.transform = `scaleX(${pct / 100})`;
+      const act = Number(b.dataset.act || 0);
+      b.classList.toggle("hot", act > 0 && mm >= act);
+    }
+    if (samples.length) {
+      const list = document.getElementById("depthList");
+      list.innerHTML = "";
+      for (const s of samples.slice(0, 10)) {
+        const pct = Math.max(0, Math.min(100, (s.depth_mm / 3.8) * 100));
+        const row = document.createElement("div");
+        row.className = "depth-item";
+        row.innerHTML = `<span style="width:72px;font-weight:700;">${s.name}</span><div class="depth-track"><div class="depth-fill" style="width:${pct}%"></div></div><span class="mono" style="width:68px;text-align:right;">${s.depth_mm.toFixed(2)} mm</span>`;
+        list.appendChild(row);
+      }
+    }
+  } catch (_) {}
+  if (state.liveDepthOn) {
+    state.depthTimer = setTimeout(scheduleDepthPoll, 45);
+  }
+}
+
+// Toolbar buttons
+document.getElementById("refreshBtn").onclick = refresh;
+document.getElementById("reconnectBtn").onclick = async () => {
+  try { renderStatus(await api("/api/reconnect", "POST", {})); toast("Reconnected"); }
+  catch (e) { toast(e.message, true); }
+};
+async function savePriorityKeyList(keys) {
+  if (keys.length > 5) {
+    return toast("Maximum 5 priority keys allowed", true);
+  }
+  try {
+    const r = await api("/api/priority-scan", "POST", { preset: keys.length ? "custom" : "off", keys });
+    patchSnap(s => {
+      s.priority_mode = r.mode;
+      s.priority_keys = r.keys || [];
+      s.priority_cols = r.cols || [];
+    });
+    toast(r.mode === 0 ? "Priority Scan off" : `Priority Scan updated (${r.keys.length}/5 keys)`);
+    queueRefresh(600);
+  } catch (err) { toast(err.message, true); }
+}
+
+function setPriorityPicker(on) {
+  state.pickPriority = on;
+  if (state.snap) renderStatus(state.snap);
+}
+
+document.getElementById("pickPrioBtn").onclick = () => {
+  setPriorityPicker(!state.pickPriority);
+  toast(state.pickPriority ? "Priority picker on — click up to 5 keys, press Esc to finish" : "Priority picker off");
+};
+// ── Gamepad mapping ────────────────────────────────────────────────────────
+const GP_CONTROLS = [
+  ["x_pos", "Left Stick X+"],
+  ["x_neg", "Left Stick X-"],
+  ["y_pos", "Left Stick Y+"],
+  ["y_neg", "Left Stick Y-"],
+  ["left_trigger", "Left Trigger"],
+  ["right_trigger", "Right Trigger"],
+  ["button_a", "A Button"],
+  ["button_b", "B Button"],
+  ["button_x", "X Button"],
+  ["button_y", "Y Button"],
+];
+
+let GP = {
+  enabled: false,
+  deadzone_percent: 5,
+  curve_exponent: 1,
+  max_travel_mm: 3.4,
+  bindings: [
+    { key: 21, control: "x_pos" },
+    { key: 9, control: "x_neg" },
+    { key: 14, control: "y_pos" },
+    { key: 15, control: "y_neg" },
+  ],
+};
+
+function gpKeyName(idx) {
+  const k = (state.snap?.keys || []).find((x) => x.index === idx);
+  return k ? `${k.name} (#${idx})` : `#${idx}`;
+}
+
+function renderGamepad() {
+  document.getElementById("gpEnable").checked = !!GP.enabled;
+  document.getElementById("gpDeadzone").value = GP.deadzone_percent;
+  document.getElementById("gpDeadzoneRange").value = GP.deadzone_percent;
+  document.getElementById("gpCurve").value = GP.curve_exponent;
+  document.getElementById("gpCurveRange").value = GP.curve_exponent;
+  document.getElementById("gpMaxTravel").value = GP.max_travel_mm;
+  document.getElementById("gpMinTravel").value = GP.min_travel_mm ?? 0.3;
+
+  const host = document.getElementById("gpBindings");
+  const chip = (control, label) => {
+    const b = GP.bindings.find((x) => x.control === control);
+    const armed = state.pickGamepadControl === control;
+    return `<button class="chip${b ? " on" : ""}" data-gp-bind="${control}"
+      style="min-width:52px;min-height:44px;line-height:1.1;${armed ? "box-shadow:0 0 0 2px var(--warn);" : ""}"
+      title="${label}">${label}<br><span class="sub" style="font-size:9px;">${b ? gpKeyName(b.key) : "–"}</span></button>`;
+  };
+  host.innerHTML = `
+    <div style="display:grid;gap:12px;max-width:360px;">
+      <div style="display:flex;justify-content:space-between;">
+        ${chip("left_trigger", "LT")}${chip("right_trigger", "RT")}
+      </div>
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;">
+        <div style="display:grid;grid-template-columns:repeat(3,52px);grid-template-rows:repeat(3,44px);gap:4px;">
+          <span></span>${chip("y_pos", "Y+")}<span></span>
+          ${chip("x_neg", "X-")}<span></span>${chip("x_pos", "X+")}
+          <span></span>${chip("y_neg", "Y-")}<span></span>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(2,52px);gap:6px;">
+          ${chip("button_y", "Y")}${chip("button_b", "B")}
+          ${chip("button_x", "X")}${chip("button_a", "A")}
+        </div>
+      </div>
+    </div>
+    <div class="sub" style="margin-top:10px;">Click a control, then click a key on the keyboard above. A key drives only one control.</div>`;
+
+  host.querySelectorAll("[data-gp-bind]").forEach((el) => {
+    el.onclick = () => {
+      const control = el.dataset.gpBind;
+      state.pickGamepadControl = state.pickGamepadControl === control ? null : control;
+      document.getElementById("gpStatus").textContent = state.pickGamepadControl
+        ? `Click a key below for ${control}...`
+        : "";
+      renderGamepad();
+    };
+  });
+
+  renderGpKeyboard();
+}
+
+// Compact keyboard for the Gamepad tab: click a key to bind the armed control.
+function renderGpKeyboard() {
+  const host = document.getElementById("gpKbdRows");
+  const snap = state.snap;
+  if (!host || !snap) return;
+  host.innerHTML = "";
+  const rows = [[], [], [], [], [], []];
+  for (const k of snap.keys) {
+    if (k.row < 6) rows[k.row].push(k);
+  }
+  for (let r = 0; r < 6; r++) {
+    const rowKeys = rows[r].slice().sort((a, b) => a.col - b.col);
+    if (!rowKeys.length) continue;
+    const rowDiv = document.createElement("div");
+    rowDiv.className = "kbd-row";
+    for (const k of rowKeys) {
+      const bound = GP.bindings.find((x) => x.key === k.index);
+      const cap = document.createElement("div");
+      cap.className = "keycap" + (bound ? " selected" : "");
+      cap.style.flex = "1 0 0";
+      cap.title = `${k.name} (#${k.index})` + (bound ? ` → ${bound.control}` : "");
+      cap.innerHTML =
+        `<div class="key-top"><span class="key-legend">${shortLegend(k.name)}</span></div>` +
+        `<div class="key-sub"><span>${bound ? bound.control : ""}</span></div>`;
+      cap.onclick = () => {
+        if (!state.pickGamepadControl) {
+          toast("Click a control on the pad first", true);
+          return;
+        }
+        const control = state.pickGamepadControl;
+        GP.bindings = GP.bindings.filter(
+          (x) => x.key !== k.index && x.control !== control,
+        );
+        GP.bindings.push({ key: k.index, control });
+        state.pickGamepadControl = null;
+        renderGamepad();
+      };
+      rowDiv.appendChild(cap);
+    }
+    host.appendChild(rowDiv);
+  }
+}
+
+async function loadGamepad() {
+  try {
+    const r = await api("/api/gamepad");
+    GP = r.settings;
+    renderGamepad();
+    document.getElementById("gpStatus").textContent = r.running ? "running" : "stopped";
+  } catch (e) {
+    document.getElementById("gpStatus").textContent = "unavailable";
+  }
+}
+
+document.getElementById("gpApplyBtn").onclick = async () => {
+  const num = (id, def) => {
+    const v = parseFloat(document.getElementById(id).value);
+    return Number.isFinite(v) ? v : def;
+  };
+  GP.enabled = document.getElementById("gpEnable").checked;
+  GP.deadzone_percent = num("gpDeadzone", 5);
+  GP.curve_exponent = num("gpCurve", 1);
+  GP.max_travel_mm = num("gpMaxTravel", 3.4);
+  GP.min_travel_mm = num("gpMinTravel", 0.3);
+  try {
+    const r = await api("/api/gamepad", "POST", GP);
+    document.getElementById("gpStatus").textContent = r.running ? "running" : "stopped";
+  } catch (e) {
+    toast(e.message, true);
+  }
+};
+
+document.getElementById("prioPickSettingsBtn").onclick = () => {
+  // The keyboard lives on the Triggers tab. Arming the picker from Settings and
+  // then switching tabs left it silently active, so ordinary key clicks wrote
+  // Priority Scan instead of selecting the key. Jump to the keyboard instead.
+  activateTab("triggers");
+  history.replaceState(null, "", "#triggers");
+  setPriorityPicker(true);
+  toast("Priority picker on — click up to 5 keys on the keyboard, press Esc to finish");
+};
+document.getElementById("prioFromSelBtn").onclick = async () => {
+  const keys = [...state.selected];
+  if (!keys.length) return toast("Select 1-5 keys on the keyboard first", true);
+  if (keys.length > 5) return toast(`Select at most 5 keys (currently ${keys.length})`, true);
+  await savePriorityKeyList(keys);
+};
+
+document.getElementById("selAllBtn").onclick = () => {
+  if (!state.snap) return;
+  state.selected = new Set(state.snap.keys.map(k => k.index));
+  state.lastClick = null;
+  renderKeyboard(state.snap);
+  syncInspector();
+};
+document.getElementById("quickWasdBtn").onclick = () => {
+  if (!state.snap) return;
+  state.selected.clear();
+  for (const k of state.snap.keys) {
+    if (["W", "A", "S", "D"].includes(k.name)) state.selected.add(k.index);
+  }
+  state.lastClick = null;
+  renderKeyboard(state.snap);
+  syncInspector();
+};
+document.getElementById("clearSelBtn").onclick = () => {
+  state.selected.clear();
+  state.lastClick = null;
+  if (state.snap) renderKeyboard(state.snap);
+  syncInspector();
+};
+document.getElementById("liveOverlayBtn").onclick = () => setLiveDepth(!state.liveDepthOn);
+document.getElementById("depthToggleBtn").onclick = () => setLiveDepth(!state.liveDepthOn);
+document.getElementById("kMode").onchange = () => { state.modeEdited = true; };
+
+// Header selectors
+document.getElementById("profileSel").onchange = async (e) => {
+  try {
+    const profile = Number(e.target.value);
+    await api("/api/profile", "POST", { profile });
+    patchSnap(s => { s.profile = profile; });
+    toast("Switched profile");
+  } catch (err) { toast(err.message, true); }
+};
+document.getElementById("rateSel").onchange = async (e) => {
+  try {
+    const hz = Number(e.target.value);
+    await api("/api/rate", "POST", { hz });
+    patchSnap(s => { s.polling_hz = hz; });
+    toast(`Polling rate set to ${hz} Hz`);
+  } catch (err) { toast(err.message, true); }
+};
+
+// Key editor actions
+document.getElementById("presetRtBtn").onclick = () => {
+  const fill = (r, n, v) => { document.getElementById(r).value = v; document.getElementById(n).value = v; };
+  fill("kActRange", "kAct", "0.25");
+  fill("kBdzRange", "kBdz", "0.10");
+  fill("kRtPressRange", "kRtPress", "0.15");
+  fill("kRtLiftRange", "kRtLift", "0.20");
+  setPair("kRelRange", "kRel", 0.20);
+  document.getElementById("kRtChk").checked = true;
+  state.bdzEdited = true;
+};
+document.getElementById("presetStdBtn").onclick = () => {
+  const fill = (r, n, v) => { document.getElementById(r).value = v; document.getElementById(n).value = v; };
+  fill("kActRange", "kAct", "2.00");
+  fill("kBdzRange", "kBdz", "0.20");
+  fill("kRtPressRange", "kRtPress", "0.30");
+  fill("kRtLiftRange", "kRtLift", "0.30");
+  setPair("kRelRange", "kRel", 1.80);
+  document.getElementById("kRtChk").checked = false;
+  state.bdzEdited = true;
+};
+document.getElementById("applyKeyBtn").onclick = async () => {
+  const keys = [...state.selected];
+  if (!keys.length || state.mutating) return;
+  const num = (id) => Number(document.getElementById(id).value);
+  const byIdx = new Map(state.snap.keys.map(k => [k.index, k]));
+  const first = byIdx.get(keys[0]);
+
+  // Build the payload first: supplying the mode byte lets the server skip a
+  // full 13-page trigger read (and the 2 s post-commit gate behind it). It is
+  // only safe to send when the user picked it or every key already shares it.
+  const payload = {
+    keys,
+    actuation_mm: num("kAct"),
+    release_mm: num("kRel"),
+    rt_press_mm: num("kRtPress"),
+    rt_lift_mm: num("kRtLift"),
+    rt: document.getElementById("kRtChk").checked,
+  };
+  const modeOptions = [...document.getElementById("kMode").options].map(o => o.value);
+  if (state.modeEdited) {
+    payload.mode = document.getElementById("kMode").value;
+  } else if (
+    first &&
+    modeOptions.includes(first.mode) &&
+    keys.every(i => (byIdx.get(i) || {}).mode === first.mode)
+  ) {
+    payload.mode = first.mode;
+  }
+  if (state.bdzEdited) payload.bottom_deadzone_mm = num("kBdz");
+
+  // Snapshot the old rows so a failed write can be rolled back.
+  const prev = keys.map(i => {
+    const k = byIdx.get(i);
+    return k
+      ? { k, act: k.actuation_mm, rel: k.release_mm, rtp: k.rt_press_mm,
+          rtl: k.rt_lift_mm, bdz: k.bottom_deadzone_mm, rt: k.rapid_trigger, mode: k.mode }
+      : null;
+  });
+
+  // Optimistic apply *before* the HID write: the batch itself costs ~0.4 s of
+  // firmware settle time, and there is no reason to make the user stare at the
+  // old numbers while it lands.
+  patchSnap(snap => {
+    for (const k of snap.keys) {
+      if (!keys.includes(k.index)) continue;
+      k.actuation_mm = payload.actuation_mm;
+      k.release_mm = payload.release_mm;
+      k.rt_press_mm = payload.rt_press_mm;
+      k.rt_lift_mm = payload.rt_lift_mm;
+      k.rapid_trigger = payload.rt;
+      if (payload.mode !== undefined) k.mode = payload.mode;
+      if (payload.bottom_deadzone_mm !== undefined) k.bottom_deadzone_mm = payload.bottom_deadzone_mm;
+    }
+  });
+  state.modeEdited = false;
+  state.bdzEdited = false;
+
+  state.mutating = true;
+  const btn = document.getElementById("applyKeyBtn");
+  const label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "Saving…";
+  try {
+    await api("/api/key", "POST", payload);
+    toast(`Saved ${keys.length} key(s)`);
+    queueRefresh();
+  } catch (err) {
+    patchSnap(() => {
+      for (const p of prev) {
+        if (!p) continue;
+        p.k.actuation_mm = p.act;
+        p.k.release_mm = p.rel;
+        p.k.rt_press_mm = p.rtp;
+        p.k.rt_lift_mm = p.rtl;
+        p.k.bottom_deadzone_mm = p.bdz;
+        p.k.rapid_trigger = p.rt;
+        p.k.mode = p.mode;
+      }
+    });
+    toast(err.message, true);
+  } finally {
+    state.mutating = false;
+    btn.disabled = false;
+    btn.textContent = label;
+  }
+};
+
+// SnapTap
+document.getElementById("stPairBtn").onclick = async () => {
+  try {
+    const a = Number(document.getElementById("stKeyA").value);
+    const b = Number(document.getElementById("stKeyB").value);
+    await api("/api/snaptap", "POST", { action: "pair", a, b });
+    patchSnap(s => {
+      for (const k of s.keys) {
+        if (k.index === a) k.snaptap_partner = b;
+        else if (k.index === b) k.snaptap_partner = a;
+      }
+    });
+    toast("SnapTap pair saved");
+    queueRefresh();
+  } catch (err) { toast(err.message, true); }
+};
+document.getElementById("stQuickAdBtn").onclick = async () => {
+  if (!state.snap) return;
+  const ka = state.snap.keys.find(k => k.name === "A");
+  const kd = state.snap.keys.find(k => k.name === "D");
+  if (!ka || !kd) return toast("Keys A and D not found in layout", true);
+  try {
+    await api("/api/snaptap", "POST", { action: "pair", a: ka.index, b: kd.index });
+    patchSnap(s => {
+      for (const k of s.keys) {
+        if (k.index === ka.index) k.snaptap_partner = kd.index;
+        else if (k.index === kd.index) k.snaptap_partner = ka.index;
+      }
+    });
+    toast("Paired A <-> D");
+    queueRefresh();
+  } catch (err) { toast(err.message, true); }
+};
+document.getElementById("stClearBtn").onclick = async () => {
+  try {
+    const a = Number(document.getElementById("stKeyA").value);
+    await api("/api/snaptap", "POST", { action: "clear", a });
+    patchSnap(s => {
+      for (const k of s.keys) {
+        if (k.index === a || k.snaptap_partner === a) k.snaptap_partner = null;
+      }
+    });
+    toast("Cleared SnapTap pair");
+    queueRefresh();
+  } catch (err) { toast(err.message, true); }
+};
+
+// Settings & Calibration
+document.getElementById("turboSel").onchange = async (e) => {
+  try {
+    const mode = Number(e.target.value);
+    await api("/api/turbo", "POST", { mode });
+    patchSnap(s => { s.turbo_mode = mode; });
+    toast("Turbo mode saved to flash NVS");
+  } catch (err) { toast(err.message, true); }
+};
+document.getElementById("applyLedBtn").onclick = async () => {
+  state.mutating = true;
+  try {
+    const mode = Number(document.getElementById("ledModeSel").value);
+    const brightness = Number(document.getElementById("ledBrtSel").value);
+    const speed = Number(document.getElementById("ledSpeedSel").value);
+    const rainbow = document.getElementById("ledRainbowChk").checked;
+    const hex = document.getElementById("ledColorInp").value;
+    const r = await api("/api/led", "POST", { mode, brightness, speed, rainbow, hex_color: hex });
+    state.perkeyOverride = false;
+    patchSnap(s => {
+      if (r.turbo_disabled) s.turbo_mode = 0;
+      if (!s.led) return;
+      s.led.mode = mode;
+      s.led.brightness = brightness;
+      s.led.speed = speed;
+      s.led.rainbow = rainbow;
+      const n = parseInt(hex.replace("#", ""), 16) || 0;
+      s.led.r = (n >> 16) & 0xFF;
+      s.led.g = (n >> 8) & 0xFF;
+      s.led.b = n & 0xFF;
+    });
+    if (r.turbo_disabled) document.getElementById("turboSel").value = "0";
+    toast(r.turbo_disabled ? "RGB applied (Turbo turned off so the LEDs show it)" : "RGB lighting updated");
+  } catch (err) { toast(err.message, true); }
+  finally { state.mutating = false; }
+};
+
+// One color concept across both RGB sections: picking a color anywhere updates
+// the other picker, so Settings and Key Triggers never disagree.
+document.getElementById("ledColorInp").addEventListener("input", (e) => {
+  const paint = document.getElementById("paintColor");
+  if (paint) paint.value = e.target.value;
+});
+document.getElementById("paintColor").addEventListener("input", (e) => {
+  const led = document.getElementById("ledColorInp");
+  if (led) led.value = e.target.value;
+});
+
+// ── Per-key RGB (userpic slot 0, LED mode 13) ──────────────────────────────
+function rgbToHex(r, g, b) {
+  return "#" + [r, g, b].map(n => n.toString(16).padStart(2, "0")).join("");
+}
+
+async function loadKeyColors() {
+  try {
+    const r = await api("/api/rgb");
+    state.keyColors = new Map();
+    (r.colors || []).forEach((hex, idx) => {
+      if (hex && hex !== "#000000") state.keyColors.set(idx, hex);
+    });
+    syncRgbInputs();
+    syncRgbDisplay();
+    if (state.snap) renderKeyboard(state.snap);
+  } catch (_) { /* per-key RGB is optional; leave the map empty */ }
+}
+
+// Keep the standalone Fn swatch in step with the stored picture.
+function syncRgbInputs() {
+  const fn = document.getElementById("fnColorInp");
+  if (fn) fn.value = state.keyColors.get(71) || "#000000";
+}
+
+async function applyRgb(colors, label) {
+  if (!colors.length) return true;
+  state.mutating = true;
+  try {
+    const brightness = Number(document.getElementById("ledBrtSel").value);
+    const speed = Number(document.getElementById("ledSpeedSel").value);
+    const r = await api("/api/rgb", "POST", { colors, brightness, speed });
+    for (const c of colors) {
+      if (c.hex === "#000000") state.keyColors.delete(c.key);
+      else state.keyColors.set(c.key, c.hex);
+    }
+    if (r.turbo_disabled) {
+      patchSnap(s => { s.turbo_mode = 0; });
+      const turboSel = document.getElementById("turboSel");
+      if (turboSel) turboSel.value = "0";
+    }
+    syncRgbInputs();
+    state.perkeyOverride = true;
+    syncRgbDisplay();
+    if (state.snap) renderKeyboard(state.snap);
+    toast(label + (r.turbo_disabled ? " (Turbo turned off so the LEDs show it)" : ""));
+    return true;
+  } catch (err) {
+    toast(err.message, true);
+    return false;
+  } finally { state.mutating = false; }
+}
+
+// Drop an unapplied image preview and put the displayed colors back.
+function cancelRgbPreview() {
+  if (!state.pendingRgb) return;
+  if (state.keyColorsBeforePreview) state.keyColors = state.keyColorsBeforePreview;
+  state.pendingRgb = null;
+  state.keyColorsBeforePreview = null;
+  const bar = document.getElementById("rgbPreviewBar");
+  if (bar) bar.style.display = "none";
+  if (state.snap) renderKeyboard(state.snap);
+}
+
+document.getElementById("paintSelBtn").onclick = () => {
+  const keys = [...state.selected];
+  if (!keys.length) return toast("Select keys on the keyboard first", true);
+  cancelRgbPreview();
+  const hex = document.getElementById("paintColor").value;
+  applyRgb(keys.map(key => ({ key, hex })), `Painted ${keys.length} key${keys.length > 1 ? "s" : ""}`);
+};
+
+document.getElementById("clearRgbBtn").onclick = () => {
+  cancelRgbPreview();
+  const keys = state.snap ? state.snap.keys.map(k => k.index) : [];
+  applyRgb(keys.map(key => ({ key, hex: "#000000" })), "Cleared per-key RGB");
+};
+
+document.getElementById("fnColorInp").onchange = (e) => {
+  cancelRgbPreview();
+  applyRgb([{ key: 71, hex: e.target.value }], "Fn LED color set");
+};
+
+document.getElementById("importImgBtn").onclick = () => document.getElementById("imgFile").click();
+
+document.getElementById("imgFile").onchange = (e) => {
+  const file = e.target.files[0];
+  e.target.value = "";
+  if (!file || !state.snap) return;
+  const url = URL.createObjectURL(file);
+  const img = new Image();
+  img.onload = () => {
+    const canvas = document.createElement("canvas");
+    canvas.width = img.naturalWidth;
+    canvas.height = img.naturalHeight;
+    const g = canvas.getContext("2d", { willReadFrequently: true });
+    g.drawImage(img, 0, 0);
+    URL.revokeObjectURL(url);
+    state.imgCanvas = canvas;
+    previewImageMapping();
+  };
+  img.onerror = () => { URL.revokeObjectURL(url); toast("Could not read that image", true); };
+  img.src = url;
+};
+
+// Re-map the last imported image with the current crop/gain/contrast settings.
+// This only updates the on-screen preview; Apply Image does the slow write.
+function previewImageMapping() {
+  const canvas = state.imgCanvas;
+  if (!canvas || !state.snap) return;
+  const g = canvas.getContext("2d", { willReadFrequently: true });
+    // Optional trim of transparent/near-black borders: a centred logo on a
+    // black canvas would otherwise only light the middle keys.
+    let sx = 0, sy = 0, sw = canvas.width, sh = canvas.height;
+    if (document.getElementById("imgCropChk").checked) {
+      const px = g.getImageData(0, 0, canvas.width, canvas.height).data;
+      let minX = canvas.width, minY = canvas.height, maxX = -1, maxY = -1;
+      for (let y = 0; y < canvas.height; y++) {
+        for (let x = 0; x < canvas.width; x++) {
+          const o = (y * canvas.width + x) * 4;
+          if (px[o + 3] < 16) continue;
+          if (px[o] + px[o + 1] + px[o + 2] < 24) continue;
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+      if (maxX >= minX && maxY >= minY) {
+        sx = minX; sy = minY; sw = maxX - minX + 1; sh = maxY - minY + 1;
+      }
+    }
+    const keys = state.snap.keys;
+    const minCol = Math.min(...keys.map(k => k.col));
+    const maxCol = Math.max(...keys.map(k => k.col));
+    const minRow = Math.min(...keys.map(k => k.row));
+    const maxRow = Math.max(...keys.map(k => k.row));
+    const nCols = maxCol - minCol + 1;
+    const nRows = maxRow - minRow + 1;
+    const colors = [];
+    // Cover every matrix position, not just analog keys: the right Fn and
+    // other non-analog keys have LEDs in the same column-major layout.
+    for (let idx = 0; idx < 84; idx++) {
+      const col = Math.floor(idx / 6);
+      const row = idx % 6;
+      // Stretch the picture over the key matrix; each cell samples its centre.
+      const u = Math.min(1, Math.max(0, (col - minCol + 0.5) / nCols));
+      const v = Math.min(1, Math.max(0, (row - minRow + 0.5) / nRows));
+      const x = Math.min(sx + sw - 1, sx + Math.floor(u * sw));
+      const y = Math.min(sy + sh - 1, sy + Math.floor(v * sh));
+      const [r, gg, b, a] = g.getImageData(x, y, 1, 1).data;
+      // Transparent pixels keep whatever color the key already had instead of
+      // painting it black; partial alpha is composited over black.
+      if (a < 16) continue;
+      const gain = Number(document.getElementById("imgGainSel").value) || 1;
+      const contrast = Number(document.getElementById("imgContrast").value) || 1;
+      const saturation = Number(document.getElementById("imgSat").value);
+      const gamma = Number(document.getElementById("imgGamma").value) || 1;
+      const clamp8 = (c) => Math.max(0, Math.min(255, Math.round(c)));
+      let cr = (r * a) / 255, cg = (gg * a) / 255, cb = (b * a) / 255;
+      // gain -> contrast (around mid-grey) -> saturation -> gamma
+      cr = ((cr - 128) * contrast + 128) * gain;
+      cg = ((cg - 128) * contrast + 128) * gain;
+      cb = ((cb - 128) * contrast + 128) * gain;
+      if (!Number.isNaN(saturation)) {
+        const lum = 0.299 * cr + 0.587 * cg + 0.114 * cb;
+        cr = lum + (cr - lum) * saturation;
+        cg = lum + (cg - lum) * saturation;
+        cb = lum + (cb - lum) * saturation;
+      }
+      const gam = (c) => 255 * Math.pow(clamp8(c) / 255, gamma);
+      colors.push({ key: idx, hex: rgbToHex(clamp8(gam(cr)), clamp8(gam(cg)), clamp8(gam(cb))) });
+    }
+    // Preview on the on-screen keyboard first; Apply Image sends it.
+    if (!state.pendingRgb) state.keyColorsBeforePreview = new Map(state.keyColors);
+    state.pendingRgb = colors;
+    for (const c of colors) {
+      if (c.hex === "#000000") state.keyColors.delete(c.key);
+      else state.keyColors.set(c.key, c.hex);
+    }
+  document.getElementById("rgbPreviewBar").style.display = "";
+  if (state.snap) renderKeyboard(state.snap);
+}
+
+// Number inputs fire "input" while typing; selects and checkboxes fire "change".
+for (const id of ["imgContrast", "imgSat", "imgGamma"]) {
+  document.getElementById(id).addEventListener("input", previewImageMapping);
+}
+for (const id of ["imgGainSel", "imgCropChk"]) {
+  document.getElementById(id).addEventListener("change", previewImageMapping);
+}
+
+document.getElementById("rgbApplyBtn").onclick = async () => {
+  const colors = state.pendingRgb;
+  if (!colors) return;
+  document.getElementById("rgbPreviewBar").style.display = "none";
+  const ok = await applyRgb(colors, "Image mapped to per-key RGB");
+  if (!ok && state.keyColorsBeforePreview) {
+    state.keyColors = state.keyColorsBeforePreview;
+    if (state.snap) renderKeyboard(state.snap);
+  }
+  state.pendingRgb = null;
+  state.keyColorsBeforePreview = null;
+};
+
+document.getElementById("rgbCancelBtn").onclick = () => cancelRgbPreview();
+document.getElementById("rtFlavourSel").onchange = async (e) => {
+  try {
+    const mode = Number(e.target.value) || 0;
+    await api("/api/rt-flavour", "POST", { mode });
+    patchSnap(s => { s.rt_flavour = mode; });
+    toast("Rapid Trigger behavior saved to flash NVS");
+  } catch (err) { toast(err.message, true); }
+};
+document.getElementById("prioSel").onchange = async (e) => {
+  const preset = e.target.value;
+  try {
+    const payload = { preset };
+    if (preset === "custom") {
+      const keys = [...state.selected];
+      if (!keys.length) {
+        toast("Select 1-5 keys on the keyboard or use Pick on Keyboard", true);
+        await refresh();
+        return;
+      }
+      if (keys.length > 5) {
+        toast(`Select at most 5 keys (currently ${keys.length})`, true);
+        await refresh();
+        return;
+      }
+      payload.keys = keys;
+    }
+    const r = await api("/api/priority-scan", "POST", payload);
+    patchSnap(s => {
+      s.priority_mode = r.mode;
+      s.priority_keys = r.keys || [];
+      s.priority_cols = r.cols || [];
+    });
+    toast(r.mode === 0 ? "Priority Scan disabled" : `Priority Scan active (${(r.keys || []).length}/5 keys)`);
+    queueRefresh(600);
+  } catch (err) { toast(err.message, true); }
+};
+document.getElementById("saveOptsBtn").onclick = async () => {
+  state.mutating = true;
+  try {
+    const r = await api("/api/options", "POST", {
+      rt_stability: Number(document.getElementById("rtStabSel").value),
+      anti_mistouch: document.getElementById("antiMistouchChk").checked,
+      wasd_swap: document.getElementById("wasdSwapChk").checked,
+    });
+    patchSnap(s => {
+      s.options.rt_stability = r.rt_stability;
+      s.options.anti_mistouch = r.anti_mistouch;
+      s.options.wasd_swap = r.wasd_swap;
+    });
+    toast("Settings saved");
+  } catch (err) { toast(err.message, true); }
+  finally { state.mutating = false; }
+};
+document.getElementById("calRestBtn").onclick = async () => {
+  if (state.mutating) return;
+  state.mutating = true;
+  const btn = document.getElementById("calRestBtn");
+  btn.disabled = true;
+  setCalStep("calStepRest", "active");
+  setCalPill("Rest zero");
+  let left = 2;
+  const report = () => {
+    document.getElementById("calStatus").textContent =
+      left > 0 ? `Measuring rest position — hands off (${left} s)…` : "Finishing rest zero…";
+  };
+  report();
+  const tick = setInterval(() => { left -= 1; report(); }, 1000);
+  try {
+    await api("/api/calibrate/rest", "POST", {});
+    setCalStep("calStepRest", "done");
+    setCalPill("Rest zeroed");
+    document.getElementById("calStatus").textContent =
+      "Rest zero saved. Next: Start the bottom-out sweep and press every key.";
+    toast("Rest zero calibrated");
+  } catch (err) {
+    setCalStep("calStepRest", "");
+    document.getElementById("calStatus").textContent = "Error: " + err.message;
+    toast(err.message, true);
+  } finally {
+    clearInterval(tick);
+    state.mutating = false;
+    btn.disabled = false;
+  }
+};
+
+async function pollCalProgress() {
+  if (!state.calRunning || state.mutating) return;
+  try {
+    const p = await api("/api/calibrate/max/progress");
+    if (!state.calRunning) return;
+    updateCalMatrix(p);
+    const missing = p.missing || [];
+    const unstable = p.unstable_pages || [];
+    const retryNote = unstable.length ? ` (retrying pages ${unstable.join(", ")})` : "";
+    document.getElementById("calStatus").textContent = missing.length
+      ? `Remaining: ${missing.slice(0, 10).join(", ")}${missing.length > 10 ? ` +${missing.length - 10} more` : ""}${retryNote}`
+      : "Every key bottomed out — click Finish & Save.";
+  } catch (_) {}
+}
+
+document.getElementById("calMaxStartBtn").onclick = async () => {
+  if (state.calRunning || state.mutating) return;
+  const startBtn = document.getElementById("calMaxStartBtn");
+  const finishBtn = document.getElementById("calMaxFinishBtn");
+  startBtn.disabled = true;
+  try {
+    state.calPeaks = new Map();
+    applyCalValues(state.calPeaks);
+    document.getElementById("calFill").style.width = "0%";
+    await api("/api/calibrate/max/start", "POST", {});
+    state.calRunning = true;
+    finishBtn.disabled = false;
+    setCalStep("calStepMax", "active");
+    setCalPill("Sweeping");
+    document.getElementById("calStatus").textContent = "Press every key firmly to the bottom…";
+    clearInterval(state.calTimer);
+    state.calTimer = setInterval(pollCalProgress, 350);
+    pollCalProgress();
+  } catch (err) {
+    startBtn.disabled = false;
+    toast(err.message, true);
+  }
+};
+
+document.getElementById("calMaxFinishBtn").onclick = async () => {
+  clearInterval(state.calTimer);
+  state.calRunning = false;
+  state.mutating = true;
+  const finishBtn = document.getElementById("calMaxFinishBtn");
+  finishBtn.disabled = true;
+  try {
+    await api("/api/calibrate/max/finish", "POST", {});
+    document.getElementById("calMaxStartBtn").disabled = false;
+    setCalStep("calStepMax", "done");
+    setCalPill("Saved");
+    document.getElementById("calStatus").textContent = "Max travel saved. Per-key actuation is ready to tune.";
+    await refresh();
+    toast("Max calibration saved");
+  } catch (err) {
+    document.getElementById("calMaxStartBtn").disabled = false;
+    toast(err.message, true);
+  } finally {
+    state.mutating = false;
+  }
+};
+
+// ── Layers editor (keymatrix 0-3 + Fn table) ───────────────────────────────
+const LAYER_FN_INDEX = 71;   // right Fn LED/matrix position on this board
+
+function layerRequest() {
+  const v = document.getElementById("layerSel").value;
+  const profile = Number(document.getElementById("layerProfileSel").value);
+  if (v.startsWith("fn")) return { profile, layer: 0, fn_sys: Number(v.slice(2)) };
+  return { profile, layer: Number(v.slice(2)), fn_sys: null };
+}
+
+async function ensureHidUsages() {
+  if (state.hidUsages) return;
+  const r = await api("/api/hid-usages");
+  state.hidUsages = new Map((r.usages || []).map(u => [u.code, u.name]));
+  const sel = document.getElementById("layerUsage");
+  sel.innerHTML = "";
+  sel.add(new Option("0 · transparent / none", "0"));
+  for (const [code, name] of state.hidUsages) {
+    sel.add(new Option(`${code} · ${name}`, String(code)));
+  }
+}
+
+function updateUsageName() {
+  const code = Number(document.getElementById("layerUsage").value) || 0;
+  const name = state.hidUsages ? state.hidUsages.get(code) : null;
+  document.getElementById("layerUsageName").textContent = name || (code === 0 ? "transparent" : `usage ${code}`);
+}
+
+async function loadLayers() {
+  if (!state.snap) return;
+  const q = layerRequest();
+  const qs = `profile=${q.profile}&layer=${q.layer}` + (q.fn_sys !== null ? `&fn=${q.fn_sys}` : "");
+  document.getElementById("layerHint").textContent = "Reading layer…";
+  try {
+    const r = await api("/api/layers?" + qs);
+    state.layerData = r.keys || [];
+    state.layerKey = null;
+    document.getElementById("layerEditor").style.display = "none";
+    renderLayerKeyboard();
+    document.getElementById("layerHint").textContent =
+      `${state.layerData.length} positions read. Click a key to remap it.`;
+  } catch (err) {
+    document.getElementById("layerHint").textContent = "Read failed.";
+    toast(err.message, true);
+  }
+}
+
+function renderLayerKeyboard() {
+  const container = document.getElementById("layerRows");
+  const snap = state.snap;
+  const data = state.layerData;
+  if (!snap || !data) return;
+  const byIdx = new Map(data.map(e => [e.index, e]));
+  const maxCol = snap.keys.reduce((m, k) => Math.max(m, k.col), 13);
+  container.innerHTML = "";
+  for (const { row, rowKeys, items } of buildMatrixRows(snap)) {
+    const rowDiv = document.createElement("div");
+    rowDiv.className = "kbd-row";
+    for (const item of items) {
+      const isFn = item.kind === "fn_placeholder";
+      const idx = isFn ? LAYER_FN_INDEX : item.k.index;
+      const entry = byIdx.get(idx);
+      const cap = document.createElement("div");
+      cap.className = "keycap" + (state.layerKey === idx ? " selected" : "");
+      const units = isFn ? 1.25 : keyFlexUnits(item.k.name, row, rowKeys, maxCol);
+      cap.style.flex = `${units} 0 0`;
+      if (!entry || entry.kind === "empty") cap.style.opacity = "0.45";
+      if (entry && entry.kind === "fn") cap.style.borderColor = "var(--warn)";
+      const legend = isFn ? "Fn" : shortLegend(item.k.name);
+      const shown = !entry ? "?" : entry.kind === "empty" ? "·" : (entry.name || `#${entry.code}`);
+      cap.innerHTML =
+        `<div class="key-top"><span class="key-legend">${legend}</span></div>` +
+        `<div class="key-sub"><span>${shown}</span></div>`;
+      cap.onclick = () => selectLayerKey(idx);
+      rowDiv.appendChild(cap);
+    }
+    container.appendChild(rowDiv);
+  }
+}
+
+function selectLayerKey(idx) {
+  const entry = (state.layerData || []).find(e => e.index === idx);
+  if (!entry) return;
+  state.layerKey = idx;
+  document.getElementById("layerEditor").style.display = "";
+  document.getElementById("layerKeyTitle").textContent =
+    `${entry.name || "Position"} (position ${idx})`;
+  // The stored code may not be in the named list (custom/function usages), so
+  // add it rather than silently showing the first option.
+  const usageSel = document.getElementById("layerUsage");
+  const codeStr = String(entry.code || 0);
+  if (![...usageSel.options].some(o => o.value === codeStr)) {
+    usageSel.add(new Option(`${codeStr} · usage ${codeStr}`, codeStr));
+  }
+  usageSel.value = codeStr;
+  document.getElementById("layerRawInfo").textContent =
+    `Stored bytes: [${entry.raw.join(", ")}] · ${entry.kind}`;
+  updateUsageName();
+  renderLayerKeyboard();
+}
+
+document.getElementById("layerReloadBtn").onclick = () => loadLayers();
+document.getElementById("layerSel").onchange = () => loadLayers();
+document.getElementById("layerProfileSel").onchange = () => loadLayers();
+document.getElementById("layerCancelBtn").onclick = () => {
+  state.layerKey = null;
+  document.getElementById("layerEditor").style.display = "none";
+  renderLayerKeyboard();
+};
+document.getElementById("layerUsage").addEventListener("input", updateUsageName);
+document.getElementById("layerApplyBtn").onclick = async () => {
+  if (state.layerKey === null) return;
+  const q = layerRequest();
+  const usage = Number(document.getElementById("layerUsage").value) || 0;
+  const idx = state.layerKey;
+  try {
+    const r = await api("/api/layers", "POST", {
+      profile: q.profile, layer: q.layer, fn_sys: q.fn_sys, key: idx, usage,
+    });
+    state.layerData = state.layerData.map(e => e.index === idx ? r.key : e);
+    selectLayerKey(idx);
+    toast(`Position ${idx} set to ${r.key.name || "usage " + usage}`);
+  } catch (err) { toast(err.message, true); }
+};
+
+document.getElementById("layerBackupBtn").onclick = async () => {
+  const profile = Number(document.getElementById("layerProfileSel").value);
+  const views = ["km0", "km1", "km2", "km3", "fn0", "fn1"];
+  try {
+    const out = { profile, captured: new Date().toISOString(), layers: {} };
+    for (const v of views) {
+      const qs = v.startsWith("fn")
+        ? `profile=${profile}&layer=0&fn=${v.slice(2)}`
+        : `profile=${profile}&layer=${v.slice(2)}`;
+      const r = await api("/api/layers?" + qs);
+      out.layers[v] = (r.keys || []).map(e => e.raw);
+    }
+    const blob = new Blob([JSON.stringify(out, null, 2)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `fun60pro-profile${profile + 1}-layers.json`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+    toast("Backup downloaded");
+  } catch (err) { toast(err.message, true); }
+};
+
+// Diagnostics
+document.getElementById("benchBtn").onclick = async () => {
+  state.mutating = true;
+  document.getElementById("benchOut").textContent = "Measuring MCU scan loop for 1000ms...";
+  try {
+    const b = await api("/api/bench", "POST", { duration_ms: 1000 });
+    document.getElementById("benchOut").textContent =
+      `Scan Rate: ${b.freq_hz.toFixed(0)} Hz | Avg: ${b.avg_us.toFixed(2)} us | Min/Max: ${b.min_us.toFixed(2)} / ${b.max_us.toFixed(2)} us | Jitter: ${b.jitter_us.toFixed(2)} us (${b.samples} samples)`;
+  } catch (err) {
+    document.getElementById("benchOut").textContent = "Error: " + err.message;
+    toast(err.message, true);
+  } finally { state.mutating = false; }
+};
+
+// Factory reset: two-step confirm, then let the device reboot before refreshing.
+let resetArmed = false;
+let resetTimer = null;
+document.getElementById("factoryResetBtn").onclick = async (e) => {
+  const btn = e.target;
+  if (!resetArmed) {
+    resetArmed = true;
+    btn.textContent = "Click again to confirm";
+    btn.classList.add("on");
+    resetTimer = setTimeout(() => {
+      resetArmed = false;
+      btn.textContent = "Reset to Defaults";
+      btn.classList.remove("on");
+    }, 4000);
+    return;
+  }
+  clearTimeout(resetTimer);
+  resetArmed = false;
+  btn.disabled = true;
+  try {
+    await api("/api/reset", "POST", {});
+    toast("Keyboard reset to defaults");
+    await new Promise((r) => setTimeout(r, 1500));
+    refresh();
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Reset to Defaults";
+    btn.classList.remove("on");
+  }
+};
+
+// The gamepad card is authored with the other settings but lives on its own tab.
+document.getElementById("tab-gamepad").appendChild(document.getElementById("gamepadCard"));
+refresh().then(loadKeyColors);
+loadGamepad();
+</script>
+</body>
+</html>

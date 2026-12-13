@@ -9,6 +9,8 @@ pub enum Precision {
     /// 0.1mm resolution (legacy/low precision)
     #[default]
     Coarse,
+    /// 0.05mm resolution (rare; feature-list byte 1)
+    Half,
     /// 0.01mm resolution (standard precision)
     Medium,
     /// 0.005mm resolution (high precision)
@@ -19,11 +21,10 @@ impl Precision {
     /// Create from feature list precision byte
     ///
     /// The feature list response uses: 0 = 0.1mm, 1 = 0.05mm, 2 = 0.01mm
-    /// Note: 0.05mm maps to Medium since we don't have a separate variant
     pub fn from_feature_byte(byte: u8) -> Self {
         match byte {
-            2 => Self::Fine,   // 0.005mm - highest precision
-            1 => Self::Medium, // 0.01mm (0.05mm in feature list)
+            2 => Self::Medium, // 0.01mm
+            1 => Self::Half,   // 0.05mm
             _ => Self::Coarse, // 0.1mm - default/legacy
         }
     }
@@ -51,6 +52,7 @@ impl Precision {
         match self {
             Self::Fine => 200.0,   // 0.005mm steps
             Self::Medium => 100.0, // 0.01mm steps
+            Self::Half => 20.0,    // 0.05mm steps
             Self::Coarse => 10.0,  // 0.1mm steps
         }
     }
@@ -60,6 +62,7 @@ impl Precision {
         match self {
             Self::Fine => "0.005mm",
             Self::Medium => "0.01mm",
+            Self::Half => "0.05mm",
             Self::Coarse => "0.1mm",
         }
     }
@@ -82,6 +85,7 @@ impl Precision {
     pub const fn decimals(&self) -> u32 {
         match self {
             Self::Coarse => 1, // 0.1mm
+            Self::Half => 2,   // 0.05mm
             Self::Medium => 2, // 0.01mm
             Self::Fine => 3,   // 0.005mm
         }
@@ -93,6 +97,7 @@ impl Precision {
         raw as u32
             * match self {
                 Self::Coarse => 100,
+                Self::Half => 50,
                 Self::Medium => 10,
                 Self::Fine => 5,
             }
@@ -214,7 +219,10 @@ pub struct KeyboardOptions {
     pub fn_layer: u8,
     /// Anti-mistouch enabled
     pub anti_mistouch: bool,
-    /// Rapid Trigger stability level (0=off, 1-5), [`RT_STABILITY_STEP_MS`] per level
+    /// Rapid Trigger stability level (0=minimum hysteresis / off, 1-5), [`RT_STABILITY_STEP_MS`] per level.
+    ///
+    /// Note: on FUN60 Pro `v309`, firmware maps levels `0..4` to direction-reversal travel
+    /// hysteresis in `0.01 mm` units (`4` counts = `0.04 mm` patched at level `0`, `15..30` at `1..4`).
     pub rt_stability: u8,
     /// WASD/arrow swap (the Fn+W toggle)
     pub wasd_swap: bool,
@@ -375,6 +383,7 @@ impl SleepTimeSettings {
 
         let mut total_secs: u32 = 0;
         let mut current_num = String::new();
+        let mut parsed_any = false;
 
         for c in s.chars() {
             if c.is_ascii_digit() {
@@ -382,19 +391,31 @@ impl SleepTimeSettings {
             } else if !current_num.is_empty() {
                 let num: u32 = current_num.parse().ok()?;
                 current_num.clear();
-                match c {
-                    'h' => total_secs += num * 3600,
-                    'm' => total_secs += num * 60,
-                    's' => total_secs += num,
+                let add = match c {
+                    'h' => num.checked_mul(3600)?,
+                    'm' => num.checked_mul(60)?,
+                    's' => num,
                     _ => return None,
-                }
+                };
+                total_secs = total_secs.checked_add(add)?;
+                parsed_any = true;
+            } else if c == ' ' {
+                continue;
+            } else {
+                return None;
             }
         }
 
         // If there's a trailing number with no unit, treat as seconds
         if !current_num.is_empty() {
             let num: u32 = current_num.parse().ok()?;
-            total_secs += num;
+            total_secs = total_secs.checked_add(num)?;
+            parsed_any = true;
+        }
+
+        // Digit-free input used to return Some(0), silently disabling a timeout.
+        if !parsed_any {
+            return None;
         }
 
         // Clamp to u16 max
@@ -522,8 +543,11 @@ mod tests {
         assert!(valid.is_valid());
         assert_eq!(valid.precision(), Some(Precision::Coarse));
 
-        let fine = FeatureList::from_bytes(&[0xAA, 0x02, 0x00, 0x00]);
-        assert_eq!(fine.precision(), Some(Precision::Fine));
+        let medium = FeatureList::from_bytes(&[0xAA, 0x02, 0x00, 0x00]);
+        assert_eq!(medium.precision(), Some(Precision::Medium));
+
+        let half = FeatureList::from_bytes(&[0xAA, 0x01, 0x00, 0x00]);
+        assert_eq!(half.precision(), Some(Precision::Half));
     }
 
     /// The version-word fallback: v309 (0x0309 >= 768) means 0.01 mm steps —

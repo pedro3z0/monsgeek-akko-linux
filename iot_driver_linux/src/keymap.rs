@@ -13,6 +13,7 @@ use monsgeek_transport::protocol::{HidUsage, KeymatrixLayer, MatrixPos, matrix};
 use monsgeek_keyboard::{
     DksConfig, KeyMode, KeyboardError, KeyboardInterface, ModeByte, SNAPTAP_UNBOUND,
 };
+use monsgeek_transport::protocol::Profile;
 
 // Re-export from monsgeek-transport so existing `use crate::keymap::{Layer, KeyRef}` still works.
 pub use monsgeek_transport::protocol::{KeyRef, Layer};
@@ -170,33 +171,73 @@ fn resolve_wasd_positions(kb: &KeyboardInterface) -> Result<[(&'static str, Matr
     Ok(out)
 }
 
-/// Read the current `Fn + W/A/S/D` arrow state from the active profile's Fn layer (`sys = 0`).
-pub fn fn_wasd_arrows_state(kb: &KeyboardInterface) -> Result<FnArrowsState, KeyboardError> {
-    let slots = resolve_wasd_positions(kb)?;
+fn read_fn_wasd_entries(
+    kb: &KeyboardInterface,
+    sys: u8,
+    slot: Profile,
+    slots: &[(&'static str, MatrixPos, u8); 4],
+) -> Result<[[u8; 4]; 4], KeyboardError> {
     let max_idx = slots.iter().map(|(_, p, _)| usize::from(p.get())).max().unwrap_or(0);
     let pages = (max_idx * 4 / 64 + 1).min(KEYMATRIX_PAGES);
-    let fn_data = kb.get_fn_keymatrix(kb.active_profile(), 0, pages)?;
+    let fn_data = kb.get_fn_keymatrix(slot, sys, pages)?;
     let mut entries = [[0u8; 4]; 4];
-    for (dst, (_, pos, _)) in entries.iter_mut().zip(slots) {
+    for (dst, (_, pos, _)) in entries.iter_mut().zip(slots.iter()) {
         let off = usize::from(pos.get()) * 4;
         if let Some(slice) = fn_data.get(off..off + 4) {
             dst.copy_from_slice(slice);
         }
     }
+    Ok(entries)
+}
+
+/// Determine the active `(sys, slot)` Fn table to read/write right now.
+fn current_fn_target(kb: &KeyboardInterface) -> (u8, Profile) {
+    let sys = kb
+        .get_kb_options()
+        .map(|opts| opts.os_mode.min(1))
+        .unwrap_or(0);
+    (sys, kb.active_profile())
+}
+
+/// Read the current `Fn + W/A/S/D` arrow state on the active `(sys, profile)` Fn table.
+pub fn fn_wasd_arrows_state(kb: &KeyboardInterface) -> Result<FnArrowsState, KeyboardError> {
+    let slots = resolve_wasd_positions(kb)?;
+    let (sys, slot) = current_fn_target(kb);
+    let entries = read_fn_wasd_entries(kb, sys, slot, &slots)?;
     Ok(classify_fn_wasd_entries(entries))
 }
 
-/// Enable (`true`) or clear (`false`) `Fn + W/A/S/D → Up/Left/Down/Right` in the Fn layer (`sys = 0`).
+/// Enable (`true`) or clear (`false`) `Fn + W/A/S/D → Up/Left/Down/Right` on the
+/// active `(sys, profile)` Fn table, skipping keys that already match.
 pub fn set_fn_wasd_arrows(kb: &KeyboardInterface, enable: bool) -> Result<(), KeyboardError> {
     let slots = resolve_wasd_positions(kb)?;
-    for (_, pos, hid_code) in slots {
-        if enable {
-            set_key(kb, pos, Layer::Fn, &KeyAction::Key(HidUsage::new(hid_code)))?;
+    let (sys, slot) = current_fn_target(kb);
+    let current = read_fn_wasd_entries(kb, sys, slot, &slots)?;
+    for (cur_bytes, (_, pos, hid_code)) in current.into_iter().zip(slots) {
+        let target_action = if enable {
+            KeyAction::Key(HidUsage::new(hid_code))
         } else {
-            reset_key(kb, pos, Layer::Fn)?;
+            KeyAction::Disabled
+        };
+        if KeyAction::from_config_bytes(cur_bytes) != target_action {
+            kb.set_fn_config_for_sys(sys, slot, pos.get(), target_action.to_config_bytes())?;
         }
     }
     Ok(())
+}
+
+/// If `~/.config/monsgeek/settings.toml` remembers `fn_arrows = true`, verify the
+/// active/alternate Fn tables and reapply any missing `Fn+WASD → Arrow` bindings.
+/// Returns `Ok(true)` if an update was written, `Ok(false)` if already synced or off.
+pub fn ensure_remembered_fn_arrows(kb: &KeyboardInterface) -> Result<bool, KeyboardError> {
+    if crate::settings::Settings::load().fn_arrows != Some(true) {
+        return Ok(false);
+    }
+    if fn_wasd_arrows_state(kb)? == FnArrowsState::On {
+        return Ok(false);
+    }
+    set_fn_wasd_arrows(kb, true)?;
+    Ok(true)
 }
 
 // ---------------------------------------------------------------------------

@@ -189,7 +189,11 @@ pub fn open_keyboard(
 
     let info = flow.device_info();
     let (vid, pid) = (info.vid, info.pid);
-    let device_id = query_device_id(&flow);
+    let mut device_id = query_device_id(&flow);
+    if device_id == Some(0) && pid == 0x502D {
+        eprintln!("[OVERRIDE] Detected 3151:502D with dev_id 0, forcing dev_id=2304 (FUN60 Pro)");
+        device_id = Some(2304);
+    }
     let db_key_count = iot_driver::devices::key_count_with_id(device_id, vid, pid);
     let has_magnetism = iot_driver::devices::has_magnetism_with_id(device_id, vid, pid);
     let device_info = iot_driver::devices::get_device_info_with_id(device_id, vid, pid);

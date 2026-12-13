@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use futures::{Stream, StreamExt};
 use tokio::sync::{Mutex as AsyncMutex, broadcast};
@@ -18,7 +18,6 @@ use tracing::{debug, error, info, warn};
 
 use crate::commands::led_stream::{MATRIX_LEN, apply_power_budget, send_full_frame};
 use iot_driver::effect::{self, EffectLibrary};
-use iot_driver::hal::HidInterface;
 use monsgeek_keyboard::KeyboardInterface;
 use monsgeek_transport::{
     ChecksumType, DeviceDiscovery, HidDiscovery, PrinterConfig, TimestampedEvent, Transport,
@@ -55,11 +54,6 @@ fn proto_to_transport_checksum(proto: CheckSumType) -> ChecksumType {
         CheckSumType::Bit8 => ChecksumType::Bit8,
         CheckSumType::None => ChecksumType::None,
     }
-}
-
-/// Parse device path in format "vid-pid-usage_page-usage-interface"
-fn parse_device_path(path: &str) -> Option<(u16, u16, u16, u16, i32)> {
-    HidInterface::parse_path_key(path)
 }
 
 /// Convert a VendorEvent to raw bytes for the gRPC protocol
@@ -193,8 +187,10 @@ pub struct DriverService {
     db: Arc<AsyncMutex<HashMap<DbKey, Vec<u8>>>>,
     /// Lazily-opened keyboard for LED streaming RPCs
     led_kb: Arc<AsyncMutex<Option<KeyboardInterface>>>,
-    /// Running effect render tasks (effect_id -> JoinHandle)
-    led_effects: Arc<AsyncMutex<HashMap<u64, tokio::task::JoinHandle<()>>>>,
+    /// Running effect render tasks (effect_id -> (JoinHandle, cancel flag)).
+    /// A blocking task cannot be aborted once running, so it must be told to
+    /// stop through the flag.
+    led_effects: Arc<AsyncMutex<HashMap<u64, (tokio::task::JoinHandle<()>, Arc<AtomicBool>)>>>,
     /// Next effect ID counter
     led_next_id: Arc<AsyncMutex<u64>>,
 }
@@ -345,6 +341,7 @@ impl DriverService {
                 Ok(b) => b,
                 Err(e) => {
                     error!("Failed to create udev monitor: {}", e);
+                    *hotplug_running.lock().unwrap() = false;
                     return;
                 }
             };
@@ -353,6 +350,7 @@ impl DriverService {
                 Ok(b) => b,
                 Err(e) => {
                     error!("Failed to set udev subsystem filter: {}", e);
+                    *hotplug_running.lock().unwrap() = false;
                     return;
                 }
             };
@@ -361,6 +359,7 @@ impl DriverService {
                 Ok(m) => m,
                 Err(e) => {
                     error!("Failed to start udev monitor: {}", e);
+                    *hotplug_running.lock().unwrap() = false;
                     return;
                 }
             };
@@ -377,6 +376,7 @@ impl DriverService {
                 Ok(rt) => rt,
                 Err(e) => {
                     error!("Failed to create tokio runtime: {}", e);
+                    *hotplug_running.lock().unwrap() = false;
                     return;
                 }
             };
@@ -427,6 +427,7 @@ impl DriverService {
                 }
             }
 
+            *hotplug_running.lock().unwrap() = false;
             info!("Stopped udev hot-plug monitor");
         });
     }
@@ -642,10 +643,14 @@ impl DriverService {
             let (device_id, battery, is_online) = if already_open {
                 debug!("Device {} already open, using cached info", path);
                 let devices = self.devices.lock().await;
-                let connected = devices.get(&path).unwrap();
-                // Use cached device_id — never re-query a live transport
-                // (would interleave with TUI/webapp commands)
-                (connected.device_id, 100, true)
+                // Look up once: the entry can be removed between the earlier
+                // `already_open` check and here (TOCTOU), and unwrap() panicked.
+                match devices.get(&path) {
+                    // Use cached device_id — never re-query a live transport
+                    // (would interleave with TUI/webapp commands)
+                    Some(connected) => (connected.device_id, 100, true),
+                    None => (0, 100, false),
+                }
             } else {
                 // Open new device
                 match self.discovery.open_device(&dev) {
@@ -744,12 +749,19 @@ impl DriverService {
             }
         }
 
-        // Parse path to get VID/PID (for fallback matching)
-        let (vid, pid, _usage_page, _usage, _interface) = parse_device_path(device_path)
-            .ok_or_else(|| Status::invalid_argument("Invalid device path format"))?;
-
         // Extract HID device path from the @suffix (e.g. "3151-5030-...-1@/dev/hidraw5")
         let hid_path = device_path.split_once('@').map(|(_, p)| p);
+
+        // Lenient VID/PID parse of the prefix: the @suffix is not part of the
+        // key (the old parser choked on "1@/dev/hidraw5"), and some clients send
+        // only the 4 documented fields. The HID path is authoritative when set.
+        let base = device_path.split('@').next().unwrap_or(device_path);
+        let mut parts = base.split('-');
+        let vid = parts.next().and_then(|s| u16::from_str_radix(s, 16).ok());
+        let pid = parts.next().and_then(|s| u16::from_str_radix(s, 16).ok());
+        if hid_path.is_none() && (vid.is_none() || pid.is_none()) {
+            return Err(Status::invalid_argument("Invalid device path format"));
+        }
 
         // Find and open the device
         let discovered = self
@@ -763,10 +775,11 @@ impl DriverService {
         } else {
             None
         };
-        let target = target.or_else(|| {
-            discovered
+        let target = target.or_else(|| match (vid, pid) {
+            (Some(vid), Some(pid)) => discovered
                 .iter()
-                .find(|d| d.info.vid == vid && d.info.pid == pid)
+                .find(|d| d.info.vid == vid && d.info.pid == pid),
+            _ => None,
         });
 
         let dev = target.ok_or_else(|| Status::not_found("Device not found"))?;
@@ -776,12 +789,21 @@ impl DriverService {
             .open_device(dev)
             .map_err(|e| Status::internal(format!("Failed to open device: {}", e)))?;
 
+        // Query the id before taking the map lock (it is a blocking HID round
+        // trip) instead of storing a placeholder 0 that later reads discard.
+        let device_id = Self::query_device_id_static(&transport).await.unwrap_or(0);
+
         let mut devices = self.devices.lock().await;
+        // Re-check under the same guard that inserts: the earlier check was a
+        // fast path and a concurrent open can win in between.
+        if devices.contains_key(device_path) {
+            return Ok(());
+        }
         devices.insert(
             device_path.to_string(),
             ConnectedTransport {
                 transport,
-                device_id: 0,
+                device_id,
                 is_dongle: dev.info.is_dongle,
                 vid: dev.info.vid,
                 pid: dev.info.pid,
@@ -1329,12 +1351,17 @@ impl DriverGrpc for DriverService {
         let led_kb = Arc::clone(&self.led_kb);
         let led_effects = Arc::clone(&self.led_effects);
         let eid = effect_id;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_task = Arc::clone(&cancel);
 
         let handle = tokio::task::spawn_blocking(move || {
             let start = std::time::Instant::now();
             let frame_dur = std::time::Duration::from_millis(33); // ~30 FPS
 
             loop {
+                if cancel_task.load(Ordering::Relaxed) {
+                    break;
+                }
                 let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
 
                 // Check TTL
@@ -1385,7 +1412,7 @@ impl DriverGrpc for DriverService {
 
         {
             let mut effects = self.led_effects.lock().await;
-            effects.insert(effect_id, handle);
+            effects.insert(effect_id, (handle, cancel));
         }
 
         info!("Started effect '{}' as id={}", req.effect, effect_id);
@@ -1403,15 +1430,20 @@ impl DriverGrpc for DriverService {
         let req = request.into_inner();
         let mut effects = self.led_effects.lock().await;
 
+        let mut stopped = Vec::new();
         if req.effect_id == 0 {
             // Stop all
             let count = effects.len();
-            for (_, handle) in effects.drain() {
+            for (_, (handle, cancel)) in effects.drain() {
+                cancel.store(true, Ordering::Relaxed);
                 handle.abort();
+                stopped.push(handle);
             }
             info!("Stopped all {} running effects", count);
-        } else if let Some(handle) = effects.remove(&req.effect_id) {
+        } else if let Some((handle, cancel)) = effects.remove(&req.effect_id) {
+            cancel.store(true, Ordering::Relaxed);
             handle.abort();
+            stopped.push(handle);
             info!("Stopped effect id={}", req.effect_id);
         } else {
             return Ok(Response::new(ResSend {
@@ -1420,7 +1452,13 @@ impl DriverGrpc for DriverService {
         }
         drop(effects);
 
-        // Release LEDs
+        // Wait for the render loop to observe the flag and release the LEDs
+        // itself; abort() alone cannot interrupt a running blocking task.
+        for handle in stopped {
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(500), handle).await;
+        }
+
+        // Release LEDs (idempotent; the loop does the same on exit)
         let guard = self.led_kb.lock().await;
         if let Some(ref kb) = *guard {
             kb.stream_led_release().ok();

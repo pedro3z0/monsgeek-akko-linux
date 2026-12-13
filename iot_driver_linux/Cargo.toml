@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "monsgeek-transport", "monsgeek-keyboard", "monsgeek-joystick"]
+members = [".", "monsgeek-transport", "monsgeek-keyboard", "monsgeek-joystick", "monsgeek-web", "monsgeek-analog", "monsgeek-analog-wooting"]
 
 [package]
 name = "iot_driver"

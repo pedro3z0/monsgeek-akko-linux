@@ -9,5 +9,5 @@ pub mod mapper;
 pub mod tui;
 
 pub use config::{AxisCalibration, AxisConfig, AxisId, AxisMappingMode, JoystickConfig};
-pub use joystick::{AXIS_MAX, AXIS_MIN, JoystickError, VirtualJoystick};
+pub use joystick::{AXIS_MAX, AXIS_MIN, GamepadButton, JoystickError, VirtualJoystick};
 pub use mapper::AxisMapper;

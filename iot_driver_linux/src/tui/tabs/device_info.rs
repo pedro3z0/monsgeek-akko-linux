@@ -120,7 +120,14 @@ impl App {
         self.loading.side_led_params = LoadState::Loading;
         self.loading.kb_options_info = LoadState::Loading;
         self.loading.precision = LoadState::Loading;
-        self.loading.sleep_time = LoadState::Loading;
+        // Sleep timing is a wireless-only feature (BT / 2.4G idle and deep
+        // sleep). Querying it on a wired board returns meaningless values, so
+        // don't even ask.
+        self.loading.sleep_time = if self.is_wireless {
+            LoadState::Loading
+        } else {
+            LoadState::Loaded
+        };
         self.loading.patch_info = LoadState::Loading;
 
         // Spawn background tasks for each query
@@ -198,12 +205,13 @@ impl App {
             });
         }
 
-        // Fn+WASD arrow layer state
+        // Fn+WASD arrow layer state (also reapply remembered preference if enabled)
         {
             let kb = keyboard.clone();
             let tx = tx.clone();
             self.loading.fn_arrows = LoadState::Loading;
             tokio::spawn(async move {
+                let _ = crate::keymap::ensure_remembered_fn_arrows(&kb);
                 let result = crate::keymap::fn_wasd_arrows_state(&kb).map_err(|e| e.to_string());
                 tx.send(AsyncResult::FnArrows(result));
             });
@@ -219,8 +227,8 @@ impl App {
             });
         }
 
-        // Sleep time
-        {
+        // Sleep time (wireless only)
+        if self.is_wireless {
             let kb = keyboard.clone();
             let tx = tx.clone();
             tokio::spawn(async move {
@@ -735,6 +743,7 @@ impl App {
             opts.os_mode = mode;
         }
         self.save_options();
+        self.reapply_remembered_fn_arrows_tui();
         self.status_msg = format!("OS mode: {}", monsgeek_keyboard::os_mode_name(mode));
     }
 
@@ -744,7 +753,24 @@ impl App {
             opts.fn_layer = layer;
         }
         self.save_options();
+        self.reapply_remembered_fn_arrows_tui();
         self.status_msg = format!("Fn layer: {layer}");
+    }
+
+    fn reapply_remembered_fn_arrows_tui(&mut self) {
+        let Some(ref keyboard) = self.keyboard else {
+            return;
+        };
+        if crate::settings::Settings::load().fn_arrows != Some(true) {
+            return;
+        }
+        let kb = keyboard.clone();
+        let tx = self.gen_sender();
+        tokio::spawn(async move {
+            let _ = crate::keymap::ensure_remembered_fn_arrows(&kb);
+            let result = crate::keymap::fn_wasd_arrows_state(&kb).map_err(|e| e.to_string());
+            tx.send(AsyncResult::FnArrows(result));
+        });
     }
 
     pub(in crate::tui) fn toggle_wasd_swap(&mut self) {
@@ -770,8 +796,9 @@ impl App {
             FnArrowsState::Off
         });
         self.loading.key_mapping = LoadState::NotLoaded;
+        crate::settings::Settings::update(|s| s.fn_arrows = Some(enable));
         self.status_msg = format!(
-            "Fn+WASD arrows: {}",
+            "Fn+WASD arrows: {} (saved)",
             if enable { "ON (Up/Left/Down/Right)" } else { "OFF" }
         );
         tokio::spawn(async move {
@@ -869,13 +896,16 @@ impl App {
             return;
         }
         if let Some(ref keyboard) = self.keyboard {
-            let continuous = val != 0;
-            match keyboard.set_rt_flavour(continuous) {
+            match keyboard.set_rt_flavour(val) {
                 Ok(()) => {
                     self.rt_flavour = Some(val);
                     self.status_msg = format!(
                         "RT Flavour: {}",
-                        if continuous { "Continuous (Stock CRT)" } else { "Traditional (Standard RT)" }
+                        match val {
+                            1 => "Continuous (Stock CRT)",
+                            2 => "Relative (Wooting-like)",
+                            _ => "Bounded (Standard RT)",
+                        }
                     );
                 }
                 Err(e) => {
@@ -923,6 +953,9 @@ impl App {
 
     /// Update a single sleep time value with validation (deep >= idle)
     pub(in crate::tui) fn update_sleep_time(&mut self, field: SleepField, delta: i32) {
+        if !self.is_wireless {
+            return;
+        }
         let Some(ref mut opts) = self.options else {
             return;
         };

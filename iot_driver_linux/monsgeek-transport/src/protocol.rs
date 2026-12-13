@@ -68,6 +68,12 @@ pub mod cmd {
     /// Patch info - custom firmware capabilities (battery HID, LED stream, etc.)
     /// Note: Was 0xFB, but that collides with dongle-local GET_RF_INFO.
     pub const GET_PATCH_INFO: u8 = 0xE7;
+    /// GET_CAL_LATCH (MONSMOD extension): paged per-key peak travel captured
+    /// during max calibration. Request `[page]`; response is 32 LE u16 values.
+    pub const GET_CAL_LATCH: u8 = 0xA3;
+    /// GET_RAW_ADC (MONSMOD extension): newest 8 raw ADC ring samples for one
+    /// key. Request `[col, row]`; response is 8 LE u16 values, newest first.
+    pub const GET_RAW_ADC: u8 = 0xA4;
     /// LED streaming - write RGB data to WS2812 frame buffer via patch.
     /// Sub-commands: page 0-6 = data, 0xFF = commit, 0xFE = release.
     pub const LED_STREAM: u8 = 0xE8;
@@ -142,6 +148,8 @@ pub mod cmd {
             ENTER_PAIRING => "ENTER_PAIRING",
             PAIRING_CMD => "PAIRING_CMD",
             GET_PATCH_INFO => "GET_PATCH_INFO",
+            GET_CAL_LATCH => "GET_CAL_LATCH",
+            GET_RAW_ADC => "GET_RAW_ADC",
             LED_STREAM => "LED_STREAM",
             ANIM_CMD => "ANIM_CMD",
             GET_RF_INFO => "GET_RF_INFO",
@@ -542,13 +550,17 @@ impl FromStr for Profile {
     }
 }
 
-/// A macro storage slot, 0–49.
+/// A macro storage slot, 0–15.
+///
+/// The flash region physically holds 50 slots, but the firmware's save path
+/// overflows a 16-entry stack buffer for `macro_id >= 16`, so only the first 16
+/// are safe to address from the host (see [`cmd`] / `docs/bugs/oob_hazards.txt`).
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct MacroSlot(u8);
 
 impl MacroSlot {
-    pub const COUNT: u8 = 50;
+    pub const COUNT: u8 = 16;
 
     pub const fn get(self) -> u8 {
         self.0
@@ -1202,6 +1214,15 @@ pub fn build_command(cmd: u8, data: &[u8], checksum_type: ChecksumType) -> Vec<u
     buf[0] = 0; // Report ID
     buf[1] = cmd;
     let len = std::cmp::min(data.len(), REPORT_SIZE - 2);
+    if data.len() > len {
+        // Never truncate silently: a dropped tail used to look like a
+        // successful write (e.g. only half the key-mode table).
+        tracing::warn!(
+            "0x{cmd:02X}: payload {} bytes exceeds report capacity {}, truncating",
+            data.len(),
+            len
+        );
+    }
     buf[2..2 + len].copy_from_slice(&data[..len]);
     apply_checksum(&mut buf[1..], checksum_type);
     buf
@@ -1219,6 +1240,13 @@ pub fn build_ble_command(cmd: u8, data: &[u8], checksum_type: ChecksumType) -> V
     buf[1] = ble::CMDRESP_MARKER; // 0x55 marker
     buf[2] = cmd;
     let len = std::cmp::min(data.len(), ble::REPORT_SIZE - 3);
+    if data.len() > len {
+        tracing::warn!(
+            "0x{cmd:02X} (BLE): payload {} bytes exceeds report capacity {}, truncating",
+            data.len(),
+            len
+        );
+    }
     buf[3..3 + len].copy_from_slice(&data[..len]);
     // Apply checksum starting from cmd byte (index 2)
     apply_checksum(&mut buf[2..], checksum_type);
@@ -1421,7 +1449,7 @@ mod bounded_index_tests {
             );
         }
         assert_eq!("0".parse::<MacroSlot>().map(|m| m.get()), Ok(0));
-        assert_eq!("49".parse::<MacroSlot>().map(|m| m.get()), Ok(49));
+        assert_eq!("15".parse::<MacroSlot>().map(|m| m.get()), Ok(15));
 
         for bad in ["", "x", "4", "-1"] {
             assert!(

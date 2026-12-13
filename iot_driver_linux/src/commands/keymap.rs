@@ -2,19 +2,44 @@
 
 use super::CommandResult;
 use iot_driver::key_action::KeyAction;
-use iot_driver::keymap::{self, KeyRef, Layer};
+use iot_driver::keymap::{self, Layer};
 use iot_driver::keymatrix_view::{self, ListOptions};
 use iot_driver::protocol::hid;
 use monsgeek_keyboard::KeyboardInterface;
 use monsgeek_transport::protocol::{KeymatrixLayer, MatrixPos, Profile};
+
+/// Resolve `[Fn+|L1+|L0+]key` using the connected board's own key table.
+///
+/// `KeyRef::from_str` uses the static M1 V5 TKL table, where a name can sit at a
+/// different matrix position than on the board in front of the user (RShift is
+/// 82 there, 76 on a 60%). The index is what gets written, so resolve it here.
+fn resolve_key_pos(keyboard: &KeyboardInterface, s: &str) -> Result<(MatrixPos, Layer), String> {
+    let lower = s.to_ascii_lowercase();
+    let (layer, part) = if lower.starts_with("fn+") {
+        (Layer::Fn, &s[3..])
+    } else if lower.starts_with("l1+") {
+        (Layer::Layer1, &s[3..])
+    } else if lower.starts_with("l0+") {
+        (Layer::Base, &s[3..])
+    } else {
+        (Layer::Base, s)
+    };
+    let idx = part
+        .parse::<u8>()
+        .ok()
+        .map(MatrixPos::new)
+        .or_else(|| keyboard.matrix_key_index(part).map(MatrixPos::new))
+        .ok_or_else(|| format!("unknown key: \"{s}\""))?;
+    Ok((idx, layer))
+}
 
 /// Remap a key.
 ///
 /// `from` can include a layer prefix: `"Fn+Caps"`, `"L1+A"`, `"42"`.
 /// When a layer prefix is present, it takes precedence over the `--layer` flag.
 pub fn remap(keyboard: &KeyboardInterface, from: &str, to: &str, layer: Layer) -> CommandResult {
-    let key_ref: KeyRef = match from.parse() {
-        Ok(kr) => kr,
+    let (key_index, parsed_layer) = match resolve_key_pos(keyboard, from) {
+        Ok(v) => v,
         Err(msg) => {
             eprintln!("{msg}");
             return Ok(());
@@ -24,7 +49,7 @@ pub fn remap(keyboard: &KeyboardInterface, from: &str, to: &str, layer: Layer) -
     // If from has a layer prefix (not Base when the raw string contains "+"),
     // use that; otherwise use the --layer flag as override.
     let effective_layer = if from.contains('+') {
-        key_ref.layer
+        parsed_layer
     } else {
         layer
     };
@@ -37,14 +62,22 @@ pub fn remap(keyboard: &KeyboardInterface, from: &str, to: &str, layer: Layer) -
         }
     };
 
-    let display_ref = KeyRef::new(key_ref.index, effective_layer);
+    let display_ref = format!(
+        "{}{}",
+        match effective_layer {
+            Layer::Base => "",
+            Layer::Layer1 => "L1+",
+            Layer::Fn => "Fn+",
+        },
+        keyboard.matrix_key_name(key_index.into())
+    );
     println!(
         "Remapping {} (index {}) to {action} on {} layer...",
         display_ref,
-        key_ref.index.get(),
+        key_index.get(),
         effective_layer.name()
     );
-    match keymap::set_key(keyboard, key_ref.index, effective_layer, &action) {
+    match keymap::set_key(keyboard, key_index, effective_layer, &action) {
         Ok(()) => println!("{display_ref} remapped to {action}"),
         Err(e) => eprintln!("Failed to remap key: {e}"),
     }
@@ -55,8 +88,8 @@ pub fn remap(keyboard: &KeyboardInterface, from: &str, to: &str, layer: Layer) -
 ///
 /// `key` can include a layer prefix: `"Fn+Caps"`, `"L1+A"`.
 pub fn reset_key(keyboard: &KeyboardInterface, key: &str, layer: Layer) -> CommandResult {
-    let key_ref: KeyRef = match key.parse() {
-        Ok(kr) => kr,
+    let (key_index, parsed_layer) = match resolve_key_pos(keyboard, key) {
+        Ok(v) => v,
         Err(msg) => {
             eprintln!("{msg}");
             return Ok(());
@@ -64,19 +97,27 @@ pub fn reset_key(keyboard: &KeyboardInterface, key: &str, layer: Layer) -> Comma
     };
 
     let effective_layer = if key.contains('+') {
-        key_ref.layer
+        parsed_layer
     } else {
         layer
     };
 
-    let display_ref = KeyRef::new(key_ref.index, effective_layer);
+    let display_ref = format!(
+        "{}{}",
+        match effective_layer {
+            Layer::Base => "",
+            Layer::Layer1 => "L1+",
+            Layer::Fn => "Fn+",
+        },
+        keyboard.matrix_key_name(key_index.into())
+    );
     println!(
         "Resetting {} (index {}) on {}...",
         display_ref,
-        key_ref.index.get(),
+        key_index.get(),
         effective_layer.name()
     );
-    match keymap::reset_key(keyboard, key_ref.index, effective_layer) {
+    match keymap::reset_key(keyboard, key_index, effective_layer) {
         Ok(()) => println!("{display_ref} reset to default"),
         Err(e) => eprintln!("Failed to reset key: {e}"),
     }
@@ -93,15 +134,15 @@ pub fn swap(
     key2: &str,
     profile: Profile,
 ) -> CommandResult {
-    let kr_a: KeyRef = match key1.parse() {
-        Ok(kr) => kr,
+    let (key_a, _) = match resolve_key_pos(keyboard, key1) {
+        Ok(v) => v,
         Err(msg) => {
             eprintln!("{msg}");
             return Ok(());
         }
     };
-    let kr_b: KeyRef = match key2.parse() {
-        Ok(kr) => kr,
+    let (key_b, _) = match resolve_key_pos(keyboard, key2) {
+        Ok(v) => v,
         Err(msg) => {
             eprintln!("{msg}");
             return Ok(());
@@ -110,29 +151,23 @@ pub fn swap(
 
     match keyboard.get_keymatrix(profile, KeymatrixLayer::BASE, 8) {
         Ok(data) => {
-            let (key_a, key_b) = (kr_a.index, kr_b.index);
-            // The keymatrix entry's usage sits at byte 2 of the 4-byte slot.
-            let usage_at = |pos: monsgeek_transport::protocol::MatrixPos| {
-                data.get(usize::from(pos) * 4 + 2)
-                    .copied()
-                    .map(monsgeek_transport::protocol::HidUsage::new)
-                    .unwrap_or(monsgeek_transport::protocol::HidUsage::NONE)
+            // Exchange the whole 4-byte slot, not just the usage byte: the
+            // other bytes carry the binding type, modifier and macro index.
+            let entry_at = |pos: monsgeek_transport::protocol::MatrixPos| -> [u8; 4] {
+                let off = usize::from(pos) * 4;
+                data.get(off..off + 4)
+                    .and_then(|s| s.try_into().ok())
+                    .unwrap_or([0, 0, 0, 0])
             };
-            let (code_a, code_b) = (usage_at(key_a), usage_at(key_b));
+            let (entry_a, entry_b) = (entry_at(key_a), entry_at(key_b));
 
             let name_a = keyboard.matrix_key_name(key_a.into());
             let name_b = keyboard.matrix_key_name(key_b.into());
-            let action_a = hid::key_name(code_a);
-            let action_b = hid::key_name(code_b);
+            let action_a = hid::key_name(monsgeek_transport::protocol::HidUsage::new(entry_a[2]));
+            let action_b = hid::key_name(monsgeek_transport::protocol::HidUsage::new(entry_b[2]));
             println!("Swapping {name_a} ({action_a}) <-> {name_b} ({action_b})...");
 
-            match keyboard.swap_keys(
-                profile,
-                key_a.get(),
-                code_a.get(),
-                key_b.get(),
-                code_b.get(),
-            ) {
+            match keyboard.swap_keys(profile, key_a.get(), entry_a, key_b.get(), entry_b) {
                 Ok(()) => println!("Keys swapped successfully"),
                 Err(e) => eprintln!("Failed to swap keys: {e}"),
             }
@@ -181,40 +216,63 @@ pub fn keymatrix(
     Ok(())
 }
 
-/// Get or set hardware `Fn + WASD → Arrow keys` on the active profile's Fn layer.
+/// Get, set, or reapply remembered hardware `Fn + WASD → Arrow keys` across Fn/OS/profile layers.
 pub fn fn_arrows(keyboard: &KeyboardInterface, mode: Option<&str>) -> CommandResult {
+    use iot_driver::settings::Settings;
     use keymap::FnArrowsState;
 
     match mode {
         None => {
             let state = keymap::fn_wasd_arrows_state(keyboard)?;
+            let saved = Settings::load().fn_arrows;
             println!(
-                "Fn+WASD arrows: {} (profile {})",
+                "Fn+WASD arrows: {} (profile {}, remembered: {})",
                 match state {
                     FnArrowsState::On => "on (Fn+W=Up, Fn+A=Left, Fn+S=Down, Fn+D=Right)",
                     FnArrowsState::Off => "off (default fall-through)",
                     FnArrowsState::Custom => "custom (partial or non-arrow Fn+WASD bindings)",
                 },
                 keyboard.active_profile().get() + 1,
+                match saved {
+                    Some(true) => "on",
+                    Some(false) => "off",
+                    None => "unset",
+                },
             );
         }
         Some(m) => {
-            let enable = match m.to_lowercase().as_str() {
+            let lower = m.to_lowercase();
+            if matches!(lower.as_str(), "apply" | "reapply") {
+                match keymap::ensure_remembered_fn_arrows(keyboard)? {
+                    true => println!("Reapplied remembered Fn+WASD arrows across layers/profiles"),
+                    false => println!(
+                        "Fn+WASD arrows already up to date (remembered: {})",
+                        match Settings::load().fn_arrows {
+                            Some(true) => "on",
+                            Some(false) => "off",
+                            None => "unset",
+                        }
+                    ),
+                }
+                return Ok(());
+            }
+            let enable = match lower.as_str() {
                 "1" | "on" | "enable" | "enabled" | "true" | "yes" => true,
                 "0" | "off" | "disable" | "disabled" | "false" | "no" => false,
                 other => {
                     return Err(format!(
-                        "unknown mode {other:?} — use 'on' or 'off'"
+                        "unknown mode {other:?} — use 'on', 'off', or 'apply'"
                     )
                     .into());
                 }
             };
             keymap::set_fn_wasd_arrows(keyboard, enable)?;
+            Settings::update(|s| s.fn_arrows = Some(enable));
             std::thread::sleep(std::time::Duration::from_millis(40));
             let verify = keymap::fn_wasd_arrows_state(keyboard)?;
             if enable {
                 println!(
-                    "Fn+WASD arrows enabled on profile {} (Fn+W=Up, Fn+A=Left, Fn+S=Down, Fn+D=Right)",
+                    "Fn+WASD arrows enabled on profile {} and remembered (Fn+W=Up, Fn+A=Left, Fn+S=Down, Fn+D=Right)",
                     keyboard.active_profile().get() + 1
                 );
                 if verify != FnArrowsState::On {
@@ -222,7 +280,7 @@ pub fn fn_arrows(keyboard: &KeyboardInterface, mode: Option<&str>) -> CommandRes
                 }
             } else {
                 println!(
-                    "Fn+WASD arrows disabled on profile {} (Fn+W/A/S/D reset to fall-through)",
+                    "Fn+WASD arrows disabled on profile {} and remembered (reset to fall-through)",
                     keyboard.active_profile().get() + 1
                 );
                 if verify != FnArrowsState::Off {

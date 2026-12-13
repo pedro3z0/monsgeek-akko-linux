@@ -31,9 +31,6 @@ use crate::types::{
 // Re-export for consumers
 pub use crate::command::{HidCommand, HidResponse, ParseError};
 
-/// Maximum number of cached responses (dongle)
-const MAX_CACHE_SIZE: usize = 16;
-
 // ============================================================================
 // FlowControlTransport
 // ============================================================================
@@ -72,7 +69,10 @@ enum FlowState {
 
 /// Shared state between transport handle and dongle worker
 struct DongleSharedState {
-    cache: Mutex<ResponseCache>,
+    /// Serializes every feature-endpoint exchange (worker command cycles and
+    /// direct raw calls alike), so a concurrent battery poll cannot steal the
+    /// keyboard response between the worker's flush and read.
+    io_lock: Mutex<()>,
     latency_tracker: Mutex<LatencyTracker>,
     consecutive_timeouts: AtomicUsize,
     wake_mode: AtomicBool,
@@ -103,7 +103,10 @@ impl LatencyTracker {
             return Duration::from_millis(dongle_timing::INITIAL_WAIT_MS);
         }
         let avg = self.samples.iter().sum::<u64>() / self.samples.len() as u64;
-        Duration::from_micros(avg / 2)
+        // One slow wake success (up to the 2 s wake timeout) must not push the
+        // baseline to ~1 s for every later query. Polling more often is cheap;
+        // sleeping too long is not.
+        Duration::from_micros(avg / 2).min(Duration::from_millis(100))
     }
 
     fn average_ms(&self) -> f64 {
@@ -112,33 +115,6 @@ impl LatencyTracker {
         }
         let avg = self.samples.iter().sum::<u64>() / self.samples.len() as u64;
         avg as f64 / 1000.0
-    }
-}
-
-struct ResponseCache {
-    entries: VecDeque<(u8, Vec<u8>)>,
-}
-
-impl ResponseCache {
-    fn new() -> Self {
-        Self {
-            entries: VecDeque::with_capacity(MAX_CACHE_SIZE),
-        }
-    }
-
-    fn get(&mut self, cmd: u8) -> Option<Vec<u8>> {
-        if let Some(pos) = self.entries.iter().position(|(c, _)| *c == cmd) {
-            Some(self.entries.remove(pos).unwrap().1)
-        } else {
-            None
-        }
-    }
-
-    fn add(&mut self, cmd: u8, data: Vec<u8>) {
-        if self.entries.len() >= MAX_CACHE_SIZE {
-            self.entries.pop_front();
-        }
-        self.entries.push_back((cmd, data));
     }
 }
 
@@ -164,7 +140,7 @@ impl FlowControlTransport {
         let flow = match inner.device_info().transport_type {
             TransportType::HidDongle => {
                 let state = Arc::new(DongleSharedState {
-                    cache: Mutex::new(ResponseCache::new()),
+                    io_lock: Mutex::new(()),
                     latency_tracker: Mutex::new(LatencyTracker::new(
                         dongle_timing::LATENCY_WINDOW_SIZE,
                     )),
@@ -227,6 +203,16 @@ impl FlowControlTransport {
     /// Access the wrapped raw transport.
     pub fn inner(&self) -> &Arc<dyn Transport> {
         &self.inner
+    }
+
+    /// Serialize a direct raw exchange against the dongle worker (no-op for
+    /// wired/BLE, where the caller already holds the query lock or has its own
+    /// single-owner device).
+    fn io_guard(&self) -> Option<parking_lot::MutexGuard<'_, ()>> {
+        match &self.flow {
+            FlowState::Dongle { state, .. } => Some(state.io_lock.lock()),
+            _ => None,
+        }
     }
 
     // ========================================================================
@@ -293,22 +279,38 @@ impl FlowControlTransport {
         expected_len: usize,
     ) -> Result<Vec<u8>, TransportError> {
         let mut last_len = None;
-        for _ in 0..timing::QUERY_RETRIES {
-            let resp = self.query_raw(cmd_byte, data, checksum)?;
-            if resp.len() == expected_len {
-                self.pages.fetch_add(1, Ordering::Relaxed);
-                return Ok(resp);
+        let mut last_err = None;
+        for attempt in 0..timing::QUERY_RETRIES {
+            // A raw read returns the first non-empty frame, so an immediate retry
+            // after a short/stale page just re-reads the same buffered response.
+            // Stock firmware lags a back-to-back answer by ~100 ms; give it that.
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(timing::QUERY_RETRY_DELAY_MS));
             }
-            debug!(
-                "Page read for 0x{cmd_byte:02X}: expected {expected_len} bytes, got {}",
-                resp.len()
-            );
-            last_len = Some(resp.len());
+            match self.query_raw(cmd_byte, data, checksum) {
+                Ok(resp) if resp.len() == expected_len => {
+                    self.pages.fetch_add(1, Ordering::Relaxed);
+                    return Ok(resp);
+                }
+                Ok(resp) => {
+                    debug!(
+                        "Page read for 0x{cmd_byte:02X}: expected {expected_len} bytes, got {}",
+                        resp.len()
+                    );
+                    last_len = Some(resp.len());
+                }
+                Err(e) => {
+                    debug!("Page read for 0x{cmd_byte:02X} failed: {e}");
+                    last_err = Some(e);
+                }
+            }
         }
-        Err(TransportError::Internal(format!(
-            "paged read of 0x{cmd_byte:02X} returned {} bytes, expected {expected_len}",
-            last_len.unwrap_or(0)
-        )))
+        Err(last_err.unwrap_or_else(|| {
+            TransportError::Internal(format!(
+                "paged read of 0x{cmd_byte:02X} returned {} bytes, expected {expected_len}",
+                last_len.unwrap_or(0)
+            ))
+        }))
     }
 
     /// Fire-and-forget command with default delay.
@@ -441,9 +443,16 @@ impl FlowControlTransport {
             })
             .map_err(|_| TransportError::Disconnected)?;
 
+        // Never block forever: if the worker is stuck in a blocking HID call the
+        // caller should get a timeout it can retry, not a hung thread.
         response_rx
-            .recv()
-            .map_err(|_| TransportError::Disconnected)?
+            .recv_timeout(Duration::from_millis(
+                dongle_timing::WAKE_TIMEOUT_MS + dongle_timing::QUERY_TIMEOUT_MS,
+            ))
+            .map_err(|e| match e {
+                std::sync::mpsc::RecvTimeoutError::Timeout => TransportError::Timeout,
+                std::sync::mpsc::RecvTimeoutError::Disconnected => TransportError::Disconnected,
+            })?
     }
 }
 
@@ -458,14 +467,17 @@ impl Transport for FlowControlTransport {
         data: &[u8],
         checksum: ChecksumType,
     ) -> Result<(), TransportError> {
+        let _io = self.io_guard();
         self.inner.send_report(cmd, data, checksum)
     }
 
     fn read_report(&self) -> Result<Vec<u8>, TransportError> {
+        let _io = self.io_guard();
         self.inner.read_report()
     }
 
     fn send_flush(&self) -> Result<(), TransportError> {
+        let _io = self.io_guard();
         self.inner.send_flush()
     }
 
@@ -490,22 +502,27 @@ impl Transport for FlowControlTransport {
     }
 
     fn get_battery_status(&self) -> Result<(u8, bool, bool), TransportError> {
+        let _io = self.io_guard();
         self.inner.get_battery_status()
     }
 
     fn query_dongle_status(&self) -> Result<Option<crate::types::DongleStatus>, TransportError> {
+        let _io = self.io_guard();
         self.inner.query_dongle_status()
     }
 
     fn query_dongle_info(&self) -> Result<Option<crate::types::DongleInfo>, TransportError> {
+        let _io = self.io_guard();
         self.inner.query_dongle_info()
     }
 
     fn query_rf_info(&self) -> Result<Option<crate::types::RfInfo>, TransportError> {
+        let _io = self.io_guard();
         self.inner.query_rf_info()
     }
 
     fn get_dongle_patch_info(&self) -> Result<Option<Vec<u8>>, TransportError> {
+        let _io = self.io_guard();
         self.inner.get_dongle_patch_info()
     }
 }
@@ -587,6 +604,10 @@ fn dongle_command_worker(
     debug!("Dongle flow-control worker started");
 
     while let Ok(req) = rx.recv() {
+        // Own the feature endpoint for the whole command cycle. Direct raw
+        // callers take the same lock, so they cannot interleave between our
+        // flush and read.
+        let _io = state.io_lock.lock();
         let result = if req.fire_and_forget && is_dongle_local(req.cmd) {
             // Dongle-local fire-and-forget: no flush needed
             debug!(
@@ -663,15 +684,6 @@ fn execute_query(
     checksum: ChecksumType,
     raw_mode: bool,
 ) -> Result<Vec<u8>, TransportError> {
-    // Check cache first
-    {
-        let mut cache = state.cache.lock();
-        if let Some(resp) = cache.get(cmd_byte) {
-            debug!("Found cached response for 0x{:02X}", cmd_byte);
-            return Ok(resp);
-        }
-    }
-
     let start = Instant::now();
 
     let timeout = if state.wake_mode.load(Ordering::Relaxed) {
@@ -733,8 +745,10 @@ fn execute_query(
                         );
                         return Ok(resp);
                     } else if resp_cmd != 0 && resp_cmd != cmd::GET_CACHED_RESPONSE {
-                        debug!("Caching out-of-order response for 0x{:02X}", resp_cmd);
-                        state.cache.lock().add(resp_cmd, resp);
+                        // Cannot be attributed to a request (no request data is
+                        // carried with it), so drop it rather than serve it
+                        // later as if it answered a different query.
+                        debug!("Discarding out-of-order response for 0x{:02X}", resp_cmd);
                     }
                 }
             }
@@ -759,7 +773,7 @@ fn execute_query(
                         state.wake_mode.store(false, Ordering::Relaxed);
                         return Ok(resp);
                     } else if resp_cmd != 0 && resp_cmd != cmd::GET_CACHED_RESPONSE {
-                        state.cache.lock().add(resp_cmd, resp);
+                        debug!("Discarding out-of-order response for 0x{:02X}", resp_cmd);
                     }
                 }
             }

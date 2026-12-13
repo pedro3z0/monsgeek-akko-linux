@@ -53,7 +53,8 @@ impl HidWiredTransport {
         let device = self.feature_device.lock();
         let mut buf = vec![0u8; REPORT_SIZE];
         buf[0] = 0;
-        device.get_feature_report(&mut buf)?;
+        let n = device.get_feature_report(&mut buf)?;
+        buf.truncate(n);
         Ok(buf)
     }
 }

@@ -856,6 +856,8 @@ pub mod patch_info {
     pub const CAP_TURBO: u16 = 1 << 9;
     /// Capability: Priority scan (independent per-preset priority mask control, opcode 0x21/0xA1)
     pub const CAP_PRIORITY_SCAN: u16 = 1 << 10;
+    /// Capability: calibration latch (paged peak-travel table, opcode 0xA3)
+    pub const CAP_CAL_LATCH: u16 = 1 << 11;
 
     pub fn capability_names(caps: u16) -> Vec<&'static str> {
         let mut names = Vec::new();
@@ -891,6 +893,9 @@ pub mod patch_info {
         }
         if caps & CAP_PRIORITY_SCAN != 0 {
             names.push("priority_scan");
+        }
+        if caps & CAP_CAL_LATCH != 0 {
+            names.push("cal_latch");
         }
         names
     }

@@ -104,8 +104,9 @@ fn map_two_key(pos_depth_mm: f32, neg_depth_mm: f32, cal: &AxisCalibration) -> i
     // Combine: positive pushes up, negative pushes down
     let combined = pos_norm - neg_norm; // Range: -1.0 to +1.0
 
-    // Apply deadzone (as a fraction of the combined range)
-    let deadzone = cal.deadzone_percent / 100.0;
+    // Apply deadzone (as a fraction of the combined range). Clamp below 1.0:
+    // a hand-edited config of 100 used to divide by zero (NaN axis value).
+    let deadzone = (cal.deadzone_percent / 100.0).clamp(0.0, 0.99);
     let with_deadzone = if combined.abs() < deadzone {
         0.0
     } else {
@@ -130,8 +131,8 @@ fn map_single_key(depth_mm: f32, invert: bool, cal: &AxisCalibration) -> i32 {
     // Normalize to 0.0-1.0
     let norm = normalize_depth(depth_mm, cal);
 
-    // Apply deadzone
-    let deadzone = cal.deadzone_percent / 100.0;
+    // Apply deadzone (clamped: see map_two_key)
+    let deadzone = (cal.deadzone_percent / 100.0).clamp(0.0, 0.99);
     let with_deadzone = if norm < deadzone {
         0.0
     } else {

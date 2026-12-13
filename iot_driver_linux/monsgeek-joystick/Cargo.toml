@@ -10,8 +10,12 @@ description = "Virtual joystick mapper for MonsGeek magnetic Hall Effect keyboar
 monsgeek-keyboard = { path = "../monsgeek-keyboard" }
 monsgeek-transport = { path = "../monsgeek-transport" }
 
-# Virtual input device (uses uinput internally)
+# Virtual input device: uinput on Linux, ViGEm on Windows
+[target.'cfg(target_os = "linux")'.dependencies]
 evdev = "0.12"
+
+[target.'cfg(windows)'.dependencies]
+vigem-client = "0.1"
 
 # Async runtime
 tokio = { version = "1", features = ["full", "sync"] }

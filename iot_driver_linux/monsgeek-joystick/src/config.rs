@@ -135,8 +135,8 @@ impl AxisMappingMode {
 /// Calibration settings for an axis
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AxisCalibration {
-    /// Minimum key travel in mm (typically 0.0)
-    #[serde(default)]
+    /// Minimum key travel in mm (rest baseline; normally 0 after calibration).
+    #[serde(default = "default_min_travel")]
     pub min_travel_mm: f32,
     /// Maximum key travel in mm (typically 3.5-4.0)
     #[serde(default = "default_max_travel")]
@@ -149,8 +149,14 @@ pub struct AxisCalibration {
     pub curve_exponent: f32,
 }
 
+fn default_min_travel() -> f32 {
+    // Released position after calibration. Raise it for finger-weight offset.
+    0.0
+}
 fn default_max_travel() -> f32 {
-    4.0
+    // Akko Glare total travel is 3.4 mm; a generic 4.0 meant full presses
+    // never reached the end of the axis.
+    3.4
 }
 fn default_deadzone() -> f32 {
     5.0
@@ -162,7 +168,7 @@ fn default_curve() -> f32 {
 impl Default for AxisCalibration {
     fn default() -> Self {
         Self {
-            min_travel_mm: 0.0,
+            min_travel_mm: default_min_travel(),
             max_travel_mm: default_max_travel(),
             deadzone_percent: default_deadzone(),
             curve_exponent: default_curve(),

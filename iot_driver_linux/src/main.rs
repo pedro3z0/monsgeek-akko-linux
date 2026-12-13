@@ -218,6 +218,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             release,
             rt_press,
             rt_lift,
+            bottom_deadzone,
             mode,
             rt,
             standard,
@@ -228,7 +229,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let standard = standard.map(|v| (v[0], v[1]));
             commands::with_keyboard_on_profile(&ctx, |kb| {
                 commands::triggers::set_key_trigger(
-                    kb, &keys, actuation, release, rt_press, rt_lift, mode, rt, standard,
+                    kb,
+                    &keys,
+                    actuation,
+                    release,
+                    rt_press,
+                    rt_lift,
+                    bottom_deadzone,
+                    mode,
+                    rt,
+                    standard,
                 )
             })?;
         }

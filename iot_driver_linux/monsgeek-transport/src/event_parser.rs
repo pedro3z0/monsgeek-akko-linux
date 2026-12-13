@@ -177,6 +177,10 @@ pub fn parse_ble_event(data: &[u8]) -> VendorEvent {
 pub struct EventSubsystem {
     /// Broadcast sender for timestamped vendor events (if input device available)
     event_tx: Option<broadcast::Sender<TimestampedEvent>>,
+    /// One long-lived receiver for [`read_event`](Self::read_event). A fresh
+    /// `subscribe()` per call would miss anything sent between calls, because a
+    /// broadcast drops messages when no receiver exists.
+    event_rx: Option<std::sync::Mutex<broadcast::Receiver<TimestampedEvent>>>,
     /// Shutdown flag for event reader thread
     shutdown: Arc<AtomicBool>,
 }
@@ -194,22 +198,29 @@ impl EventSubsystem {
         F: Fn(&[u8]) -> VendorEvent + Send + 'static,
     {
         let shutdown = Arc::new(AtomicBool::new(false));
-        let event_tx = input_device.map(|input| {
-            let (tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
-            let tx_clone = tx.clone();
-            let shutdown_clone = shutdown.clone();
+        let (event_tx, event_rx) = match input_device {
+            Some(input) => {
+                let (tx, rx) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+                let tx_clone = tx.clone();
+                let shutdown_clone = shutdown.clone();
 
-            std::thread::Builder::new()
-                .name(format!("{}-event-reader", config.name))
-                .spawn(move || {
-                    run_event_reader_loop(input, tx_clone, shutdown_clone, parser, config);
-                })
-                .expect("Failed to spawn event reader thread");
+                std::thread::Builder::new()
+                    .name(format!("{}-event-reader", config.name))
+                    .spawn(move || {
+                        run_event_reader_loop(input, tx_clone, shutdown_clone, parser, config);
+                    })
+                    .expect("Failed to spawn event reader thread");
 
-            tx
-        });
+                (Some(tx), Some(std::sync::Mutex::new(rx)))
+            }
+            None => (None, None),
+        };
 
-        Self { event_tx, shutdown }
+        Self {
+            event_tx,
+            event_rx,
+            shutdown,
+        }
     }
 
     /// Poll for a single event with timeout.
@@ -217,21 +228,27 @@ impl EventSubsystem {
         &self,
         timeout_ms: u32,
     ) -> Result<Option<VendorEvent>, crate::error::TransportError> {
-        if let Some(ref tx) = self.event_tx {
-            let mut rx = tx.subscribe();
+        if let Some(rx_mutex) = &self.event_rx {
             let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
             loop {
-                match rx.try_recv() {
-                    Ok(timestamped) => return Ok(Some(timestamped.event)),
-                    Err(broadcast::error::TryRecvError::Empty) => {
-                        if Instant::now() >= deadline {
-                            return Ok(None);
+                {
+                    let mut rx = rx_mutex.lock().unwrap();
+                    match rx.try_recv() {
+                        Ok(timestamped) => return Ok(Some(timestamped.event)),
+                        Err(broadcast::error::TryRecvError::Empty) => {}
+                        // Events were lost while the consumer was slow; the
+                        // receiver is already positioned at the oldest live one.
+                        Err(broadcast::error::TryRecvError::Lagged(n)) => {
+                            warn!("event reader lagged, {n} events dropped");
+                            continue;
                         }
-                        std::thread::sleep(Duration::from_millis(1));
+                        Err(broadcast::error::TryRecvError::Closed) => return Ok(None),
                     }
-                    Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::TryRecvError::Closed) => return Ok(None),
                 }
+                if Instant::now() >= deadline {
+                    return Ok(None);
+                }
+                std::thread::sleep(Duration::from_millis(1));
             }
         } else {
             Ok(None)
@@ -322,7 +339,9 @@ pub fn run_event_reader_loop<F>(
     F: Fn(&[u8]) -> VendorEvent,
 {
     debug!("{} event reader thread started", config.name);
-    let mut buf = [0u8; 64];
+    // Larger than the biggest report on any transport (BLE is 66 bytes with
+    // its marker), so a full report is never truncated.
+    let mut buf = [0u8; 256];
     let start_time = Instant::now();
 
     while !shutdown.load(Ordering::Relaxed) {
@@ -398,8 +417,9 @@ fn parse_event_payload(payload: &[u8], original_data: &[u8]) -> VendorEvent {
             started: value != 0,
         },
 
-        // Key depth report (magnetism)
-        notif::KEY_DEPTH if payload.len() >= 5 => {
+        // Key depth report (magnetism). After the report ID is stripped the
+        // payload is [type, depth_lo, depth_hi, key] = 4 bytes.
+        notif::KEY_DEPTH if payload.len() >= 4 => {
             let depth_raw = u16::from_le_bytes([payload[1], payload[2]]);
             let key_index = payload[3];
             VendorEvent::KeyDepth {

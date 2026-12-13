@@ -11,7 +11,13 @@ use std::io::{self, Write};
 /// Set active profile
 pub fn set_profile(keyboard: &KeyboardInterface, profile: Profile) -> CommandResult {
     match keyboard.set_profile(profile) {
-        Ok(_) => println!("Profile set to {profile}"),
+        Ok(_) => {
+            println!("Profile set to {profile}");
+            keyboard.set_active_profile(profile);
+            if matches!(iot_driver::keymap::ensure_remembered_fn_arrows(keyboard), Ok(true)) {
+                println!("  reapplied remembered Fn+WASD arrows");
+            }
+        }
         Err(e) => eprintln!("Failed to set profile: {e}"),
     }
     Ok(())
@@ -112,6 +118,11 @@ pub fn set_options(
             on_off(before.wasd_swap),
             on_off(opts.wasd_swap)
         );
+    }
+    if (opts.os_mode != before.os_mode || opts.fn_layer != before.fn_layer)
+        && matches!(iot_driver::keymap::ensure_remembered_fn_arrows(keyboard), Ok(true))
+    {
+        println!("  Reapplied remembered Fn+WASD arrows");
     }
     Ok(())
 }

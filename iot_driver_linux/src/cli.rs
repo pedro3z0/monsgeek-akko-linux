@@ -211,7 +211,7 @@ pub enum Commands {
         #[arg(long, value_parser = clap::builder::BoolishValueParser::new())]
         anti_mistouch: Option<bool>,
 
-        /// Rapid Trigger stability window in ms (0-125, 25 ms steps)
+        /// Rapid Trigger stability level in ms (0-125, 25 ms steps; on v309 maps to reversal travel hysteresis: 0=0.04mm patched)
         #[arg(long, value_parser = clap::value_parser!(u16).range(0..126))]
         rt_stability: Option<u16>,
 
@@ -355,6 +355,9 @@ pub enum Commands {
         /// Rapid-Trigger lift sensitivity in mm (optional, per key)
         #[arg(long)]
         rt_lift: Option<f32>,
+        /// Bottom deadzone in mm (optional, per key)
+        #[arg(long)]
+        bottom_deadzone: Option<f32>,
         /// Base key mode (optional; RT flag is set separately via --rt)
         #[arg(long, value_enum)]
         mode: Option<KeyModeArg>,
@@ -520,7 +523,7 @@ pub enum Commands {
     /// physical arrow keys on boards that support option byte 5).
     #[command(visible_aliases = ["wasd-arrows", "fn-wasd"])]
     FnArrows {
-        /// "on" | "off" (omit to read current Fn+WASD bindings)
+        /// "on" | "off" | "apply" (omit to read current Fn+WASD bindings)
         mode: Option<String>,
     },
 
