@@ -1258,7 +1258,7 @@
       <div class="card-hdr">
         <div>
           <h2>Import Wooting Profile</h2>
-          <p class="sub">Paste a Wooting profile code or link. Per-key actuation, Rapid Trigger and key remap are imported; RGB, DKS and gamepad settings are not.</p>
+          <p class="sub">Paste a Wooting profile code or link. Per-key actuation, Rapid Trigger, key remap, Mod-Tap and SOCD are imported; RGB, DKS and gamepad settings are not.</p>
         </div>
       </div>
       <div class="btn-row">
@@ -3497,12 +3497,16 @@ document.getElementById("wootingFetchBtn").onclick = async () => {
     wootingPlan = await api("/api/import/wooting", "POST", { code });
     const n = wootingPlan.keys.length;
     const r = (wootingPlan.remap || []).length;
+    const mt = (wootingPlan.modtap || []).length;
+    const st = (wootingPlan.snaptap || []).length;
     wootingSummary().textContent =
       `${wootingPlan.name}: ${n} key(s) with settings` +
       (r ? `, ${r} remap(s)` : "") +
+      (mt ? `, ${mt} Mod-Tap(s)` : "") +
+      (st ? `, ${st} SOCD pair(s)` : "") +
       (wootingPlan.skippedPositions ? `, ${wootingPlan.skippedPositions} position(s) skipped` : "") +
       (wootingPlan.notes.length ? ` — ${wootingPlan.notes.join(" ")}` : "");
-    document.getElementById("wootingApplyBtn").style.display = n || r ? "" : "none";
+    document.getElementById("wootingApplyBtn").style.display = n || r || mt || st ? "" : "none";
   } catch (err) {
     wootingPlan = null;
     document.getElementById("wootingApplyBtn").style.display = "none";
@@ -3540,10 +3544,22 @@ document.getElementById("wootingApplyBtn").onclick = async () => {
         profile, layer: 0, fn_sys: null, key: e.index, usage: e.usage,
       });
     }
-    toast(`Imported ${plan.keys.length} key(s) and ${remap.length} remap(s) from ${plan.name}`);
+    const modtap = plan.modtap || [];
+    for (let i = 0; i < modtap.length; i++) {
+      const e = modtap[i];
+      wootingSummary().textContent = `Mod-Tap ${i + 1}/${modtap.length}: ${e.name}…`;
+      await api("/api/modtap", "POST", { key: e.index, tap: e.tap, hold: e.hold });
+    }
+    const snaptap = plan.snaptap || [];
+    for (let i = 0; i < snaptap.length; i++) {
+      const e = snaptap[i];
+      wootingSummary().textContent = `SOCD ${i + 1}/${snaptap.length}: ${e.aName} ↔ ${e.bName}…`;
+      await api("/api/snaptap", "POST", { action: "pair", a: e.a, b: e.b });
+    }
+    toast(`Imported ${plan.keys.length} key(s), ${remap.length} remap(s), ${modtap.length} Mod-Tap(s) and ${snaptap.length} SOCD pair(s) from ${plan.name}`);
     queueRefresh();
     wootingSummary().textContent =
-      `${plan.name}: imported ${plan.keys.length} key(s) and ${remap.length} remap(s).`;
+      `${plan.name}: imported ${plan.keys.length} key(s), ${remap.length} remap(s), ${modtap.length} Mod-Tap(s) and ${snaptap.length} SOCD pair(s).`;
     btn.style.display = "none";
     wootingPlan = null;
   } catch (err) {

@@ -92,7 +92,7 @@ struct DksReq {
 #[derive(Deserialize)]
 struct ModTapReq {
     key: u8,
-    ms: u16,
+    ms: Option<u16>,
     tap: Option<u8>,
     hold: Option<u8>,
 }
@@ -598,7 +598,7 @@ fn handle_connection(
             .map(|times| json!({ "ok": true, "times": times })),
         ("POST", "/api/modtap") => parse_json::<ModTapReq>(&req.body).and_then(|r| {
             audit(format!(
-                "modtap key={} ms={} tap={:?} hold={:?}",
+                "modtap key={} ms={:?} tap={:?} hold={:?}",
                 r.key, r.ms, r.tap, r.hold
             ));
             with_board(state, |ctx| apply_modtap(ctx, r.key, r.ms, r.tap, r.hold))

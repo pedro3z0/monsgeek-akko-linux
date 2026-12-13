@@ -1276,22 +1276,24 @@ pub fn read_modtap_times(ctx: &BoardContext) -> Result<Vec<u16>, String> {
 }
 
 /// Mod-Tap decision time plus optional tap (base layer) and hold (layer 1)
-/// outputs. `None` leaves that layer untouched.
+/// outputs. `None` leaves that setting untouched.
 pub fn apply_modtap(
     ctx: &BoardContext,
     key: u8,
-    ms: u16,
+    ms: Option<u16>,
     tap: Option<u8>,
     hold: Option<u8>,
-) -> Result<u16, String> {
+) -> Result<Option<u16>, String> {
     if !ctx.real_keys.contains(&(key as usize)) {
         return Err(format!("#{key} is not an analog key on this board"));
     }
     let mut trigger = ctx.kb.get_key_trigger(key).map_err(|e| e.to_string())?;
     trigger.mode = KeyMode::ModTap;
     ctx.kb.set_key_trigger(&trigger).map_err(|e| e.to_string())?;
-    let ms = ms / 10 * 10;
-    ctx.kb.set_modtap_time(key, ms).map_err(|e| e.to_string())?;
+    let applied = ms.map(|ms| ms / 10 * 10);
+    if let Some(ms) = applied {
+        ctx.kb.set_modtap_time(key, ms).map_err(|e| e.to_string())?;
+    }
     let profile = ctx.kb.get_profile().unwrap_or_default();
     for (layer, usage) in [(0u8, tap), (1u8, hold)] {
         let Some(usage) = usage else { continue };
@@ -1300,7 +1302,7 @@ pub fn apply_modtap(
             .set_keymatrix(profile, key, usage, true, layer)
             .map_err(|e| e.to_string())?;
     }
-    Ok(ms)
+    Ok(applied)
 }
 
 pub fn apply_rate(ctx: &BoardContext, hz: u16) -> Result<(), String> {

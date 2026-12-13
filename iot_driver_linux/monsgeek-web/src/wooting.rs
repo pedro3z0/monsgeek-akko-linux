@@ -27,9 +27,31 @@ pub struct ImportPlan {
     pub device: Option<u64>,
     pub keys: Vec<ImportKey>,
     pub remap: Vec<RemapEntry>,
+    pub modtap: Vec<ModTapEntry>,
+    pub snaptap: Vec<SnapTapEntry>,
     /// Positions the source profile sets that have no matching key here.
     pub skipped_positions: usize,
     pub notes: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModTapEntry {
+    pub index: u8,
+    pub name: String,
+    pub tap: u8,
+    pub tap_name: String,
+    pub hold: u8,
+    pub hold_name: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapTapEntry {
+    pub a: u8,
+    pub a_name: String,
+    pub b: u8,
+    pub b_name: String,
 }
 
 #[derive(Serialize)]
@@ -198,12 +220,15 @@ struct Position {
     col: u8,
 }
 
-fn position(entry: &Value) -> Option<Position> {
-    let index = entry.get("index")?;
+fn position_of(index: &Value) -> Option<Position> {
     Some(Position {
         row: u8::try_from(index.get("rowNr")?.as_u64()?).ok()?,
         col: u8::try_from(index.get("colNr")?.as_u64()?).ok()?,
     })
+}
+
+fn position(entry: &Value) -> Option<Position> {
+    position_of(entry.get("index")?)
 }
 
 pub fn build_plan(
@@ -329,10 +354,18 @@ pub fn build_plan(
 
     // Key remap: only entries that differ from this board's factory keycode,
     // so importing a profile does not rewrite keys it left alone.
+    // The position table is the 60HE layout; other Wooting models use
+    // different coordinates, so position-based data is only imported for it.
+    let is_60he = data
+        .get("target")
+        .and_then(|t| t.get("device"))
+        .and_then(Value::as_u64)
+        == Some(9);
     let mut remap_out = Vec::new();
     let mut remap_seen = std::collections::BTreeSet::new();
     let mut remap_unknown_default = 0usize;
-    for entry in remap {
+    let remap_entries: &[Value] = if is_60he { remap } else { &[] };
+    for entry in remap_entries {
         let Some(pos) = position(entry) else { continue };
         let Some(name) = wooting_position_name(pos.row, pos.col) else { continue };
         let Some(index) = kb.matrix_key_index(name) else { continue };
@@ -361,6 +394,72 @@ pub fn build_plan(
         }
     }
 
+    // Mod-Tap and SOCD pairs from the AKC table (layer 0 only).
+    let mut modtap_out = Vec::new();
+    let mut snaptap_out = Vec::new();
+    let mut snaptap_seen = std::collections::BTreeSet::new();
+    if is_60he {
+        if let Some(list) = data.get("akc").and_then(Value::as_array) {
+            for entry in list {
+                if entry.get("layer").and_then(Value::as_u64).unwrap_or(0) != 0 {
+                    continue;
+                }
+                let Some(pos) = entry.get("keyIndex").and_then(position_of) else {
+                    continue;
+                };
+                let Some(index) = wooting_position_name(pos.row, pos.col)
+                    .and_then(|name| kb.matrix_key_index(name))
+                else {
+                    continue;
+                };
+                if let Some(modtap) = entry.get("modTap") {
+                    let tap = modtap
+                        .get("tapKey")
+                        .and_then(|v| v.get("byte"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as u8;
+                    let hold = modtap
+                        .get("holdKey")
+                        .and_then(|v| v.get("byte"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as u8;
+                    if let (Some(tap), Some(hold)) =
+                        (usage_from_byte(tap), usage_from_byte(hold))
+                    {
+                        modtap_out.push(ModTapEntry {
+                            index,
+                            name: kb.matrix_key_name(index as usize).to_string(),
+                            tap,
+                            tap_name: our_key_name(tap).to_string(),
+                            hold,
+                            hold_name: our_key_name(hold).to_string(),
+                        });
+                    }
+                    continue;
+                }
+                if let Some(socd) = entry.get("socd") {
+                    let Some(other) = socd.get("secondaryKey").and_then(position_of) else {
+                        continue;
+                    };
+                    let Some(partner) = wooting_position_name(other.row, other.col)
+                        .and_then(|name| kb.matrix_key_index(name))
+                    else {
+                        continue;
+                    };
+                    let pair = (index.min(partner), index.max(partner));
+                    if index != partner && snaptap_seen.insert(pair) {
+                        snaptap_out.push(SnapTapEntry {
+                            a: pair.0,
+                            a_name: kb.matrix_key_name(pair.0 as usize).to_string(),
+                            b: pair.1,
+                            b_name: kb.matrix_key_name(pair.1 as usize).to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     let mut notes = Vec::new();
     if per_key_rt_seen && !rapid_trigger_enabled {
         notes.push(
@@ -378,9 +477,16 @@ pub fn build_plan(
             "{remap_unknown_default} remap position(s) skipped: this board's factory keycode is unknown."
         ));
     }
+    if !is_60he {
+        notes.push(
+            "This profile targets a different Wooting model; key remap, Mod-Tap and SOCD were skipped (only the 60HE layout is mapped)."
+                .to_string(),
+        );
+    }
     notes.push("RGB, DKS and gamepad settings are not imported.".to_string());
 
-    if keys.is_empty() && remap_out.is_empty() {
+    if keys.is_empty() && remap_out.is_empty() && modtap_out.is_empty() && snaptap_out.is_empty()
+    {
         return Err(
             "nothing to import: the profile has no actuation, Rapid Trigger or remap settings on keys this board has"
                 .into(),
@@ -400,6 +506,8 @@ pub fn build_plan(
             .and_then(Value::as_u64),
         keys: keys.into_values().collect(),
         remap: remap_out,
+        modtap: modtap_out,
+        snaptap: snaptap_out,
         skipped_positions,
         notes,
     })
