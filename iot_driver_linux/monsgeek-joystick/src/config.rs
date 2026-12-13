@@ -151,6 +151,12 @@ pub struct AxisCalibration {
     /// The S-curve has a soft start *and* end, unlike a pure exponent.
     #[serde(default)]
     pub curve_mix: f32,
+    /// 1€ filter minimum cutoff in Hz. 0 disables the filter.
+    #[serde(default)]
+    pub smoothing_hz: f32,
+    /// 1€ filter speed coefficient: higher = more responsive to fast moves.
+    #[serde(default)]
+    pub smoothing_beta: f32,
 }
 
 fn default_min_travel() -> f32 {
@@ -177,6 +183,8 @@ impl Default for AxisCalibration {
             deadzone_percent: default_deadzone(),
             curve_exponent: default_curve(),
             curve_mix: 0.0,
+            smoothing_hz: 0.0,
+            smoothing_beta: 0.0,
         }
     }
 }

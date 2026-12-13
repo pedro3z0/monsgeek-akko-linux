@@ -5,6 +5,51 @@
 use crate::config::{AxisCalibration, AxisConfig, AxisId, AxisMappingMode, JoystickConfig};
 use crate::joystick::{AXIS_MAX, AXIS_MIN};
 use std::collections::HashMap;
+use std::time::Instant;
+
+/// 1€ filter (Casiez et al.): a low-pass whose cutoff rises with speed, so slow
+/// input is smoothed heavily and fast flicks stay responsive.
+#[derive(Clone, Copy)]
+pub struct OneEuro {
+    min_cutoff: f32,
+    beta: f32,
+    d_cutoff: f32,
+    x_prev: Option<f32>,
+    dx_prev: f32,
+}
+
+impl OneEuro {
+    pub fn new(min_cutoff: f32, beta: f32, d_cutoff: f32) -> Self {
+        Self {
+            min_cutoff,
+            beta,
+            d_cutoff,
+            x_prev: None,
+            dx_prev: 0.0,
+        }
+    }
+
+    fn alpha(cutoff: f32, dt: f32) -> f32 {
+        let tau = 1.0 / (2.0 * std::f32::consts::PI * cutoff.max(0.001));
+        1.0 / (1.0 + tau / dt.max(1e-6))
+    }
+
+    pub fn filter(&mut self, x: f32, dt: f32) -> f32 {
+        let Some(xp) = self.x_prev else {
+            self.x_prev = Some(x);
+            return x;
+        };
+        let dx = (x - xp) / dt.max(1e-6);
+        let ad = Self::alpha(self.d_cutoff, dt);
+        let dx_hat = ad * dx + (1.0 - ad) * self.dx_prev;
+        let cutoff = self.min_cutoff + self.beta * dx_hat.abs();
+        let a = Self::alpha(cutoff, dt);
+        let y = a * x + (1.0 - a) * xp;
+        self.x_prev = Some(y);
+        self.dx_prev = dx_hat;
+        y
+    }
+}
 
 /// Stores current key depth values and computes axis outputs
 pub struct AxisMapper {
@@ -16,6 +61,9 @@ pub struct AxisMapper {
     key_rest: HashMap<u8, f32>,
     /// Computed axis values (cached for display)
     axis_values: HashMap<AxisId, i32>,
+    /// Opt-in 1€ smoothing per axis.
+    filters: HashMap<AxisId, OneEuro>,
+    last_tick: Option<Instant>,
 }
 
 impl AxisMapper {
@@ -25,6 +73,8 @@ impl AxisMapper {
             key_depths: HashMap::new(),
             key_rest: HashMap::new(),
             axis_values: HashMap::new(),
+            filters: HashMap::new(),
+            last_tick: None,
         }
     }
 
@@ -62,13 +112,30 @@ impl AxisMapper {
     /// Returns a list of (AxisId, value) pairs for all enabled axes.
     pub fn compute_axes(&mut self, config: &JoystickConfig) -> Vec<(AxisId, i32)> {
         let mut results = Vec::new();
+        let now = Instant::now();
+        let dt = self
+            .last_tick
+            .map(|t| now.duration_since(t).as_secs_f32())
+            .unwrap_or(0.001)
+            .clamp(0.0002, 0.05);
+        self.last_tick = Some(now);
 
         for axis_config in &config.axes {
             if !axis_config.enabled {
                 continue;
             }
 
-            let value = self.compute_axis(axis_config);
+            let mut value = self.compute_axis(axis_config) as f32;
+            let hz = axis_config.calibration.smoothing_hz;
+            if hz > 0.0 {
+                let beta = axis_config.calibration.smoothing_beta;
+                value = self
+                    .filters
+                    .entry(axis_config.id)
+                    .or_insert_with(|| OneEuro::new(hz, beta, 1.0))
+                    .filter(value, dt);
+            }
+            let value = value.round() as i32;
             self.axis_values.insert(axis_config.id, value);
             results.push((axis_config.id, value));
         }
@@ -209,7 +276,28 @@ mod tests {
             deadzone_percent: 0.0,
             curve_exponent: 1.0,
             curve_mix: 0.0,
+            smoothing_hz: 0.0,
+            smoothing_beta: 0.0,
         }
+    }
+
+    #[test]
+    fn one_euro_converges_and_stays_monotonic() {
+        let mut f = OneEuro::new(10.0, 0.0, 1.0);
+        let mut y = 0.0;
+        for _ in 0..500 {
+            y = f.filter(0.7, 0.001);
+        }
+        assert!((y - 0.7).abs() < 0.01);
+
+        let mut f2 = OneEuro::new(10.0, 0.0, 1.0);
+        let mut prev = f2.filter(0.0, 0.001);
+        for _ in 0..500 {
+            let v = f2.filter(1.0, 0.001);
+            assert!(v >= prev - 1e-6);
+            prev = v;
+        }
+        assert!(prev > 0.9);
     }
 
     #[test]

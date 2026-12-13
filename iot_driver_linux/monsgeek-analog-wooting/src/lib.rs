@@ -29,7 +29,9 @@ const RESULT_INVALID_ARGUMENT: i32 = -1996;
 /// non-zero; deriving it from VID/PID keeps it stable across runs.
 const DEVICE_ID: u64 = 0x3151_502D_4D47_0001;
 const DEVICE_TYPE_KEYBOARD: i32 = 1;
-const SUPPORT_LEVEL_BASIC: i32 = 1;
+// Limited: we provide plain keycodes + values, no per-key metadata. Claiming
+// Basic would promise metadata the plugin ABI cannot supply here.
+const SUPPORT_LEVEL_LIMITED: i32 = 0;
 
 /// `WootingAnalog_DeviceInfo_FFI` (see wooting-analog-sdk.h).
 #[repr(C)]
@@ -92,7 +94,7 @@ fn ensure_info() -> *mut DeviceInfoFfi {
         device_name: DEVICE_NAME.as_ptr() as *mut c_char,
         device_id: DEVICE_ID,
         device_type: DEVICE_TYPE_KEYBOARD,
-        support_level: SUPPORT_LEVEL_BASIC,
+        support_level: SUPPORT_LEVEL_LIMITED,
     });
     let raw = Box::into_raw(info);
     match INFO.compare_exchange(ptr::null_mut(), raw, Ordering::AcqRel, Ordering::Acquire) {

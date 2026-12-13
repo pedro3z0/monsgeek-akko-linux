@@ -487,6 +487,38 @@
   .lg-read { display: flex; justify-content: space-between; margin-top: 6px; font-variant-numeric: tabular-nums; }
   .keycap.pressed { box-shadow: inset 0 0 0 2px #6f6; }
   .keycap.held { box-shadow: inset 0 0 0 2px #fd3; }
+
+  /* Controller-shaped gamepad panel */
+  .gp-pad {
+    max-width: 440px; margin: 0 auto; padding: 16px 18px 20px; border-radius: 28px;
+    background: linear-gradient(180deg, #24242b, #16161b);
+    border: 1px solid var(--border);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.06), 0 12px 28px rgba(0,0,0,.45);
+  }
+  .gp-triggers { display: flex; justify-content: space-between; gap: 12px; margin-bottom: 18px; }
+  .gp-main { display: flex; justify-content: space-between; align-items: center; gap: 24px; }
+  .gp-ctl {
+    position: relative; border: 1px solid var(--border); background: #1d1d23;
+    color: inherit; border-radius: 10px; cursor: pointer; font: inherit;
+    font-weight: 700; padding: 6px 8px; line-height: 1.1;
+  }
+  .gp-ctl:hover { background: #2a2a33; }
+  .gp-ctl.armed { box-shadow: 0 0 0 2px var(--warn); }
+  .gp-ctl.bound { border-color: #4a8f73; }
+  .gp-key { display: block; font-size: 9px; font-weight: 500; color: var(--muted); margin-top: 2px; }
+  .gp-trigger { flex: 1; height: 42px; border-radius: 12px 12px 8px 8px; }
+  .gp-stick {
+    position: relative; width: 132px; height: 132px; border-radius: 50%;
+    background: #101014; border: 1px solid var(--border);
+    box-shadow: inset 0 2px 8px rgba(0,0,0,.6);
+  }
+  .gp-stick .gp-ctl { position: absolute; width: 42px; height: 42px; border-radius: 8px; }
+  .gp-up { left: 45px; top: 4px; } .gp-down { left: 45px; bottom: 4px; }
+  .gp-left { left: 4px; top: 45px; } .gp-right { right: 4px; top: 45px; }
+  .gp-face { position: relative; width: 132px; height: 132px; }
+  .gp-face .gp-ctl { position: absolute; width: 44px; height: 44px; border-radius: 50%; }
+  .gp-y { left: 44px; top: 0; color: #f4d07a; } .gp-b { right: 0; top: 44px; color: #f47a7a; }
+  .gp-x { left: 0; top: 44px; color: #7aaef4; } .gp-a { left: 44px; bottom: 0; color: #7ad17a; }
 </style>
 </head>
 <body>
@@ -2095,31 +2127,32 @@ function renderGamepad() {
   document.getElementById("gpMinTravel").value = GP.min_travel_mm ?? 0.3;
 
   const host = document.getElementById("gpBindings");
-  const chip = (control, label) => {
+  // No placeholder text when unassigned: an empty pill looked like a broken key.
+  const chip = (control, label, cls) => {
     const b = GP.bindings.find((x) => x.control === control);
     const armed = state.pickGamepadControl === control;
-    return `<button class="chip${b ? " on" : ""}" data-gp-bind="${control}"
-      style="min-width:52px;min-height:44px;line-height:1.1;${armed ? "box-shadow:0 0 0 2px var(--warn);" : ""}"
-      title="${label}">${label}<br><span class="sub" style="font-size:9px;">${b ? gpKeyName(b.key) : "–"}</span></button>`;
+    return `<button class="gp-ctl ${cls}${armed ? " armed" : ""}${b ? " bound" : ""}"
+      data-gp-bind="${control}" title="${label}">${label}${
+        b ? `<span class="gp-key">${gpKeyName(b.key)}</span>` : ""
+      }</button>`;
   };
   host.innerHTML = `
-    <div style="display:grid;gap:12px;max-width:360px;">
-      <div style="display:flex;justify-content:space-between;">
-        ${chip("left_trigger", "LT")}${chip("right_trigger", "RT")}
+    <div class="gp-pad">
+      <div class="gp-triggers">
+        ${chip("left_trigger", "LT", "gp-trigger")}${chip("right_trigger", "RT", "gp-trigger")}
       </div>
-      <div style="display:flex;justify-content:space-between;align-items:flex-start;">
-        <div style="display:grid;grid-template-columns:repeat(3,52px);grid-template-rows:repeat(3,44px);gap:4px;">
-          <span></span>${chip("y_pos", "Y+")}<span></span>
-          ${chip("x_neg", "X-")}<span></span>${chip("x_pos", "X+")}
-          <span></span>${chip("y_neg", "Y-")}<span></span>
+      <div class="gp-main">
+        <div class="gp-stick">
+          ${chip("y_pos", "Y+", "gp-up")}${chip("x_neg", "X-", "gp-left")}
+          ${chip("x_pos", "X+", "gp-right")}${chip("y_neg", "Y-", "gp-down")}
         </div>
-        <div style="display:grid;grid-template-columns:repeat(2,52px);gap:6px;">
-          ${chip("button_y", "Y")}${chip("button_b", "B")}
-          ${chip("button_x", "X")}${chip("button_a", "A")}
+        <div class="gp-face">
+          ${chip("button_y", "Y", "gp-y")}${chip("button_b", "B", "gp-b")}
+          ${chip("button_x", "X", "gp-x")}${chip("button_a", "A", "gp-a")}
         </div>
       </div>
     </div>
-    <div class="sub" style="margin-top:10px;">Click a control, then click a key on the keyboard above. A key drives only one control.</div>`;
+    <div class="sub" style="margin-top:10px;">Click a control, then click a key on the keyboard below. A key drives only one control.</div>`;
 
   host.querySelectorAll("[data-gp-bind]").forEach((el) => {
     el.onclick = () => {
