@@ -94,6 +94,9 @@ static uint16_t g_adc_out[84];     /* per-key last reported value (Schmitt) */
  * writes this table out of bounds; we keep our own copy and subtract it from
  * the reported depth, so press, release and RT all see the same value. */
 static uint16_t g_top_dz[84];
+/* 1 = the last reported depth was inside the top deadzone. Gives the deadzone
+ * hysteresis so ±1 boundary noise cannot toggle the output between 0 and dz. */
+static uint8_t g_top_dz_low[84];
 
 /* ── Max-calibration progress latch ──────────────────────────────────────────
  * Stock v309 exposes per-key travel depth through GET_MULTI_MAGNETISM sub-cmd
@@ -551,13 +554,18 @@ int handle_snaptap_eval(uint32_t row, uint32_t col) {
             uint8_t col_p = *(volatile uint8_t *)(st_base + 0x5A8u);
             uint8_t row_p = *(volatile uint8_t *)(st_base + 0x52Au);
             if (col_p < 14u && row_p < 6u) {
+                volatile uint8_t *p_active =
+                    (volatile uint8_t *)(0x2000101Cu + (col_p * 6u) + row_p + 0x14ACu);
                 if (((KEY_PRESSED_BITMAP[col_p] >> row_p) & 1u) != 0u) {
-                    volatile uint8_t *p_active =
-                        (volatile uint8_t *)(0x2000101Cu + (col_p * 6u) + row_p + 0x14ACu);
                     if (*p_active == 0u) {
                         FN_KEY_EVENT(col_p, row_p, 0u, 1u);
                         *p_active = 1u;
                     }
+                } else {
+                    /* Partner is up: clear the latch so its next suppression
+                     * can re-engage it. Without this the second cycle leaves
+                     * the partner stuck released. */
+                    *p_active = 0u;
                 }
             }
         }
@@ -651,8 +659,10 @@ static void stuck_key_watchdog(void) {
                 continue;
             }
             uint32_t idx = (col * 6u) + row;
+            /* The raw filter estimate, not the deadzone-clamped output: the
+             * watchdog must not depend on the user's top-deadzone setting. */
             uint16_t depth =
-                *(volatile uint16_t *)(0x20003108u + (col * 12u) + (row * 2u));
+                *(volatile uint16_t *)(0x20003300u + (col * 12u) + (row * 2u));
             if (depth > STUCK_DEPTH_COUNTS) {
                 g_stuck_count[idx] = 0u;
                 continue;
@@ -660,6 +670,8 @@ static void stuck_key_watchdog(void) {
             if (++g_stuck_count[idx] >= STUCK_SCANS) {
                 KEY_PRESSED_BITMAP[col] &= (uint8_t)~(1u << row);
                 FN_KEY_EVENT((uint8_t)col, row, 0u, 0u);
+                *(volatile uint16_t *)(0x2000201Cu + (col * 12u) + (row * 2u) + 0x2B4u) = 0u;
+                g_rt_state[idx] = 0u;
                 g_stuck_count[idx] = 0u;
             }
         }
@@ -924,10 +936,18 @@ void handle_adc_filter(uint32_t col, uint32_t row) {
     /* Top deadzone: travel this close to rest reads as zero. Above it the
      * value passes through unchanged, so the deadzone cannot make the key feel
      * heavier or eat into the bottom of the travel (a plain subtraction does
-     * both). Kept out of the filter state so changing it cannot skew the
-     * velocity tier. */
+     * both). Schmitt: enter at dz, leave only above dz+2, so boundary noise
+     * cannot toggle the output. Kept out of the filter state so changing it
+     * cannot skew the velocity tier. */
     uint32_t dz = g_top_dz[key_idx];
-    *adc_out  = (report > dz) ? (uint16_t)report : 0u;
+    if (g_top_dz_low[key_idx] != 0u) {
+        if (report > dz + 2u) {
+            g_top_dz_low[key_idx] = 0u;
+        }
+    } else if (report <= dz) {
+        g_top_dz_low[key_idx] = 1u;
+    }
+    *adc_out  = g_top_dz_low[key_idx] ? 0u : (uint16_t)report;
     *prev_ema = (uint16_t)out;
 }
 
