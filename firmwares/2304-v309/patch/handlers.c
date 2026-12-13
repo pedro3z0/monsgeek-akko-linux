@@ -90,6 +90,10 @@ static uint8_t  g_scanned_rows_mask;
 static uint8_t  g_key_cbc[84];     /* per-key 8-sample ring index 0..7 */
 static int8_t   g_adc_vel[84];     /* per-key movement accumulator for filter tier */
 static uint16_t g_adc_out[84];     /* per-key last reported value (Schmitt) */
+/* Top deadzone (vendor 0xFB) per key, in 0.01mm counts. Stock v309 reads and
+ * writes this table out of bounds; we keep our own copy and subtract it from
+ * the reported depth, so press, release and RT all see the same value. */
+static uint16_t g_top_dz[84];
 
 /* ── Max-calibration progress latch ──────────────────────────────────────────
  * Stock v309 exposes per-key travel depth through GET_MULTI_MAGNETISM sub-cmd
@@ -877,7 +881,10 @@ void handle_adc_filter(uint32_t col, uint32_t row) {
     } else {
         report = last;
     }
-    *adc_out  = (uint16_t)report;
+    /* Top deadzone: travel this close to rest reads as zero. Kept out of the
+     * filter state so changing it cannot skew the velocity tier. */
+    uint32_t dz = g_top_dz[key_idx];
+    *adc_out  = (uint16_t)(report > dz ? report - dz : 0u);
     *prev_ema = (uint16_t)out;
 }
 
@@ -1224,9 +1231,25 @@ int handle_vendor_cmd(void) {
     case 0x65: {
         /* SET_MULTI_MAGNETISM
          * Sub-command 0xFB (TOP_DEADZONE) causes out-of-bounds table indexing in stock v309.
-         * Intercept it here to absorb safely and prevent RAM corruption.
+         * Keep our own per-key table instead of letting stock touch it.
          */
         if (cmd_buf[3] == 0xFBu) {
+            uint32_t flag    = cmd_buf[4];
+            uint32_t page    = cmd_buf[5];
+            const volatile uint8_t *payload = &cmd_buf[10];  /* 7-byte header after sub_cmd */
+            if (flag == 0u) {
+                if (page < 84u) {
+                    g_top_dz[page] = (uint16_t)payload[0]
+                                   | ((uint16_t)payload[1] << 8);
+                }
+            } else {
+                for (uint32_t i = 0u; i < 28u; i++) {
+                    uint32_t idx = (page * 28u) + i;
+                    if (idx >= 84u) break;
+                    g_top_dz[idx] = (uint16_t)payload[i * 2u]
+                                  | ((uint16_t)payload[i * 2u + 1u] << 8);
+                }
+            }
             cmd_buf[0] = 0;   /* mark command handled */
             return 1;         /* intercepted */
         }
@@ -1236,18 +1259,17 @@ int handle_vendor_cmd(void) {
     case 0xE5: {
         /* GET_MULTI_MAGNETISM
          * Sub-command 0xFB (TOP_DEADZONE) reads out-of-bounds garbage in stock v309.
-         * Return clean zero (0.00mm) top deadzone across all keys and pass every
-         * other sub-command (including calibration) through untouched.
+         * Serve our own table and pass every other sub-command (including
+         * calibration) through untouched.
          */
         if (cmd_buf[3] == 0xFBu) {
+            uint32_t page = cmd_buf[5];
             /* The 64-byte response payload starts at cmd_buf[2] (frame byte 0),
-             * exactly like GET_CAL_LATCH/GET_RAW_ADC below. Zeroing from [4]
-             * left the request echo (0xE5,0xFB) as key 0's value -> 0xFBE5
-             * (64485), the very junk this interception exists to remove, and
-             * left the last three keys stale. */
-            volatile uint32_t *resp = (volatile uint32_t *)&cmd_buf[2];
-            for (uint32_t i = 0u; i < 16u; i++) {
-                resp[i] = 0u;
+             * exactly like GET_CAL_LATCH/GET_RAW_ADC below. */
+            volatile uint16_t *resp = (volatile uint16_t *)&cmd_buf[2];
+            for (uint32_t i = 0u; i < 32u; i++) {
+                uint32_t idx = (page * 32u) + i;
+                resp[i] = (idx < 84u) ? g_top_dz[idx] : 0u;
             }
             cmd_buf[0] = 0;
             return 1;
