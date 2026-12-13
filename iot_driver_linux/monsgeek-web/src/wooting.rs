@@ -26,9 +26,19 @@ pub struct ImportPlan {
     pub code: String,
     pub device: Option<u64>,
     pub keys: Vec<ImportKey>,
+    pub remap: Vec<RemapEntry>,
     /// Positions the source profile sets that have no matching key here.
     pub skipped_positions: usize,
     pub notes: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemapEntry {
+    pub index: u8,
+    pub name: String,
+    pub usage: u8,
+    pub usage_name: String,
 }
 
 #[derive(Serialize)]
@@ -116,6 +126,60 @@ fn round2(value: f32) -> f32 {
 /// releases `sensitivity` below actuation, never above 0.10 mm.
 fn rt_release(actuation: f32, sensitivity: f32) -> f32 {
     round2((actuation - sensitivity).max(0.10))
+}
+
+/// A remap is only worth writing when the profile's usage differs from what
+/// the key already emits. An unknown factory keycode is not a difference.
+fn remap_needed(factory: Option<u8>, usage: u8) -> bool {
+    matches!(factory, Some(factory) if factory != usage)
+}
+
+/// Wooting matrix position -> key name on this board.
+///
+/// Reconstructed from the standard 60% ANSI layout and checked against the
+/// base-layer defaults of a real 60HE profile: every unmodified position
+/// matched. The two extra positions some Wooting models carry (row 3 col 12,
+/// row 4 col 1) and the Fn key are deliberately absent.
+const WOOTING_POSITIONS: &[(u8, u8, &str)] = &[
+    // Row 1: Esc, digits, -, =, Backspace
+    (1, 0, "Esc"), (1, 1, "1"), (1, 2, "2"), (1, 3, "3"), (1, 4, "4"),
+    (1, 5, "5"), (1, 6, "6"), (1, 7, "7"), (1, 8, "8"), (1, 9, "9"),
+    (1, 10, "0"), (1, 11, "-"), (1, 12, "="), (1, 13, "Backspace"),
+    // Row 2: Tab, QWERTY row, brackets, backslash
+    (2, 0, "Tab"), (2, 1, "Q"), (2, 2, "W"), (2, 3, "E"), (2, 4, "R"),
+    (2, 5, "T"), (2, 6, "Y"), (2, 7, "U"), (2, 8, "I"), (2, 9, "O"),
+    (2, 10, "P"), (2, 11, "["), (2, 12, "]"), (2, 13, "\\"),
+    // Row 3: CapsLock, home row, ; and '
+    (3, 0, "CapsLock"), (3, 1, "A"), (3, 2, "S"), (3, 3, "D"), (3, 4, "F"),
+    (3, 5, "G"), (3, 6, "H"), (3, 7, "J"), (3, 8, "K"), (3, 9, "L"),
+    (3, 10, ";"), (3, 11, "'"), (3, 13, "Enter"),
+    // Row 4: LShift, bottom letters, punctuation, RShift
+    (4, 0, "LShift"), (4, 2, "Z"), (4, 3, "X"), (4, 4, "C"), (4, 5, "V"),
+    (4, 6, "B"), (4, 7, "N"), (4, 8, "M"), (4, 9, ","), (4, 10, "."),
+    (4, 11, "/"), (4, 13, "RShift"),
+    // Row 5: modifiers and Space
+    (5, 0, "LCtrl"), (5, 1, "LMeta"), (5, 2, "LAlt"), (5, 6, "Space"),
+    (5, 10, "RAlt"), (5, 11, "Application"), (5, 12, "RCtrl"),
+];
+
+fn wooting_position_name(row: u8, col: u8) -> Option<&'static str> {
+    WOOTING_POSITIONS
+        .iter()
+        .find(|&&(r, c, _)| r == row && c == col)
+        .map(|&(_, _, name)| name)
+}
+
+/// Reverse of [`our_key_name`]: the HID usage a matrix key name stands for.
+/// Used when the device database has no factory keycode table.
+fn usage_for_key_name(name: &str) -> Option<u8> {
+    if name.is_empty() || name == "?" {
+        return None;
+    }
+    (0u16..=255).find_map(|usage| {
+        let candidate = our_key_name(usage as u8);
+        (!candidate.is_empty() && candidate.eq_ignore_ascii_case(name))
+            .then_some(usage as u8)
+    })
 }
 
 /// HID usage name translated to this board's matrix naming.
@@ -263,6 +327,40 @@ pub fn build_plan(
         }
     }
 
+    // Key remap: only entries that differ from this board's factory keycode,
+    // so importing a profile does not rewrite keys it left alone.
+    let mut remap_out = Vec::new();
+    let mut remap_seen = std::collections::BTreeSet::new();
+    let mut remap_unknown_default = 0usize;
+    for entry in remap {
+        let Some(pos) = position(entry) else { continue };
+        let Some(name) = wooting_position_name(pos.row, pos.col) else { continue };
+        let Some(index) = kb.matrix_key_index(name) else { continue };
+        let byte = entry.get("value").and_then(Value::as_u64).unwrap_or(0) as u8;
+        let Some(usage) = usage_from_byte(byte) else { continue };
+        let usage_name = our_key_name(usage);
+        if usage_name.is_empty() {
+            continue;
+        }
+        let factory = kb
+            .matrix_default(index as usize)
+            .or_else(|| usage_for_key_name(kb.matrix_key_name(index as usize)));
+        if !remap_needed(factory, usage) {
+            if factory.is_none() {
+                remap_unknown_default += 1;
+            }
+            continue;
+        }
+        if remap_seen.insert(index) {
+            remap_out.push(RemapEntry {
+                index,
+                name: kb.matrix_key_name(index as usize).to_string(),
+                usage,
+                usage_name: usage_name.to_string(),
+            });
+        }
+    }
+
     let mut notes = Vec::new();
     if per_key_rt_seen && !rapid_trigger_enabled {
         notes.push(
@@ -275,11 +373,16 @@ pub fn build_plan(
             "Wooting has one RT sensitivity ({sensitivity:.2} mm); it is applied to both the press and lift thresholds, and release is derived as actuation minus that band."
         ));
     }
-    notes.push("Key remap, RGB, DKS and gamepad settings are not imported.".to_string());
+    if remap_unknown_default > 0 {
+        notes.push(format!(
+            "{remap_unknown_default} remap position(s) skipped: this board's factory keycode is unknown."
+        ));
+    }
+    notes.push("RGB, DKS and gamepad settings are not imported.".to_string());
 
-    if keys.is_empty() {
+    if keys.is_empty() && remap_out.is_empty() {
         return Err(
-            "nothing to import: the profile has no actuation or Rapid Trigger settings on keys this board has"
+            "nothing to import: the profile has no actuation, Rapid Trigger or remap settings on keys this board has"
                 .into(),
         );
     }
@@ -296,6 +399,7 @@ pub fn build_plan(
             .and_then(|t| t.get("device"))
             .and_then(Value::as_u64),
         keys: keys.into_values().collect(),
+        remap: remap_out,
         skipped_positions,
         notes,
     })
@@ -335,5 +439,21 @@ mod tests {
         assert_eq!(rt_release(1.0, 0.15), 0.85);
         assert_eq!(rt_release(0.2, 0.15), 0.1);
         assert_eq!(rt_release(3.0, 0.5), 2.5);
+    }
+
+    #[test]
+    fn remap_only_when_it_differs_and_is_known() {
+        assert!(!remap_needed(Some(4), 4));
+        assert!(remap_needed(Some(4), 5));
+        assert!(!remap_needed(None, 5));
+    }
+
+    #[test]
+    fn key_names_roundtrip_to_usages() {
+        assert_eq!(usage_for_key_name("A"), Some(4));
+        assert_eq!(usage_for_key_name("Esc"), Some(41));
+        assert_eq!(usage_for_key_name("Space"), Some(44));
+        assert_eq!(usage_for_key_name("LMeta"), Some(227));
+        assert_eq!(usage_for_key_name(""), None);
     }
 }

@@ -1258,7 +1258,7 @@
       <div class="card-hdr">
         <div>
           <h2>Import Wooting Profile</h2>
-          <p class="sub">Paste a Wooting profile code or link. Per-key actuation and Rapid Trigger are imported; remap, RGB, DKS and gamepad settings are not.</p>
+          <p class="sub">Paste a Wooting profile code or link. Per-key actuation, Rapid Trigger and key remap are imported; RGB, DKS and gamepad settings are not.</p>
         </div>
       </div>
       <div class="btn-row">
@@ -3496,11 +3496,13 @@ document.getElementById("wootingFetchBtn").onclick = async () => {
   try {
     wootingPlan = await api("/api/import/wooting", "POST", { code });
     const n = wootingPlan.keys.length;
+    const r = (wootingPlan.remap || []).length;
     wootingSummary().textContent =
       `${wootingPlan.name}: ${n} key(s) with settings` +
+      (r ? `, ${r} remap(s)` : "") +
       (wootingPlan.skippedPositions ? `, ${wootingPlan.skippedPositions} position(s) skipped` : "") +
       (wootingPlan.notes.length ? ` — ${wootingPlan.notes.join(" ")}` : "");
-    document.getElementById("wootingApplyBtn").style.display = n ? "" : "none";
+    document.getElementById("wootingApplyBtn").style.display = n || r ? "" : "none";
   } catch (err) {
     wootingPlan = null;
     document.getElementById("wootingApplyBtn").style.display = "none";
@@ -3529,9 +3531,19 @@ document.getElementById("wootingApplyBtn").onclick = async () => {
         rt: k.rapidTrigger,
       });
     }
-    toast(`Imported ${plan.keys.length} key(s) from ${plan.name}`);
+    const remap = plan.remap || [];
+    const profile = state.snap ? state.snap.profile : 0;
+    for (let i = 0; i < remap.length; i++) {
+      const e = remap[i];
+      wootingSummary().textContent = `Remapping ${i + 1}/${remap.length}: ${e.name} → ${e.usageName}…`;
+      await api("/api/layers", "POST", {
+        profile, layer: 0, fn_sys: null, key: e.index, usage: e.usage,
+      });
+    }
+    toast(`Imported ${plan.keys.length} key(s) and ${remap.length} remap(s) from ${plan.name}`);
     queueRefresh();
-    wootingSummary().textContent = `${plan.name}: imported ${plan.keys.length} key(s).`;
+    wootingSummary().textContent =
+      `${plan.name}: imported ${plan.keys.length} key(s) and ${remap.length} remap(s).`;
     btn.style.display = "none";
     wootingPlan = null;
   } catch (err) {
