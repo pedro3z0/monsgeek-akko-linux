@@ -40,6 +40,17 @@ struct ProfileReq {
 }
 
 #[derive(Deserialize)]
+struct KeyPeak {
+    index: u8,
+    value: u16,
+}
+
+#[derive(Deserialize)]
+struct CalibrationPeaksReq {
+    peaks: Vec<KeyPeak>,
+}
+
+#[derive(Deserialize)]
 struct RateReq {
     hz: u16,
 }
@@ -430,8 +441,17 @@ fn handle_connection(
         ("GET", "/api/gamepad") => Ok(json!({
             "ok": true,
             "running": crate::gamepad::is_running(),
+            "per_key_max": crate::gamepad::has_per_key_max(),
             "settings": crate::gamepad::get_settings(),
         })),
+        ("POST", "/api/gamepad/calibration") => {
+            parse_json::<CalibrationPeaksReq>(&req.body).and_then(|r| {
+                let peaks: Vec<(u8, u16)> =
+                    r.peaks.into_iter().map(|p| (p.index, p.value)).collect();
+                crate::gamepad::set_per_key_max(&peaks)?;
+                Ok(json!({ "ok": true, "per_key_max": crate::gamepad::has_per_key_max() }))
+            })
+        }
         ("POST", "/api/gamepad") => {
             parse_json::<crate::gamepad::GamepadSettings>(&req.body).and_then(|settings| {
                 // Drop the board request lock before the mapper thread starts

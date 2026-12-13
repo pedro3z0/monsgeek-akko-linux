@@ -544,6 +544,19 @@
       <div class="kbd-frame">
         <div class="kbd-rows" id="kbdRows"></div>
       </div>
+
+      <div class="live-gauge" id="liveGauge" style="margin-top:12px;">
+        <div class="lg-head"><span id="lgKey">Live Depth</span><span class="pill" id="lgState">idle</span></div>
+        <div class="lg-track">
+          <div class="lg-fill" id="lgFill"></div>
+          <div class="lg-mark rel" id="lgRel" style="left:0"></div>
+          <div class="lg-mark act" id="lgAct" style="left:0"></div>
+          <div class="lg-mark rtp" id="lgRtp" style="left:0"></div>
+          <div class="lg-mark rtl" id="lgRtl" style="left:0"></div>
+        </div>
+        <div class="lg-read"><span id="lgMm">0.00 mm</span><span id="lgVal">0%</span></div>
+      </div>
+
       <div class="btn-row" style="margin-top:10px;justify-content:space-between;">
         <span class="sub">White dot = Rapid Trigger &nbsp;&bull;&nbsp; Grey dot = SnapTap &nbsp;&bull;&nbsp; Amber dot = Priority Scan (max 5) &nbsp;&bull;&nbsp; Number = Actuation (mm) &nbsp;&bull;&nbsp; Tick = actuation point &nbsp;&bull;&nbsp; Amber bar = past actuation</span>
       </div>
@@ -671,18 +684,6 @@
 
       <div class="two-col">
         <div>
-          <div class="live-gauge" id="liveGauge">
-            <div class="lg-head"><span id="lgKey">Live Depth</span><span class="pill" id="lgState">idle</span></div>
-            <div class="lg-track">
-              <div class="lg-fill" id="lgFill"></div>
-              <div class="lg-mark rel" id="lgRel" style="left:0"></div>
-              <div class="lg-mark act" id="lgAct" style="left:0"></div>
-              <div class="lg-mark rtp" id="lgRtp" style="left:0"></div>
-              <div class="lg-mark rtl" id="lgRtl" style="left:0"></div>
-            </div>
-            <div class="lg-read"><span id="lgMm">0.00 mm</span><span id="lgVal">0%</span></div>
-          </div>
-
           <div class="slider-row">
             <div>
               <div class="slider-label">Actuation Point</div>
@@ -2808,6 +2809,12 @@ document.getElementById("calMaxFinishBtn").onclick = async () => {
   finishBtn.disabled = true;
   try {
     await api("/api/calibrate/max/finish", "POST", {});
+    // Feed the sweep's per-key peaks to the gamepad normalizer so each key
+    // scales by its own full travel instead of one global value.
+    const peaks = [...state.calPeaks].map(([index, value]) => ({ index, value }));
+    if (peaks.length) {
+      try { await api("/api/gamepad/calibration", "POST", { peaks }); } catch (_) {}
+    }
     document.getElementById("calMaxStartBtn").disabled = false;
     setCalStep("calStepMax", "done");
     setCalPill("Saved");

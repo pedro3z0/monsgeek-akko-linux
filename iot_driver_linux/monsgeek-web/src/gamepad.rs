@@ -191,7 +191,10 @@ impl GamepadRuntime {
         let curve_mix = settings.curve_mix;
         let max_travel = settings.max_travel_mm;
         let min_travel = settings.min_travel_mm;
-        let span = (max_travel - min_travel).max(0.1);
+        // Per-key calibrated full travel (raw units) beats one global value.
+        let per_key_max = lock(&PER_KEY_MAX).clone();
+        let min_raw = (min_travel * factor).max(0.0);
+        let default_max_raw = (max_travel * factor).max(min_raw + 1.0);
 
         let handle = thread::Builder::new()
             .name("monsgeek-gamepad".into())
@@ -205,8 +208,13 @@ impl GamepadRuntime {
                                 depth_raw,
                             } = ts.event
                             {
-                                let depth = (((depth_raw as f32 / factor) - min_travel)
-                                    / span)
+                                let pk = per_key_max
+                                    .get(key_index as usize)
+                                    .copied()
+                                    .unwrap_or(0) as f32;
+                                let max_raw = if pk > 50.0 { pk } else { default_max_raw };
+                                let depth = ((depth_raw as f32 - min_raw)
+                                    / (max_raw - min_raw).max(1.0))
                                     .clamp(0.0, 1.0);
                                 depths[key_index as usize & 127] = depth;
 
@@ -280,6 +288,58 @@ impl Drop for GamepadRuntime {
 static SETTINGS: LazyLock<Mutex<GamepadSettings>> =
     LazyLock::new(|| Mutex::new(GamepadSettings::load().unwrap_or_default()));
 static RUNTIME: Mutex<Option<GamepadRuntime>> = Mutex::new(None);
+
+/// Highest matrix position we keep a calibrated travel for.
+const MAX_POSITIONS: usize = 128;
+
+/// Per-key full-travel values (raw 0.01 mm units) captured by the max
+/// calibration sweep. Index = matrix position. Empty/zero entries fall back to
+/// the global Max Travel setting.
+static PER_KEY_MAX: LazyLock<Mutex<Vec<u16>>> =
+    LazyLock::new(|| Mutex::new(load_per_key_max()));
+
+fn per_key_path() -> Option<std::path::PathBuf> {
+    dirs::config_dir().map(|d| d.join("monsgeek").join("calibration_max.json"))
+}
+
+fn load_per_key_max() -> Vec<u16> {
+    let Some(path) = per_key_path() else {
+        return vec![0; MAX_POSITIONS];
+    };
+    let Ok(bytes) = std::fs::read(path) else {
+        return vec![0; MAX_POSITIONS];
+    };
+    let mut v: Vec<u16> = serde_json::from_slice(&bytes).unwrap_or_default();
+    v.resize(MAX_POSITIONS, 0);
+    v
+}
+
+/// Merge a calibration sweep's peaks into the stored per-key travel table.
+pub fn set_per_key_max(peaks: &[(u8, u16)]) -> Result<(), String> {
+    let mut guard = lock(&PER_KEY_MAX);
+    if guard.len() < MAX_POSITIONS {
+        guard.resize(MAX_POSITIONS, 0);
+    }
+    for &(idx, value) in peaks {
+        let i = idx as usize;
+        if i < MAX_POSITIONS {
+            guard[i] = guard[i].max(value);
+        }
+    }
+    if let Some(path) = per_key_path() {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let json = serde_json::to_vec(&*guard).map_err(|e| e.to_string())?;
+        std::fs::write(path, json).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Whether at least one key has a plausible calibrated full travel.
+pub fn has_per_key_max() -> bool {
+    lock(&PER_KEY_MAX).iter().any(|&v| v > 50)
+}
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
