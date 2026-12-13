@@ -1523,6 +1523,35 @@ impl KeyboardInterface {
         )
     }
 
+    /// Set the top deadzone for a single key via per-key `set_magnetism_simple`.
+    ///
+    /// Guarded like the all-keys setter: stock v309 mis-indexes `0xFB`, so only
+    /// firmware that is known to handle it (the MONSMOD patch) may be written.
+    pub fn set_top_deadzone_key(
+        &self,
+        key_index: u8,
+        travel: TravelDepth,
+    ) -> Result<(), KeyboardError> {
+        if !self.has_magnetism {
+            return Err(KeyboardError::NotSupported(
+                "Device does not have Hall Effect switches".into(),
+            ));
+        }
+        let supported = self.get_version().map(|v| v.raw >= 1024).unwrap_or(false)
+            || self.get_patch_info().map(|p| p.is_some()).unwrap_or(false);
+        if !supported {
+            return Err(KeyboardError::NotSupported(
+                "top deadzone (0xFB) needs firmware >= 1024 or the MONSMOD patch".into(),
+            ));
+        }
+        self.set_magnetism_simple(
+            mag_cmd::TOP_DEADZONE,
+            key_index,
+            true,
+            &travel.raw().to_le_bytes(),
+        )
+    }
+
     /// Set the bottom deadzone for all keys — the distance from the bottom of
     /// travel that is ignored.
     pub fn set_bottom_deadzone_all(&self, travel: TravelDepth) -> Result<(), KeyboardError> {

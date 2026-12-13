@@ -8,10 +8,10 @@ use serde_json::{Value, json};
 
 use crate::board::{
     self, BoardContext, apply_dks, apply_key_settings, apply_led_settings, apply_modtap,
-    apply_options, apply_priority_preset, apply_rate, apply_top_deadzone, hid_usage_list,
-    keys_columns, parse_hex_rgb, parse_mode, poll_max_calibration, read_dks, read_key_colors,
-    read_layer, read_modtap_times, read_snapshot, restore_layer_view, run_bench,
-    run_rest_calibration, sample_depth_burst, update_key_colors, write_layer_key,
+    apply_options, apply_priority_preset, apply_rate, hid_usage_list, keys_columns, parse_hex_rgb,
+    parse_mode, poll_max_calibration, read_dks, read_key_colors, read_layer, read_modtap_times,
+    read_snapshot, restore_layer_view, run_bench, run_rest_calibration, sample_depth_burst,
+    update_key_colors, write_layer_key,
 };
 
 const UI_HTML: &str = include_str!("ui.html");
@@ -98,11 +98,6 @@ struct ModTapReq {
 }
 
 #[derive(Deserialize)]
-struct TopDeadzoneReq {
-    mm: f32,
-}
-
-#[derive(Deserialize)]
 struct KeyReq {
     keys: Vec<u8>,
     actuation_mm: Option<f32>,
@@ -110,6 +105,7 @@ struct KeyReq {
     rt_press_mm: Option<f32>,
     rt_lift_mm: Option<f32>,
     bottom_deadzone_mm: Option<f32>,
+    top_deadzone_mm: Option<f32>,
     mode: Option<String>,
     rt: Option<bool>,
 }
@@ -609,18 +605,13 @@ fn handle_connection(
             with_board(state, |ctx| apply_modtap(ctx, r.key, r.ms, r.tap, r.hold))
                 .map(|ms| json!({ "ok": true, "ms": ms }))
         }),
-        ("POST", "/api/top-deadzone") => parse_json::<TopDeadzoneReq>(&req.body)
-            .and_then(|r| {
-                with_board(state, |ctx| apply_top_deadzone(ctx, r.mm))
-                    .map(|mm| json!({ "ok": true, "mm": mm }))
-            }),
         ("POST", "/api/key") => parse_json::<KeyReq>(&req.body).and_then(|r| {
             let parsed_mode = match r.mode.as_deref() {
                 Some(m) => Some(parse_mode(m)?),
                 None => None,
             };
             audit(format!(
-                "key {:?} act={:?} rel={:?} rt={:?} rtp={:?} rtl={:?} bdz={:?} mode={:?}",
+                "key {:?} act={:?} rel={:?} rt={:?} rtp={:?} rtl={:?} bdz={:?} tdz={:?} mode={:?}",
                 r.keys,
                 r.actuation_mm,
                 r.release_mm,
@@ -628,6 +619,7 @@ fn handle_connection(
                 r.rt_press_mm,
                 r.rt_lift_mm,
                 r.bottom_deadzone_mm,
+                r.top_deadzone_mm,
                 r.mode
             ));
             with_board(state, |ctx| {
@@ -639,6 +631,7 @@ fn handle_connection(
                     r.rt_press_mm,
                     r.rt_lift_mm,
                     r.bottom_deadzone_mm,
+                    r.top_deadzone_mm,
                     parsed_mode,
                     r.rt,
                 )

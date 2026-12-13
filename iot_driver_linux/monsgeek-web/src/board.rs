@@ -148,6 +148,7 @@ pub struct KeySnapshot {
     pub rt_press_mm: f32,
     pub rt_lift_mm: f32,
     pub bottom_deadzone_mm: f32,
+    pub top_deadzone_mm: f32,
     pub mode: String,
     pub rapid_trigger: bool,
     pub snaptap_partner: Option<u8>,
@@ -185,8 +186,6 @@ pub struct StatusSnapshot {
     pub priority_cols: Vec<u8>,
     pub patch: Option<PatchSnapshot>,
     pub options: OptionsSnapshot,
-    /// Global top deadzone: travel this close to rest is ignored.
-    pub top_deadzone_mm: f32,
     pub keys: Vec<KeySnapshot>,
     /// Actuation ceiling for this board (3.4 mm on the FUN60 Pro).
     pub max_travel_mm: f32,
@@ -872,6 +871,10 @@ pub fn read_snapshot(ctx: &BoardContext) -> Result<StatusSnapshot, KeyboardError
             rt_press_mm: TravelDepth::from_raw(rtp_raw).to_mm(prec),
             rt_lift_mm: TravelDepth::from_raw(rtl_raw).to_mm(prec),
             bottom_deadzone_mm: TravelDepth::from_raw(bdz_raw).to_mm(prec),
+            top_deadzone_mm: TravelDepth::from_raw(
+                all.top_deadzone.get(idx).copied().unwrap_or(0),
+            )
+            .to_mm(prec),
             mode: mode_name(mb.base).to_string(),
             rapid_trigger: mb.rapid_trigger,
             snaptap_partner: partner,
@@ -899,10 +902,6 @@ pub fn read_snapshot(ctx: &BoardContext) -> Result<StatusSnapshot, KeyboardError
         priority_keys,
         priority_cols,
         max_travel_mm: ctx.max_travel_mm,
-        top_deadzone_mm: TravelDepth::from_raw(
-            all.top_deadzone.iter().copied().max().unwrap_or(0),
-        )
-        .to_mm(prec),
         patch: patch.map(|p| {
             let standard_rt = p.capabilities & (1 << 7) != 0;
             let turbo = p.has_turbo();
@@ -1107,6 +1106,7 @@ pub fn apply_key_settings(
     rt_press_mm: Option<f32>,
     rt_lift_mm: Option<f32>,
     bottom_dz_mm: Option<f32>,
+    top_dz_mm: Option<f32>,
     mode: Option<KeyMode>,
     rt: Option<bool>,
 ) -> Result<(), KeyboardError> {
@@ -1137,6 +1137,7 @@ pub fn apply_key_settings(
         ("rt press", rt_press_mm),
         ("rt lift", rt_lift_mm),
         ("bottom deadzone", bottom_dz_mm),
+        ("top deadzone", top_dz_mm),
     ] {
         if let Some(v) = value {
             if !v.is_finite() || v < 0.0 || v > max_mm {
@@ -1195,6 +1196,10 @@ pub fn apply_key_settings(
         if let Some(bdz) = bottom_dz_mm {
             ctx.kb
                 .set_bottom_deadzone_key(idx, TravelDepth::from_mm(bdz, prec))?;
+        }
+        if let Some(tdz) = top_dz_mm {
+            ctx.kb
+                .set_top_deadzone_key(idx, TravelDepth::from_mm(tdz, prec))?;
         }
     }
     Ok(())
@@ -1309,14 +1314,6 @@ pub fn apply_modtap(
             .map_err(|e| e.to_string())?;
     }
     Ok(applied)
-}
-
-pub fn apply_top_deadzone(ctx: &BoardContext, mm: f32) -> Result<f32, String> {
-    let mm = mm.clamp(0.0, ctx.max_travel_mm);
-    ctx.kb
-        .set_top_deadzone_all(TravelDepth::from_mm(mm, ctx.precision))
-        .map_err(|e| e.to_string())?;
-    Ok(mm)
 }
 
 pub fn apply_rate(ctx: &BoardContext, hz: u16) -> Result<(), String> {

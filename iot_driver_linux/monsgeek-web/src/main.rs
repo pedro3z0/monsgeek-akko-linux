@@ -484,6 +484,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 rt_press,
                 rt_lift,
                 bottom_deadzone,
+                None,
                 parsed_mode,
                 rt,
             )?;

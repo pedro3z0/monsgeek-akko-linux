@@ -848,6 +848,18 @@
               <span class="sub">mm</span>
             </div>
           </div>
+
+          <div class="slider-row">
+            <div>
+              <div class="slider-label">Top Deadzone</div>
+              <div class="slider-desc">Ignores travel this close to rest. Raise it if shallow actuation fires on its own.</div>
+            </div>
+            <div class="slider-ctrl">
+              <input type="range" id="kTdzRange" min="0.00" max="1.00" step="0.01" value="0.00" />
+              <input type="number" id="kTdz" min="0.00" max="1.00" step="0.01" value="0.00" />
+              <span class="sub">mm</span>
+            </div>
+          </div>
         </div>
 
         <div>
@@ -1166,18 +1178,6 @@
           </div>
           <label class="toggle"><input type="checkbox" id="antiMistouchChk" /> Enabled</label>
         </div>
-
-        <div class="setting-row">
-          <div>
-            <div class="slider-label">Top Deadzone (all keys)</div>
-            <div class="slider-desc">Ignores travel this close to rest. Raise it if shallow actuation (0.1–0.2 mm) fires on its own.</div>
-          </div>
-          <div class="slider-ctrl">
-            <input type="range" id="topDzRange" min="0" max="1" step="0.01" value="0" />
-            <input type="number" id="topDz" min="0" max="1" step="0.01" value="0" />
-            <span class="sub">mm</span>
-          </div>
-        </div>
       </div>
 
       <div class="card" id="calCard">
@@ -1345,6 +1345,7 @@ const state = {
   pickGamepadControl: null,
   modeEdited: false,
   bdzEdited: false,
+  tdzEdited: false,
   liveDepthOn: false,
   mutating: false,
   refreshing: false,
@@ -1489,10 +1490,10 @@ function linkRangeAndNumber(rangeId, numId) {
 }
 linkRangeAndNumber("kActRange", "kAct");
 linkRangeAndNumber("kBdzRange", "kBdz");
+linkRangeAndNumber("kTdzRange", "kTdz");
 linkRangeAndNumber("kRtPressRange", "kRtPress");
 linkRangeAndNumber("kRtLiftRange", "kRtLift");
 linkRangeAndNumber("kRelRange", "kRel");
-linkRangeAndNumber("topDzRange", "topDz");
 linkRangeAndNumber("gpDeadzoneRange", "gpDeadzone");
 linkRangeAndNumber("gpCurveRange", "gpCurve");
 linkRangeAndNumber("gpCurveMixRange", "gpCurveMix");
@@ -1503,6 +1504,9 @@ linkRangeAndNumber("gpSmoothBetaRange", "gpSmoothBeta");
 // settle), so only push it when the user actually touched the field.
 for (const id of ["kBdz", "kBdzRange"]) {
   document.getElementById(id).addEventListener("input", () => { state.bdzEdited = true; });
+}
+for (const id of ["kTdz", "kTdzRange"]) {
+  document.getElementById(id).addEventListener("input", () => { state.tdzEdited = true; });
 }
 
 function renderStatus(snap) {
@@ -1639,8 +1643,6 @@ function renderStatus(snap) {
 
   document.getElementById("rtStabSel").value = String(snap.options.rt_stability);
   document.getElementById("antiMistouchChk").checked = !!snap.options.anti_mistouch;
-  document.getElementById("topDz").value = Number(snap.top_deadzone_mm ?? 0).toFixed(2);
-  document.getElementById("topDzRange").value = snap.top_deadzone_mm ?? 0;
   if (snap.led) {
     const modeEl = document.getElementById("ledModeSel");
     if ([...modeEl.options].some(o => Number(o.value) === snap.led.mode)) {
@@ -1978,6 +1980,7 @@ function syncInspector() {
   };
   setPair("kActRange", "kAct", first.actuation_mm);
   setPair("kBdzRange", "kBdz", first.bottom_deadzone_mm);
+  setPair("kTdzRange", "kTdz", first.top_deadzone_mm);
   setPair("kRtPressRange", "kRtPress", first.rt_press_mm);
   setPair("kRtLiftRange", "kRtLift", first.rt_lift_mm);
   setPair("kRelRange", "kRel", first.release_mm);
@@ -2630,13 +2633,15 @@ document.getElementById("applyKeyBtn").onclick = async () => {
     payload.mode = first.mode;
   }
   if (state.bdzEdited) payload.bottom_deadzone_mm = num("kBdz");
+  if (state.tdzEdited) payload.top_deadzone_mm = num("kTdz");
 
   // Snapshot the old rows so a failed write can be rolled back.
   const prev = keys.map(i => {
     const k = byIdx.get(i);
     return k
       ? { k, act: k.actuation_mm, rel: k.release_mm, rtp: k.rt_press_mm,
-          rtl: k.rt_lift_mm, bdz: k.bottom_deadzone_mm, rt: k.rapid_trigger, mode: k.mode }
+          rtl: k.rt_lift_mm, bdz: k.bottom_deadzone_mm, tdz: k.top_deadzone_mm,
+          rt: k.rapid_trigger, mode: k.mode }
       : null;
   });
 
@@ -2653,10 +2658,12 @@ document.getElementById("applyKeyBtn").onclick = async () => {
       k.rapid_trigger = payload.rt;
       if (payload.mode !== undefined) k.mode = payload.mode;
       if (payload.bottom_deadzone_mm !== undefined) k.bottom_deadzone_mm = payload.bottom_deadzone_mm;
+      if (payload.top_deadzone_mm !== undefined) k.top_deadzone_mm = payload.top_deadzone_mm;
     }
   });
   state.modeEdited = false;
   state.bdzEdited = false;
+  state.tdzEdited = false;
 
   state.mutating = true;
   const btn = document.getElementById("applyKeyBtn");
@@ -2676,6 +2683,7 @@ document.getElementById("applyKeyBtn").onclick = async () => {
         p.k.rt_press_mm = p.rtp;
         p.k.rt_lift_mm = p.rtl;
         p.k.bottom_deadzone_mm = p.bdz;
+        p.k.top_deadzone_mm = p.tdz;
         p.k.rapid_trigger = p.rt;
         p.k.mode = p.mode;
       }
@@ -3171,9 +3179,6 @@ document.getElementById("saveOptsBtn").onclick = async () => {
       s.options.rt_stability = r.rt_stability;
       s.options.anti_mistouch = r.anti_mistouch;
     });
-    const dz = Number(document.getElementById("topDz").value) || 0;
-    const r2 = await api("/api/top-deadzone", "POST", { mm: dz });
-    patchSnap(s => { s.top_deadzone_mm = r2.mm; });
     toast("Settings saved");
   } catch (err) { toast(err.message, true); }
   finally { state.mutating = false; }
@@ -3519,6 +3524,7 @@ document.getElementById("layerBackupBtn").onclick = async () => {
         rt_press_mm: k.rt_press_mm,
         rt_lift_mm: k.rt_lift_mm,
         bottom_deadzone_mm: k.bottom_deadzone_mm,
+        top_deadzone_mm: k.top_deadzone_mm,
         mode: k.mode,
         rt: k.rapid_trigger,
       })),
@@ -3594,6 +3600,7 @@ document.getElementById("layerRestoreFile").onchange = async (e) => {
           rt_press_mm: k.rt_press_mm,
           rt_lift_mm: k.rt_lift_mm,
           bottom_deadzone_mm: k.bottom_deadzone_mm,
+          top_deadzone_mm: k.top_deadzone_mm,
           mode: k.mode,
           rt: k.rt,
         });
