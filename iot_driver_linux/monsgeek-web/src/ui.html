@@ -472,6 +472,20 @@
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation: none !important; transition: none !important; }
   }
+  /* Live depth gauge */
+  .live-gauge { margin-bottom: 14px; padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel-2); }
+  .lg-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; font-weight: 600; }
+  .lg-track { position: relative; height: 18px; border-radius: 9px; background: #15151a; overflow: hidden; }
+  .lg-fill { position: absolute; left: 0; top: 0; bottom: 0; width: 0%; background: linear-gradient(90deg, #3d8f73, #7ad17a); transition: width .05s linear; }
+  .lg-fill.hot { background: linear-gradient(90deg, #d98a1a, #f45); }
+  .lg-mark { position: absolute; top: 0; bottom: 0; width: 2px; background: #888; }
+  .lg-mark.act { background: var(--warn); width: 3px; }
+  .lg-mark.rel { background: #6af; }
+  .lg-mark.rtp { background: #fff; opacity: .55; }
+  .lg-mark.rtl { background: #fff; opacity: .3; }
+  .lg-read { display: flex; justify-content: space-between; margin-top: 6px; font-variant-numeric: tabular-nums; }
+  .keycap.pressed { box-shadow: inset 0 0 0 2px #6f6; }
+  .keycap.held { box-shadow: inset 0 0 0 2px #fd3; }
 </style>
 </head>
 <body>
@@ -646,6 +660,18 @@
 
       <div class="two-col">
         <div>
+          <div class="live-gauge" id="liveGauge">
+            <div class="lg-head"><span id="lgKey">Live Depth</span><span class="pill" id="lgState">idle</span></div>
+            <div class="lg-track">
+              <div class="lg-fill" id="lgFill"></div>
+              <div class="lg-mark rel" id="lgRel" style="left:0"></div>
+              <div class="lg-mark act" id="lgAct" style="left:0"></div>
+              <div class="lg-mark rtp" id="lgRtp" style="left:0"></div>
+              <div class="lg-mark rtl" id="lgRtl" style="left:0"></div>
+            </div>
+            <div class="lg-read"><span id="lgMm">0.00 mm</span><span id="lgVal">0%</span></div>
+          </div>
+
           <div class="slider-row">
             <div>
               <div class="slider-label">Actuation Point</div>
@@ -1763,6 +1789,41 @@ function patchSnap(mut) {
   renderStatus(state.snap);
 }
 
+// Large live gauge for the selected key: depth plus every configured marker.
+function updateLiveGauge() {
+  const maxMm = state.snap?.max_travel_mm || 3.4;
+  const idx = state.selected.size ? [...state.selected][0] : null;
+  const k = idx === null ? null : (state.snap?.keys || []).find((x) => x.index === idx);
+  const held = idx === null ? null : state.depthHold.get(idx);
+  const mm = held ? held.mm : 0;
+  const heldFor = held ? performance.now() - held.at : 0;
+  const pct = Math.max(0, Math.min(100, (mm / maxMm) * 100));
+  const pos = (m) => `${Math.max(0, Math.min(100, (m / maxMm) * 100))}%`;
+
+  document.getElementById("lgKey").textContent = k ? `${k.name} (#${k.index})` : "Live Depth";
+  const fill = document.getElementById("lgFill");
+  fill.style.width = `${pct}%`;
+  fill.classList.toggle("hot", !!k && k.actuation_mm > 0 && mm >= k.actuation_mm);
+  document.getElementById("lgAct").style.left = pos(k ? k.actuation_mm : 0);
+  document.getElementById("lgRel").style.left = pos(k ? k.release_mm : 0);
+  document.getElementById("lgRtp").style.left = pos(k ? k.rt_press_mm : 0);
+  document.getElementById("lgRtl").style.left = pos(k ? k.rt_lift_mm : 0);
+  document.getElementById("lgMm").textContent = `${mm.toFixed(2)} mm`;
+  document.getElementById("lgVal").textContent = `${Math.round(pct)}%`;
+
+  const st = document.getElementById("lgState");
+  if (mm <= 0.01) {
+    st.textContent = "released";
+    st.className = "pill";
+  } else if (heldFor > 250) {
+    st.textContent = "held";
+    st.className = "pill";
+  } else {
+    st.textContent = "pressed";
+    st.className = "pill ok";
+  }
+}
+
 function setLiveDepth(enable) {
   const ovBtn = document.getElementById("liveOverlayBtn");
   const monBtn = document.getElementById("depthToggleBtn");
@@ -1817,7 +1878,14 @@ async function scheduleDepthPoll() {
       b.style.transform = `scaleX(${pct / 100})`;
       const act = Number(b.dataset.act || 0);
       b.classList.toggle("hot", act > 0 && mm >= act);
+      // Stock shows press vs held; mirror that on the keycap itself.
+      const cap = b.parentElement;
+      const down = mm > 0.01;
+      const isHeld = down && held && now - held.at > 250;
+      cap.classList.toggle("pressed", down);
+      cap.classList.toggle("held", !!isHeld);
     }
+    updateLiveGauge();
     if (samples.length) {
       const list = document.getElementById("depthList");
       list.innerHTML = "";
