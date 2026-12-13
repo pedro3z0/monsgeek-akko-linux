@@ -933,7 +933,7 @@ impl KeyboardInterface {
         }
         let prev = self
             .depth_users
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
                 Some(n.saturating_sub(1))
             })
             .unwrap_or(0);

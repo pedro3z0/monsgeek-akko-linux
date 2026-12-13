@@ -13,3 +13,5 @@ crate-type = ["rlib", "cdylib"]
 monsgeek-transport = { path = "../monsgeek-transport" }
 monsgeek-keyboard = { path = "../monsgeek-keyboard" }
 tokio = { version = "1", features = ["sync"] }
+# Best-effort real-time priority for the reader thread (no-op where unsupported).
+thread-priority = "1"

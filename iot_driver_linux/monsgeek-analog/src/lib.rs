@@ -246,6 +246,10 @@ impl AnalogReader {
         let handle = thread::Builder::new()
             .name("monsgeek-analog-reader".into())
             .spawn(move || {
+                // Reduce scheduling jitter; fails harmlessly without privileges.
+                let _ = thread_priority::set_current_thread_priority(
+                    thread_priority::ThreadPriority::Max,
+                );
                 while !stop.load(Ordering::Relaxed) {
                     match events.try_recv() {
                         Ok(ts) => {

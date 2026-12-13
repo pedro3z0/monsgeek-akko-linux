@@ -49,35 +49,6 @@ pub enum GamepadControl {
 }
 
 impl GamepadControl {
-    /// All controls, in UI order.
-    pub const ALL: [GamepadControl; 25] = [
-        GamepadControl::XPos,
-        GamepadControl::XNeg,
-        GamepadControl::YPos,
-        GamepadControl::YNeg,
-        GamepadControl::RxPos,
-        GamepadControl::RxNeg,
-        GamepadControl::RyPos,
-        GamepadControl::RyNeg,
-        GamepadControl::LeftTrigger,
-        GamepadControl::RightTrigger,
-        GamepadControl::ButtonA,
-        GamepadControl::ButtonB,
-        GamepadControl::ButtonX,
-        GamepadControl::ButtonY,
-        GamepadControl::ButtonLb,
-        GamepadControl::ButtonRb,
-        GamepadControl::ButtonBack,
-        GamepadControl::ButtonStart,
-        GamepadControl::ButtonGuide,
-        GamepadControl::ButtonL3,
-        GamepadControl::ButtonR3,
-        GamepadControl::DpadUp,
-        GamepadControl::DpadDown,
-        GamepadControl::DpadLeft,
-        GamepadControl::DpadRight,
-    ];
-
     /// The virtual-pad button this control drives, if any.
     pub fn button(self) -> Option<GamepadButton> {
         Some(match self {
@@ -291,6 +262,10 @@ impl GamepadRuntime {
         let handle = thread::Builder::new()
             .name("monsgeek-gamepad".into())
             .spawn(move || {
+                // Best effort: keeps the pad thread ahead of background work.
+                let _ = thread_priority::set_current_thread_priority(
+                    thread_priority::ThreadPriority::Max,
+                );
                 let mut depths = [0f32; 128];
                 // Center sticks, release triggers and buttons: used on exit so a
                 // stopped/failed runtime never leaves a control toggled.
