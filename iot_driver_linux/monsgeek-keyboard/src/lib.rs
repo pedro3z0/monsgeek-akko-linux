@@ -94,7 +94,7 @@ pub struct AnimStatus {
 pub use monsgeek_transport::{TimestampedEvent, VendorEvent};
 
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use monsgeek_transport::protocol::{
@@ -236,6 +236,10 @@ pub struct KeyboardInterface {
     last_mag_commit: Mutex<Option<Instant>>,
     /// Last `SET_REPORT` polling-rate write timestamp (`v309` 400 ms read lag).
     last_rate_write: Mutex<Option<Instant>>,
+    /// How many consumers currently want depth reporting. The firmware has a
+    /// single on/off switch, so the last one off must not disable it while
+    /// another (web monitor, gamepad, analog SDK) is still reading.
+    depth_users: AtomicU32,
 }
 
 /// Userpic flash slots: the firmware keeps them in one 2 KB sector at 384 bytes each.
@@ -295,6 +299,7 @@ impl KeyboardInterface {
             commands: protocol.commands(),
             last_mag_commit: Mutex::new(None),
             last_rate_write: Mutex::new(None),
+            depth_users: AtomicU32::new(0),
         }
     }
 
@@ -900,23 +905,41 @@ impl KeyboardInterface {
 
     // === Magnetism / Hall Effect ===
 
-    /// Start magnetism (key depth) reporting
+    /// Start magnetism (key depth) reporting.
+    ///
+    /// Reference-counted: the first caller enables the firmware stream and the
+    /// last one leaving disables it, so a web monitor stopping cannot silence a
+    /// gamepad reader that is still running.
     pub fn start_magnetism_report(&self) -> Result<(), KeyboardError> {
         if !self.has_magnetism {
             return Err(KeyboardError::NotSupported(
                 "Device does not have Hall Effect switches".into(),
             ));
         }
-        self.transport.send(&SetMagnetismReport::enable())?;
+        let prev = self.depth_users.fetch_add(1, Ordering::SeqCst);
+        if prev == 0 {
+            if let Err(e) = self.transport.send(&SetMagnetismReport::enable()) {
+                self.depth_users.fetch_sub(1, Ordering::SeqCst);
+                return Err(e.into());
+            }
+        }
         Ok(())
     }
 
-    /// Stop magnetism (key depth) reporting
+    /// Stop magnetism (key depth) reporting for one consumer.
     pub fn stop_magnetism_report(&self) -> Result<(), KeyboardError> {
         if !self.has_magnetism {
             return Ok(());
         }
-        self.transport.send(&SetMagnetismReport::disable())?;
+        let prev = self
+            .depth_users
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                Some(n.saturating_sub(1))
+            })
+            .unwrap_or(0);
+        if prev == 1 {
+            self.transport.send(&SetMagnetismReport::disable())?;
+        }
         Ok(())
     }
 

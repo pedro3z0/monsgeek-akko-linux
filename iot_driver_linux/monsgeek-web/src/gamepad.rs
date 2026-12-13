@@ -200,6 +200,20 @@ impl GamepadRuntime {
             .name("monsgeek-gamepad".into())
             .spawn(move || {
                 let mut depths = [0f32; 128];
+                // Center sticks, release triggers and buttons: used on exit so a
+                // stopped/failed runtime never leaves a control toggled.
+                let neutral_axes = [
+                    (AxisId::X, 0),
+                    (AxisId::Y, 0),
+                    (AxisId::Z, trigger_value(0.0)),
+                    (AxisId::RZ, trigger_value(0.0)),
+                ];
+                let neutral_buttons = [
+                    (GamepadButton::A, false),
+                    (GamepadButton::B, false),
+                    (GamepadButton::X, false),
+                    (GamepadButton::Y, false),
+                ];
                 while !flag.load(Ordering::Relaxed) {
                     match events.try_recv() {
                         Ok(ts) => {
@@ -254,6 +268,7 @@ impl GamepadRuntime {
                                     (GamepadButton::Y, buttons[3]),
                                 ];
                                 if joystick.update(&axes, &btns).is_err() {
+                                    let _ = joystick.update(&neutral_axes, &neutral_buttons);
                                     break;
                                 }
                             }
@@ -261,10 +276,17 @@ impl GamepadRuntime {
                         Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
                             thread::sleep(Duration::from_millis(2));
                         }
-                        Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
+                            // Events were dropped, so a release may be lost and
+                            // a key would stay stuck. Forget all depths and
+                            // center the pad; later events rebuild state.
+                            depths = [0f32; 128];
+                            let _ = joystick.update(&neutral_axes, &neutral_buttons);
+                        }
                         Err(tokio::sync::broadcast::error::TryRecvError::Closed) => break,
                     }
                 }
+                let _ = joystick.update(&neutral_axes, &neutral_buttons);
                 let _ = kb.stop_magnetism_report();
             })
             .map_err(|e| e.to_string())?;
