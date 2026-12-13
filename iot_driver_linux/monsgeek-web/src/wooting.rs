@@ -29,6 +29,8 @@ pub struct ImportPlan {
     pub remap: Vec<RemapEntry>,
     pub modtap: Vec<ModTapEntry>,
     pub snaptap: Vec<SnapTapEntry>,
+    /// Turbo mode (1 = on) when the source profile has Tachyon mode enabled.
+    pub turbo: Option<u8>,
     /// Positions the source profile sets that have no matching key here.
     pub skipped_positions: usize,
     pub notes: Vec<String>,
@@ -488,6 +490,16 @@ pub fn build_plan(
     }
 
     let mut notes = Vec::new();
+    // Wooting's Tachyon mode is their latency mode; our closest equivalent is
+    // Turbo (skips LED work and keeps the scan loop tight).
+    let turbo = analog
+        .and_then(|a| a.get("tachyonMode"))
+        .and_then(Value::as_bool)
+        .filter(|&enabled| enabled)
+        .map(|_| 1u8);
+    if turbo.is_some() {
+        notes.push("Tachyon mode is mapped to Turbo mode.".to_string());
+    }
     if per_key_rt_seen && !rapid_trigger_enabled {
         notes.push(
             "Rapid Trigger is switched off in the source profile, so its per-key RT flags were not imported."
@@ -518,6 +530,7 @@ pub fn build_plan(
     notes.push("RGB, DKS and gamepad settings are not imported.".to_string());
 
     if keys.is_empty() && remap_out.is_empty() && modtap_out.is_empty() && snaptap_out.is_empty()
+        && turbo.is_none()
     {
         return Err(
             "nothing to import: the profile has no actuation, Rapid Trigger or remap settings on keys this board has"
@@ -540,6 +553,7 @@ pub fn build_plan(
         remap: remap_out,
         modtap: modtap_out,
         snaptap: snaptap_out,
+        turbo,
         skipped_positions,
         notes,
     })

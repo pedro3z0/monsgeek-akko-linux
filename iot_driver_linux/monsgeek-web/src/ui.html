@@ -3680,9 +3680,11 @@ document.getElementById("wootingFetchBtn").onclick = async () => {
       (r ? `, ${r} remap(s)` : "") +
       (mt ? `, ${mt} Mod-Tap(s)` : "") +
       (st ? `, ${st} SOCD pair(s)` : "") +
+      (wootingPlan.turbo ? ", Turbo" : "") +
       (wootingPlan.skippedPositions ? `, ${wootingPlan.skippedPositions} position(s) skipped` : "") +
       (wootingPlan.notes.length ? ` — ${wootingPlan.notes.join(" ")}` : "");
-    document.getElementById("wootingApplyBtn").style.display = n || r || mt || st ? "" : "none";
+    document.getElementById("wootingApplyBtn").style.display =
+      n || r || mt || st || wootingPlan.turbo ? "" : "none";
   } catch (err) {
     wootingPlan = null;
     document.getElementById("wootingApplyBtn").style.display = "none";
@@ -3731,6 +3733,10 @@ document.getElementById("wootingApplyBtn").onclick = async () => {
       const e = snaptap[i];
       wootingSummary().textContent = `SOCD ${i + 1}/${snaptap.length}: ${e.aName} ↔ ${e.bName}…`;
       await api("/api/snaptap", "POST", { action: "pair", a: e.a, b: e.b });
+    }
+    if (plan.turbo != null) {
+      wootingSummary().textContent = "Enabling Turbo mode…";
+      await api("/api/turbo", "POST", { mode: plan.turbo });
     }
     toast(`Imported ${plan.keys.length} key(s), ${remap.length} remap(s), ${modtap.length} Mod-Tap(s) and ${snaptap.length} SOCD pair(s) from ${plan.name}`);
     queueRefresh();
