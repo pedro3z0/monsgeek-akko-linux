@@ -601,9 +601,12 @@ static void bench_reset(void) {
 
 /* ── Matrix Scan Hook ─────────────────────────────────────────────────────── */
 
+static void stuck_key_watchdog(void);
+
 int handle_matrix_scan(void) {
     ensure_patch_init();
     g_scanned_rows_mask = 0u;
+    stuck_key_watchdog();
 
     if (!g_bench_enabled) {
         return 0;   /* Proceed with zero profiling overhead when telemetry is disabled */
@@ -624,6 +627,43 @@ int handle_matrix_scan(void) {
 
     g_last_scan_start = now;
     return 0;
+}
+
+/* ── Stuck-Key Watchdog ─────────────────────────────────────────────────── */
+/* A key still marked pressed after its filtered depth has sat at rest for
+ * several consecutive scans cannot be legitimately held (even a key held just
+ * under a top deadzone reads above it, or it could never have actuated).
+ * Release it with the same helper the RT path uses; this covers every key
+ * mode, not just Rapid Trigger. */
+#define STUCK_DEPTH_COUNTS 10u   /* 0.10 mm: the firmware's own rest gate */
+#define STUCK_SCANS        8u
+
+static uint8_t g_stuck_count[84];
+
+static void stuck_key_watchdog(void) {
+    for (uint32_t col = 0u; col < 14u; col++) {
+        uint8_t bits = KEY_PRESSED_BITMAP[col];
+        if (bits == 0u) {
+            continue;
+        }
+        for (uint32_t row = 0u; row < 6u; row++) {
+            if (((bits >> row) & 1u) == 0u) {
+                continue;
+            }
+            uint32_t idx = (col * 6u) + row;
+            uint16_t depth =
+                *(volatile uint16_t *)(0x20003108u + (col * 12u) + (row * 2u));
+            if (depth > STUCK_DEPTH_COUNTS) {
+                g_stuck_count[idx] = 0u;
+                continue;
+            }
+            if (++g_stuck_count[idx] >= STUCK_SCANS) {
+                KEY_PRESSED_BITMAP[col] &= (uint8_t)~(1u << row);
+                FN_KEY_EVENT((uint8_t)col, row, 0u, 0u);
+                g_stuck_count[idx] = 0u;
+            }
+        }
+    }
 }
 
 #define GPIOA_SCR       (*(volatile uint32_t *)0x40020018u)
