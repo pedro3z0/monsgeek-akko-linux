@@ -1,0 +1,301 @@
+//! Import per-key settings from a Wooting profile.
+//!
+//! A Wooting profile code is not a self-contained encoding: Wootility resolves
+//! it through an API (`GET {APP_URL}/fetch-profile/{code}`), so the profile JSON
+//! has to be fetched before it can be read. This module does that on the server
+//! (the browser cannot: the profile service sends no CORS headers) and converts
+//! the parts that have a meaning on this keyboard.
+//!
+//! The analog tables index keys by Wooting matrix position `(rowNr, colNr)`.
+//! The base-layer remap at the same position names the key assigned there, so
+//! that is used as the key identity. That is exact for unmodified keys and
+//! follows a remap for the rest, which is the useful behaviour: settings travel
+//! with the key the user actually presses.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use monsgeek_keyboard::KeyboardInterface;
+use serde::Serialize;
+use serde_json::Value;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportPlan {
+    pub name: String,
+    pub code: String,
+    pub device: Option<u64>,
+    pub keys: Vec<ImportKey>,
+    /// Positions the source profile sets that have no matching key here.
+    pub skipped_positions: usize,
+    pub notes: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportKey {
+    pub index: u8,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actuation_mm: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rt_press_mm: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rt_lift_mm: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rapid_trigger: Option<bool>,
+}
+
+/// Accepts a bare code, a `wootwoot://import-profile?code=...` deep link, or a
+/// Wootabase profile URL.
+pub fn parse_code(input: &str) -> Result<String, String> {
+    let text = input.trim();
+    if text.is_empty() {
+        return Err("enter a Wooting profile code or link".into());
+    }
+    let code = if let Some(rest) = text.split("code=").nth(1) {
+        rest.split(|c| c == '&' || c == '#').next().unwrap_or(rest)
+    } else if text.contains('/') {
+        text.trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or(text)
+    } else {
+        text
+    }
+    .trim();
+    if code.len() < 8 || code.len() > 128 || !code.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err("that does not look like a Wooting profile code".into());
+    }
+    Ok(code.to_string())
+}
+
+pub fn fetch_profile(code: &str) -> Result<Value, String> {
+    let url = format!("https://wootabase.com/fetch-profile/{code}");
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .user_agent(concat!("monsgeek-web/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let response = client
+        .get(&url)
+        .send()
+        .map_err(|e| format!("could not reach the profile service: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "profile service returned HTTP {} for this code",
+            response.status()
+        ));
+    }
+    response
+        .json::<Value>()
+        .map_err(|e| format!("profile service returned invalid JSON: {e}"))
+}
+
+/// Wooting keycode (`remap` value) to HID usage.
+///
+/// The table in Wootility is a sequence: bytes 1..=97 follow HID usage 4..=100
+/// (so `usage = byte + 3`), and modifiers start at byte 99 (`usage = 224`).
+/// The handful of keypad/media keys with exceptions are not on this keyboard.
+fn usage_from_byte(byte: u8) -> Option<u8> {
+    match byte {
+        1..=97 => Some(byte + 3),
+        99..=106 => Some(224 + (byte - 99)),
+        119 => Some(101), // Menu
+        _ => None,
+    }
+}
+
+fn round2(value: f32) -> f32 {
+    (value * 100.0).round() / 100.0
+}
+
+/// HID usage name translated to this board's matrix naming.
+fn our_key_name(usage: u8) -> &'static str {
+    match crate::board::hid_usage_name(usage) {
+        "Escape" => "Esc",
+        "LGUI" => "LMeta",
+        "RGUI" => "RMeta",
+        "App" => "Application",
+        other => other,
+    }
+}
+
+struct Position {
+    row: u8,
+    col: u8,
+}
+
+fn position(entry: &Value) -> Option<Position> {
+    let index = entry.get("index")?;
+    Some(Position {
+        row: u8::try_from(index.get("rowNr")?.as_u64()?).ok()?,
+        col: u8::try_from(index.get("colNr")?.as_u64()?).ok()?,
+    })
+}
+
+pub fn build_plan(
+    kb: &KeyboardInterface,
+    doc: &Value,
+    code: &str,
+    max_travel: f32,
+) -> Result<ImportPlan, String> {
+    let data = doc.get("data").unwrap_or(doc);
+    let remap = data
+        .get("remap")
+        .and_then(|layers| layers.get(0))
+        .and_then(Value::as_array)
+        .ok_or("profile has no base-layer remap")?;
+
+    // Matrix position -> key name assigned there.
+    let mut assigned: BTreeMap<(u8, u8), &'static str> = BTreeMap::new();
+    for entry in remap {
+        let Some(pos) = position(entry) else { continue };
+        let byte = entry.get("value").and_then(Value::as_u64).unwrap_or(0) as u8;
+        if let Some(usage) = usage_from_byte(byte) {
+            let name = our_key_name(usage);
+            if !name.is_empty() {
+                assigned.insert((pos.row, pos.col), name);
+            }
+        }
+    }
+    let resolve = |pos: &Position| -> Option<u8> {
+        assigned
+            .get(&(pos.row, pos.col))
+            .and_then(|name| kb.matrix_key_index(name))
+    };
+
+    let analog = data.get("analog");
+    let rapid_trigger_enabled = analog
+        .and_then(|a| a.get("rapidTrigger"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let sensitivity = analog
+        .and_then(|a| a.get("rapidTriggerSensitivity"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.15) as f32;
+    let sensitivity = round2(sensitivity.clamp(0.05, 0.50));
+    let mut keys: BTreeMap<u8, ImportKey> = BTreeMap::new();
+    let mut skipped_positions = 0usize;
+    let ensure = |keys: &mut BTreeMap<u8, ImportKey>, index: u8, kb: &KeyboardInterface| {
+        keys.entry(index).or_insert_with(|| ImportKey {
+            index,
+            name: kb.matrix_key_name(index as usize).to_string(),
+            actuation_mm: None,
+            rt_press_mm: None,
+            rt_lift_mm: None,
+            rapid_trigger: None,
+        });
+    };
+
+    if let Some(list) = data.get("customActuations").and_then(Value::as_array) {
+        for item in list {
+            let Some(pos) = position(item) else { continue };
+            let value = item.get("value").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+            match resolve(&pos) {
+                Some(index) => {
+                    ensure(&mut keys, index, kb);
+                    if let Some(key) = keys.get_mut(&index) {
+                        key.actuation_mm = Some(round2(value.clamp(0.10, max_travel)));
+                    }
+                }
+                None => skipped_positions += 1,
+            }
+        }
+    }
+
+    let mut per_key_rt_seen = false;
+    if let Some(list) = analog
+        .and_then(|a| a.get("perKeyRapidTrigger"))
+        .and_then(Value::as_array)
+    {
+        for item in list {
+            if !item.get("value").and_then(Value::as_bool).unwrap_or(false) {
+                continue;
+            }
+            per_key_rt_seen = true;
+            if !rapid_trigger_enabled {
+                continue;
+            }
+            let Some(pos) = position(item) else { continue };
+            match resolve(&pos) {
+                Some(index) => {
+                    ensure(&mut keys, index, kb);
+                    if let Some(key) = keys.get_mut(&index) {
+                        key.rapid_trigger = Some(true);
+                        key.rt_press_mm = Some(sensitivity);
+                        key.rt_lift_mm = Some(sensitivity);
+                    }
+                }
+                None => skipped_positions += 1,
+            }
+        }
+    }
+
+    let mut notes = Vec::new();
+    if per_key_rt_seen && !rapid_trigger_enabled {
+        notes.push(
+            "Rapid Trigger is switched off in the source profile, so its per-key RT flags were not imported."
+                .to_string(),
+        );
+    }
+    if rapid_trigger_enabled {
+        notes.push(format!(
+            "Wooting has one RT sensitivity ({sensitivity:.2} mm); it is applied to both the press and lift thresholds."
+        ));
+    }
+    notes.push("Key remap, RGB, DKS and gamepad settings are not imported.".to_string());
+
+    if keys.is_empty() {
+        return Err(
+            "nothing to import: the profile has no actuation or Rapid Trigger settings on keys this board has"
+                .into(),
+        );
+    }
+
+    Ok(ImportPlan {
+        name: data
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("Wooting profile")
+            .to_string(),
+        code: code.to_string(),
+        device: data
+            .get("target")
+            .and_then(|t| t.get("device"))
+            .and_then(Value::as_u64),
+        keys: keys.into_values().collect(),
+        skipped_positions,
+        notes,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_codes_and_links() {
+        let code = "9f0c6ac2003016addba9aec43022d00f24a9";
+        assert_eq!(parse_code(code).unwrap(), code);
+        assert_eq!(
+            parse_code(&format!("wootwoot://import-profile?code={code}")).unwrap(),
+            code
+        );
+        assert_eq!(
+            parse_code("https://wootabase.com/profile/9f0c6ac2003016addba9aec43022d00f24a9/")
+                .unwrap(),
+            code
+        );
+        assert!(parse_code("").is_err());
+        assert!(parse_code("not a code!").is_err());
+    }
+
+    #[test]
+    fn keycode_bytes_map_to_hid_usages() {
+        assert_eq!(usage_from_byte(38), Some(41)); // Escape
+        assert_eq!(usage_from_byte(41), Some(44)); // Space
+        assert_eq!(usage_from_byte(99), Some(224)); // Left Ctrl
+        assert_eq!(usage_from_byte(0), None);
+    }
+}

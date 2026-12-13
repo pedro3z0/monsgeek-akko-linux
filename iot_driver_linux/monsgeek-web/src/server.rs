@@ -70,6 +70,11 @@ struct RateReq {
 }
 
 #[derive(Deserialize)]
+struct WootingImportReq {
+    code: String,
+}
+
+#[derive(Deserialize)]
 struct KeyReq {
     keys: Vec<u8>,
     actuation_mm: Option<f32>,
@@ -532,6 +537,21 @@ fn handle_connection(
         ("POST", "/api/rate") => parse_json::<RateReq>(&req.body).and_then(|r| {
             with_board(state, |ctx| apply_rate(ctx, r.hz))?;
             Ok(json!({ "ok": true, "hz": r.hz }))
+        }),
+        ("POST", "/api/import/wooting") => parse_json::<WootingImportReq>(&req.body).and_then(|r| {
+            let code = crate::wooting::parse_code(&r.code)?;
+            // Network first, then the board lock: fetching can take seconds and
+            // must not stall every other request.
+            let doc = crate::wooting::fetch_profile(&code)?;
+            let plan = with_board(state, |ctx| {
+                crate::wooting::build_plan(&ctx.kb, &doc, &code, ctx.max_travel_mm)
+            })?;
+            audit(format!(
+                "wooting-import code={code} keys={} skipped={}",
+                plan.keys.len(),
+                plan.skipped_positions
+            ));
+            serde_json::to_value(plan).map_err(|e| e.to_string())
         }),
         ("POST", "/api/key") => parse_json::<KeyReq>(&req.body).and_then(|r| {
             let parsed_mode = match r.mode.as_deref() {

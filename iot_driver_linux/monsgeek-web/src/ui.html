@@ -1197,6 +1197,21 @@
         </div>
       </div>
     </div>
+
+    <div class="card" style="margin-top:16px;">
+      <div class="card-hdr">
+        <div>
+          <h2>Import Wooting Profile</h2>
+          <p class="sub">Paste a Wooting profile code or link. Per-key actuation and Rapid Trigger are imported; remap, RGB, DKS and gamepad settings are not.</p>
+        </div>
+      </div>
+      <div class="btn-row">
+        <input id="wootingCode" placeholder="Profile code or Wootabase link" style="min-width:320px;" />
+        <button class="chip" id="wootingFetchBtn">Fetch</button>
+        <button class="primary" id="wootingApplyBtn" style="display:none;">Apply to Keyboard</button>
+      </div>
+      <div class="sub" id="wootingSummary" style="margin-top:8px;"></div>
+    </div>
   </section>
 
   <!-- TAB 5: GAMEPAD (the card is moved here at startup) -->
@@ -3270,6 +3285,65 @@ document.getElementById("layerRestoreFile").onchange = async (e) => {
   } finally {
     e.target.value = "";
     hint.textContent = "Restore finished.";
+  }
+};
+
+// Wooting profile import: fetch converts the profile (server-side, no CORS on
+// the profile service), then apply writes each key through the normal key API
+// so progress and errors surface per key.
+let wootingPlan = null;
+const wootingSummary = () => document.getElementById("wootingSummary");
+document.getElementById("wootingFetchBtn").onclick = async () => {
+  const code = document.getElementById("wootingCode").value.trim();
+  if (!code) return;
+  const btn = document.getElementById("wootingFetchBtn");
+  btn.disabled = true;
+  wootingSummary().textContent = "Fetching profile…";
+  try {
+    wootingPlan = await api("/api/import/wooting", "POST", { code });
+    const n = wootingPlan.keys.length;
+    wootingSummary().textContent =
+      `${wootingPlan.name}: ${n} key(s) with settings` +
+      (wootingPlan.skippedPositions ? `, ${wootingPlan.skippedPositions} position(s) skipped` : "") +
+      (wootingPlan.notes.length ? ` — ${wootingPlan.notes.join(" ")}` : "");
+    document.getElementById("wootingApplyBtn").style.display = n ? "" : "none";
+  } catch (err) {
+    wootingPlan = null;
+    document.getElementById("wootingApplyBtn").style.display = "none";
+    wootingSummary().textContent = "";
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+};
+document.getElementById("wootingApplyBtn").onclick = async () => {
+  if (!wootingPlan || state.mutating) return;
+  const plan = wootingPlan;
+  const btn = document.getElementById("wootingApplyBtn");
+  btn.disabled = true;
+  state.mutating = true;
+  try {
+    for (let i = 0; i < plan.keys.length; i++) {
+      const k = plan.keys[i];
+      wootingSummary().textContent = `Applying ${i + 1}/${plan.keys.length}: ${k.name}…`;
+      await api("/api/key", "POST", {
+        keys: [k.index],
+        actuation_mm: k.actuationMm,
+        rt_press_mm: k.rtPressMm,
+        rt_lift_mm: k.rtLiftMm,
+        rt: k.rapidTrigger,
+      });
+    }
+    toast(`Imported ${plan.keys.length} key(s) from ${plan.name}`);
+    queueRefresh();
+    wootingSummary().textContent = `${plan.name}: imported ${plan.keys.length} key(s).`;
+    btn.style.display = "none";
+    wootingPlan = null;
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+    state.mutating = false;
   }
 };
 

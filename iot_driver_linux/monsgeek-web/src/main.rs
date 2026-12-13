@@ -1,6 +1,7 @@
 mod board;
 mod gamepad;
 mod server;
+mod wooting;
 
 use clap::{Parser, Subcommand, ValueEnum};
 

@@ -318,7 +318,7 @@ fn find_device_in_list(
         .or_else(|| devices.iter().find(|d| d.id == target_id))
 }
 
-fn hid_usage_name(code: u8) -> &'static str {
+pub(crate) fn hid_usage_name(code: u8) -> &'static str {
     match code {
         0x04..=0x1D => {
             const LETTERS: [&str; 26] = [
