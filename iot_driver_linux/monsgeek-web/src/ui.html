@@ -991,7 +991,7 @@
       <div class="card-hdr">
         <div>
           <h2>Import Wooting Profile</h2>
-          <p class="sub">Paste a Wooting profile code or link. Per-key actuation, Rapid Trigger, key remap, Mod-Tap, SOCD and DKS are imported; RGB and gamepad settings are not.</p>
+          <p class="sub">Paste a Wooting profile code or link. Per-key actuation, Rapid Trigger, key remap, Mod-Tap, SOCD, DKS and Toggle are imported; RGB and gamepad settings are not.</p>
         </div>
       </div>
       <div class="btn-row">
@@ -3676,17 +3676,19 @@ document.getElementById("wootingFetchBtn").onclick = async () => {
     const mt = (wootingPlan.modtap || []).length;
     const st = (wootingPlan.snaptap || []).length;
     const dk = (wootingPlan.dks || []).length;
+    const tg = (wootingPlan.toggle || []).length;
     wootingSummary().textContent =
       `${wootingPlan.name}: ${n} key(s) with settings` +
       (r ? `, ${r} remap(s)` : "") +
       (mt ? `, ${mt} Mod-Tap(s)` : "") +
       (st ? `, ${st} SOCD pair(s)` : "") +
       (dk ? `, ${dk} DKS key(s)` : "") +
+      (tg ? `, ${tg} Toggle key(s)` : "") +
       (wootingPlan.turbo ? ", Turbo" : "") +
       (wootingPlan.skippedPositions ? `, ${wootingPlan.skippedPositions} position(s) skipped` : "") +
       (wootingPlan.notes.length ? ` — ${wootingPlan.notes.join(" ")}` : "");
     document.getElementById("wootingApplyBtn").style.display =
-      n || r || mt || st || dk || wootingPlan.turbo ? "" : "none";
+      n || r || mt || st || dk || tg || wootingPlan.turbo ? "" : "none";
   } catch (err) {
     wootingPlan = null;
     document.getElementById("wootingApplyBtn").style.display = "none";
@@ -3746,6 +3748,15 @@ document.getElementById("wootingApplyBtn").onclick = async () => {
         travel_mm: e.travelMm ?? cur.travelMm,
         rt: cur.rapidTrigger,
         rows: e.rows.map(row => ({ usage: row.usage, actions: row.actions })),
+      });
+    }
+    const toggle = plan.toggle || [];
+    for (let i = 0; i < toggle.length; i++) {
+      const e = toggle[i];
+      wootingSummary().textContent = `Toggle ${i + 1}/${toggle.length}: ${e.name}…`;
+      await api("/api/key", "POST", { keys: [e.index], mode: "toggle_hold" });
+      await api("/api/layers", "POST", {
+        profile, layer: 0, fn_sys: null, key: e.index, usage: e.usage,
       });
     }
     if (plan.turbo != null) {

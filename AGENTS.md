@@ -163,7 +163,10 @@ Trigger/magnetism commands (`set-rt`, `set-actuation`, etc.) are **global** — 
   summarized there and edited in the Layers tab, with fixed stock entries
   locked. `WASD -> Arrows` is a layer action, not a firmware option.
 - **Wooting importer**: fetches a profile code server-side and imports per-key
-  actuation/RT, remap, Mod-Tap and SOCD for 60HE profiles.
+  actuation/RT, remap, Mod-Tap, SOCD, DKS and Toggle. The 60HE uses a validated
+  position table; other models are matched through the profile's own remap
+  (exact for unmodified keys), and remap itself is only imported on the 60HE.
+  RGB and gamepad are not imported.
 - **Shallow-actuation guidance**: rest is ~0.06 mm and the firmware rest gate is
   0.10 mm, so actuation below ~0.15 mm sits inside the noise band and can cause
   phantom or stuck keys. A top deadzone shifts the zero (if it covers the rest

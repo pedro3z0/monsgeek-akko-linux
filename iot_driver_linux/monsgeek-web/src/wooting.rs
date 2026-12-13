@@ -30,6 +30,7 @@ pub struct ImportPlan {
     pub modtap: Vec<ModTapEntry>,
     pub snaptap: Vec<SnapTapEntry>,
     pub dks: Vec<DksImportEntry>,
+    pub toggle: Vec<ToggleEntry>,
     /// Turbo mode (1 = on) when the source profile has Tachyon mode enabled.
     pub turbo: Option<u8>,
     /// Positions the source profile sets that have no matching key here.
@@ -73,6 +74,15 @@ pub struct SnapTapEntry {
     pub a_name: String,
     pub b: u8,
     pub b_name: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToggleEntry {
+    pub index: u8,
+    pub name: String,
+    pub usage: u8,
+    pub usage_name: String,
 }
 
 #[derive(Serialize)]
@@ -284,11 +294,14 @@ pub fn build_plan(
         .and_then(|t| t.get("device"))
         .and_then(Value::as_u64)
         == Some(9);
-    let remap = data
+    // A profile may store no remap at all (older exports or a wiped layer).
+    // That only costs us position identity on non-60HE models.
+    let remap: &[Value] = data
         .get("remap")
         .and_then(|layers| layers.get(0))
         .and_then(Value::as_array)
-        .ok_or("profile has no base-layer remap")?;
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
 
     // Matrix position -> key name assigned there.
     let mut assigned: BTreeMap<(u8, u8), &'static str> = BTreeMap::new();
@@ -306,6 +319,24 @@ pub fn build_plan(
         assigned
             .get(&(pos.row, pos.col))
             .and_then(|name| kb.matrix_key_index(name))
+            .or_else(|| {
+                if is_60he {
+                    wooting_position_name(pos.row, pos.col)
+                        .and_then(|name| kb.matrix_key_index(name))
+                } else {
+                    None
+                }
+            })
+    };
+    // Physical identity is only known for the 60HE layout. For other models the
+    // profile's own base-layer remap is the best identity available: it is exact
+    // for unmodified keys and follows the assignment for the rest.
+    let resolve_physical = |pos: &Position| -> Option<u8> {
+        if is_60he {
+            wooting_position_name(pos.row, pos.col).and_then(|name| kb.matrix_key_index(name))
+        } else {
+            resolve(pos)
+        }
     };
 
     let analog = data.get("analog");
@@ -360,12 +391,16 @@ pub fn build_plan(
     // Wooting stores one global actuation for every key without a custom
     // value; importing it keeps the rest of the board at the profile's feel.
     let mut global_actuation = None;
-    if is_60he
-        && let Some(point) = analog.and_then(|a| a.get("actPoint")).and_then(Value::as_f64)
-    {
+    if let Some(point) = analog.and_then(|a| a.get("actPoint")).and_then(Value::as_f64) {
         let target = round2((point as f32).clamp(0.10, max_travel));
         let mut added = 0usize;
-        for &(_, _, name) in WOOTING_POSITIONS {
+        let names: Vec<&str> = if is_60he {
+            WOOTING_POSITIONS.iter().map(|&(_, _, name)| name).collect()
+        } else {
+            // No layout table: the profile's remap names the keys it reports.
+            assigned.values().copied().collect()
+        };
+        for name in names {
             let Some(index) = kb.matrix_key_index(name) else {
                 continue;
             };
@@ -459,100 +494,105 @@ pub fn build_plan(
         }
     }
 
-    // Mod-Tap and SOCD pairs from the AKC table (layer 0 only).
+    // Mod-Tap, SOCD, DKS and Toggle keys from the AKC table (layer 0 only).
     let mut modtap_out = Vec::new();
     let mut snaptap_out = Vec::new();
     let mut dks_out = Vec::new();
+    let mut toggle_out = Vec::new();
     let mut snaptap_seen = std::collections::BTreeSet::new();
-    if is_60he {
-        if let Some(list) = data.get("akc").and_then(Value::as_array) {
-            for entry in list {
-                if entry.get("layer").and_then(Value::as_u64).unwrap_or(0) != 0 {
-                    continue;
+    if let Some(list) = data.get("akc").and_then(Value::as_array) {
+        for entry in list {
+            if entry.get("layer").and_then(Value::as_u64).unwrap_or(0) != 0 {
+                continue;
+            }
+            let Some(pos) = entry.get("keyIndex").and_then(position_of) else {
+                continue;
+            };
+            let Some(index) = resolve_physical(&pos) else {
+                continue;
+            };
+            if let Some(dks) = entry.get("dks") {
+                // Wooting's AKC DKS has four actions at the four depth
+                // stops, in the same order as our phase roles (press
+                // shallow, press full, release full, release shallow).
+                let names = ["action0", "action1", "action2", "action3"];
+                let mut rows = Vec::with_capacity(4);
+                for (phase, field) in names.iter().enumerate() {
+                    let usage = dks.get(*field).and_then(keycode_usage).unwrap_or(0);
+                    let mut actions = [0u8; 4];
+                    if usage != 0 {
+                        actions[phase] = 1; // single trigger at this stop
+                    }
+                    rows.push(DksRowImport {
+                        usage,
+                        usage_name: our_key_name(usage).to_string(),
+                        actions,
+                    });
                 }
-                let Some(pos) = entry.get("keyIndex").and_then(position_of) else {
+                if rows.iter().any(|row| row.usage != 0) {
+                    dks_out.push(DksImportEntry {
+                        index,
+                        name: kb.matrix_key_name(index as usize).to_string(),
+                        travel_mm: dks.get("secondaryActuation").and_then(number_value),
+                        rows,
+                    });
+                }
+                continue;
+            }
+            if let Some(modtap) = entry.get("modTap") {
+                let tap = modtap
+                    .get("tapKey")
+                    .and_then(|v| v.get("byte"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as u8;
+                let hold = modtap
+                    .get("holdKey")
+                    .and_then(|v| v.get("byte"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as u8;
+                if let (Some(tap), Some(hold)) = (usage_from_byte(tap), usage_from_byte(hold)) {
+                    modtap_out.push(ModTapEntry {
+                        index,
+                        name: kb.matrix_key_name(index as usize).to_string(),
+                        tap,
+                        tap_name: our_key_name(tap).to_string(),
+                        hold,
+                        hold_name: our_key_name(hold).to_string(),
+                    });
+                }
+                continue;
+            }
+            if let Some(socd) = entry.get("socd") {
+                let Some(other) = socd.get("secondaryKey").and_then(position_of) else {
                     continue;
                 };
-                let Some(index) = wooting_position_name(pos.row, pos.col)
-                    .and_then(|name| kb.matrix_key_index(name))
-                else {
+                let Some(partner) = resolve_physical(&other) else {
                     continue;
                 };
-                if let Some(dks) = entry.get("dks") {
-                    // Wooting's AKC DKS has four actions at the four depth
-                    // stops, in the same order as our phase roles (press
-                    // shallow, press full, release full, release shallow).
-                    let names = ["action0", "action1", "action2", "action3"];
-                    let mut rows = Vec::with_capacity(4);
-                    for (phase, field) in names.iter().enumerate() {
-                        let usage = dks.get(*field).and_then(keycode_usage).unwrap_or(0);
-                        let mut actions = [0u8; 4];
-                        if usage != 0 {
-                            actions[phase] = 1; // single trigger at this stop
-                        }
-                        rows.push(DksRowImport {
-                            usage,
-                            usage_name: our_key_name(usage).to_string(),
-                            actions,
-                        });
-                    }
-                    if rows.iter().any(|row| row.usage != 0) {
-                        dks_out.push(DksImportEntry {
-                            index,
-                            name: kb.matrix_key_name(index as usize).to_string(),
-                            travel_mm: dks.get("secondaryActuation").and_then(number_value),
-                            rows,
-                        });
-                    }
-                    continue;
+                let pair = (index.min(partner), index.max(partner));
+                if index != partner && snaptap_seen.insert(pair) {
+                    snaptap_out.push(SnapTapEntry {
+                        a: pair.0,
+                        a_name: kb.matrix_key_name(pair.0 as usize).to_string(),
+                        b: pair.1,
+                        b_name: kb.matrix_key_name(pair.1 as usize).to_string(),
+                    });
                 }
-                if let Some(modtap) = entry.get("modTap") {
-                    let tap = modtap
-                        .get("tapKey")
-                        .and_then(|v| v.get("byte"))
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0) as u8;
-                    let hold = modtap
-                        .get("holdKey")
-                        .and_then(|v| v.get("byte"))
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0) as u8;
-                    if let (Some(tap), Some(hold)) =
-                        (usage_from_byte(tap), usage_from_byte(hold))
-                    {
-                        modtap_out.push(ModTapEntry {
-                            index,
-                            name: kb.matrix_key_name(index as usize).to_string(),
-                            tap,
-                            tap_name: our_key_name(tap).to_string(),
-                            hold,
-                            hold_name: our_key_name(hold).to_string(),
-                        });
-                    }
-                    continue;
-                }
-                if let Some(socd) = entry.get("socd") {
-                    let Some(other) = socd.get("secondaryKey").and_then(position_of) else {
-                        continue;
-                    };
-                    let Some(partner) = wooting_position_name(other.row, other.col)
-                        .and_then(|name| kb.matrix_key_index(name))
-                    else {
-                        continue;
-                    };
-                    let pair = (index.min(partner), index.max(partner));
-                    if index != partner && snaptap_seen.insert(pair) {
-                        snaptap_out.push(SnapTapEntry {
-                            a: pair.0,
-                            a_name: kb.matrix_key_name(pair.0 as usize).to_string(),
-                            b: pair.1,
-                            b_name: kb.matrix_key_name(pair.1 as usize).to_string(),
-                        });
-                    }
+                continue;
+            }
+            if let Some(toggle) = entry.get("toggleKey") {
+                if let Some(usage) = toggle.get("keybind").and_then(keycode_usage) {
+                    toggle_out.push(ToggleEntry {
+                        index,
+                        name: kb.matrix_key_name(index as usize).to_string(),
+                        usage,
+                        usage_name: our_key_name(usage).to_string(),
+                    });
                 }
             }
         }
     }
+
 
     let mut notes = Vec::new();
     // Wooting's Tachyon mode is their latency mode; our closest equivalent is
@@ -593,16 +633,28 @@ pub fn build_plan(
                 .to_string(),
         );
     }
+    if !toggle_out.is_empty() {
+        notes.push(
+            "Toggle keys are imported as Toggle Hold, with the source output written to the base layer."
+                .to_string(),
+        );
+    }
+    if remap.is_empty() {
+        notes.push(
+            "This profile stores no base-layer remap; key positions could only be identified on 60HE layouts."
+                .to_string(),
+        );
+    }
     if !is_60he {
         notes.push(
-            "This profile targets a different Wooting model; key remap, Mod-Tap, SOCD and DKS were skipped (only the 60HE layout is mapped)."
+            "This profile targets a different Wooting model: key remap was skipped, and other position-based data was matched through the profile's own remap table (exact for unmodified keys)."
                 .to_string(),
         );
     }
     notes.push("RGB and gamepad settings are not imported.".to_string());
 
     if keys.is_empty() && remap_out.is_empty() && modtap_out.is_empty() && snaptap_out.is_empty()
-        && dks_out.is_empty() && turbo.is_none()
+        && dks_out.is_empty() && toggle_out.is_empty() && turbo.is_none()
     {
         return Err(
             "nothing to import: the profile has no actuation, Rapid Trigger or remap settings on keys this board has"
@@ -626,6 +678,7 @@ pub fn build_plan(
         modtap: modtap_out,
         snaptap: snaptap_out,
         dks: dks_out,
+        toggle: toggle_out,
         turbo,
         skipped_positions,
         notes,
