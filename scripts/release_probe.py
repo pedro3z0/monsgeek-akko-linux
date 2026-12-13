@@ -95,15 +95,18 @@ def phase(label, actuation, release):
     set_key(actuation, release)
     time.sleep(0.5)
     print(f'\n[{label}] actuation={actuation:.2f} mm  release={release:.2f} mm')
-    print('Press the key to the bottom, then lift it as slowly as you can, three times.')
+    print('Press the key to the bottom and release it - any speed is fine, three times.')
     input('Press Enter when ready... ')
     client_start, trace, transitions = record(8)
 
-    # Align the two clocks on the first press: the OS sees the key go down when
-    # the depth first rises well into the stroke.
+    # Align the two clocks on the first press. The firmware fires exactly at the
+    # actuation point, so that is the ground truth: whatever depth the trace
+    # shows at the OS press is the depth-stream lag, and looking up the release
+    # at the aligned time corrects for it. No slow lift needed.
     offset_ms = 0.0
     first_down = next((t for t, down in transitions if down), None)
-    first_rise = next((s['t_ms'] for s in trace if s['depth_raw'] >= 150), None)
+    act_raw = int(actuation * 100)
+    first_rise = next((s['t_ms'] for s in trace if s['depth_raw'] >= act_raw), None)
     if first_down is not None and first_rise is not None:
         offset_ms = (first_down - client_start) * 1000.0 - first_rise
 
