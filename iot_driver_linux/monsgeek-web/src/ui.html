@@ -203,6 +203,14 @@
     cursor: default;
   }
   .keycap.muted-cap:hover { transform: none; border-color: #1e1e24; }
+  .keycap.locked-cap {
+    background: #1d1214;
+    border-color: #4a2024;
+    border-bottom-color: #34161a;
+    cursor: not-allowed;
+  }
+  .keycap.locked-cap:hover { transform: none; border-color: #4a2024; }
+  .chip.locked { border-color: #5a2222; color: #d89; cursor: default; }
   .key-top {
     display: flex;
     justify-content: space-between;
@@ -948,6 +956,23 @@
         <span class="sub" id="advHint"></span>
       </div>
     </div>
+
+    <div class="card" style="margin-top:16px;">
+      <div class="card-hdr">
+        <div>
+          <h2>Fn Layer</h2>
+          <p class="sub">Stock Fn functions. Red entries are fixed media/system actions and cannot be remapped; the rest can be edited in the Layers tab. The right Fn key is not part of the analog matrix, so it has no actuation to calibrate or remap.</p>
+        </div>
+        <div class="btn-row">
+          <select id="fnSummarySys" title="Fn table">
+            <option value="0">Windows</option>
+            <option value="1">Mac</option>
+          </select>
+          <button class="chip" id="fnEditBtn">Edit Fn layer</button>
+        </div>
+      </div>
+      <div class="depth-list" id="fnSummary"><span class="sub">Loading…</span></div>
+    </div>
     <div class="two-col" style="margin-top:16px;">
       <div class="card">
         <div class="card-hdr">
@@ -1641,6 +1666,10 @@ function renderStatus(snap) {
   renderCalMatrix(snap);
   renderSnapTap(snap);
   syncInspector();
+  if (!state.fnSummaryLoaded) {
+    state.fnSummaryLoaded = true;
+    loadFnSummary();
+  }
 }
 
 // The device does not report mode 25 (the frozen per-key frame), so treat a
@@ -3261,6 +3290,60 @@ document.getElementById("calMaxFinishBtn").onclick = async () => {
 // ── Layers editor (keymatrix 0-3 + Fn table) ───────────────────────────────
 const LAYER_FN_INDEX = 71;   // right Fn LED/matrix position on this board
 
+// Fn entries the official app also marks as fixed: complex vendor actions
+// (media, Win-lock, mouse) can't be represented by one HID usage, and Fn+Esc is
+// hardwired. Keeping them read-only avoids destroying a stock function.
+function fnEntryLocked(entry, idx) {
+  if (!entry) return false;
+  if (entry.kind === "other" || entry.kind === "fn") return true;
+  if (idx === 1) return true;
+  return false;
+}
+
+async function loadFnSummary() {
+  if (!state.snap) return;
+  const sys = Number(document.getElementById("fnSummarySys").value) || 0;
+  const host = document.getElementById("fnSummary");
+  host.innerHTML = '<span class="sub">Reading Fn table…</span>';
+  try {
+    const profile = state.snap.profile || 0;
+    const r = await api(`/api/layers?profile=${profile}&layer=0&fn=${sys}`);
+    const byIdx = new Map((state.snap.keys || []).map(k => [k.index, k]));
+    const rows = (r.keys || []).filter(e => e.kind !== "empty");
+    host.innerHTML = "";
+    if (!rows.length) {
+      host.innerHTML = '<span class="sub">Fn table is empty.</span>';
+      return;
+    }
+    for (const e of rows) {
+      const key = byIdx.get(e.index);
+      const locked = fnEntryLocked(e, e.index);
+      const chip = document.createElement("span");
+      chip.className = "chip" + (locked ? " locked" : "");
+      chip.textContent = `${key ? key.name : "Fn" } → ${e.name || `code ${e.code}`}`;
+      chip.title = locked ? "Fixed Fn function" : "Click to edit in the Layers tab";
+      if (!locked) chip.onclick = () => openFnEditor(sys, e.index);
+      host.appendChild(chip);
+    }
+  } catch (err) {
+    host.innerHTML = "";
+    toast(err.message, true);
+  }
+}
+
+function openFnEditor(sys, idx) {
+  activateTab("layers");
+  document.getElementById("layerSel").value = "fn" + sys;
+  if (state.snap) document.getElementById("layerProfileSel").value = String(state.snap.profile || 0);
+  loadLayers().then(() => {
+    if (idx !== null && idx !== undefined) selectLayerKey(idx);
+  });
+}
+
+document.getElementById("fnSummarySys").onchange = () => loadFnSummary();
+document.getElementById("fnEditBtn").onclick = () =>
+  openFnEditor(Number(document.getElementById("fnSummarySys").value) || 0, null);
+
 function layerRequest() {
   const v = document.getElementById("layerSel").value;
   const profile = Number(document.getElementById("layerProfileSel").value);
@@ -3298,7 +3381,9 @@ async function loadLayers() {
     document.getElementById("layerEditor").style.display = "none";
     renderLayerKeyboard();
     document.getElementById("layerHint").textContent =
-      `${state.layerData.length} positions read. Click a key to remap it.`;
+      q.fn_sys !== null
+        ? `${state.layerData.length} positions read. Red keys are fixed stock functions; the rest can be remapped.`
+        : `${state.layerData.length} positions read. Click a key to remap it.`;
   } catch (err) {
     document.getElementById("layerHint").textContent = "Read failed.";
     toast(err.message, true);
@@ -3310,6 +3395,7 @@ function renderLayerKeyboard() {
   const snap = state.snap;
   const data = state.layerData;
   if (!snap || !data) return;
+  const fnView = layerRequest().fn_sys !== null;
   const byIdx = new Map(data.map(e => [e.index, e]));
   const maxCol = snap.keys.reduce((m, k) => Math.max(m, k.col), 13);
   container.innerHTML = "";
@@ -3320,12 +3406,14 @@ function renderLayerKeyboard() {
       const isFn = item.kind === "fn_placeholder";
       const idx = isFn ? LAYER_FN_INDEX : item.k.index;
       const entry = byIdx.get(idx);
+      const locked = fnView && fnEntryLocked(entry, idx);
       const cap = document.createElement("div");
-      cap.className = "keycap" + (state.layerKey === idx ? " selected" : "");
+      cap.className = "keycap" + (state.layerKey === idx ? " selected" : "") + (locked ? " locked-cap" : "");
       const units = isFn ? 1.25 : keyFlexUnits(item.k.name, row, rowKeys, maxCol);
       cap.style.flex = `${units} 0 0`;
       if (!entry || entry.kind === "empty") cap.style.opacity = "0.45";
       if (entry && entry.kind === "fn") cap.style.borderColor = "var(--warn)";
+      if (locked) cap.title = "Fixed Fn function";
       const legend = isFn ? "Fn" : shortLegend(item.k.name);
       const shown = !entry ? "?" : entry.kind === "empty" ? "·" : (entry.name || `#${entry.code}`);
       cap.innerHTML =
@@ -3341,10 +3429,11 @@ function renderLayerKeyboard() {
 function selectLayerKey(idx) {
   const entry = (state.layerData || []).find(e => e.index === idx);
   if (!entry) return;
+  const locked = layerRequest().fn_sys !== null && fnEntryLocked(entry, idx);
   state.layerKey = idx;
   document.getElementById("layerEditor").style.display = "";
   document.getElementById("layerKeyTitle").textContent =
-    `${entry.name || "Position"} (position ${idx})`;
+    `${entry.name || "Position"} (position ${idx})${locked ? " · fixed" : ""}`;
   // The stored code may not be in the named list (custom/function usages), so
   // add it rather than silently showing the first option.
   const usageSel = document.getElementById("layerUsage");
@@ -3353,8 +3442,11 @@ function selectLayerKey(idx) {
     usageSel.add(new Option(`${codeStr} · usage ${codeStr}`, codeStr));
   }
   usageSel.value = codeStr;
+  usageSel.disabled = locked;
+  document.getElementById("layerApplyBtn").disabled = locked;
   document.getElementById("layerRawInfo").textContent =
-    `Stored bytes: [${entry.raw.join(", ")}] · ${entry.kind}`;
+    `Stored bytes: [${entry.raw.join(", ")}] · ${entry.kind}` +
+    (locked ? " · fixed Fn function, not editable" : "");
   updateUsageName();
   renderLayerKeyboard();
 }
@@ -3371,6 +3463,8 @@ document.getElementById("layerUsage").addEventListener("input", updateUsageName)
 document.getElementById("layerApplyBtn").onclick = async () => {
   if (state.layerKey === null) return;
   const q = layerRequest();
+  const entry = (state.layerData || []).find(e => e.index === state.layerKey);
+  if (q.fn_sys !== null && fnEntryLocked(entry, state.layerKey)) return;
   const usage = Number(document.getElementById("layerUsage").value) || 0;
   const idx = state.layerKey;
   try {
@@ -3380,6 +3474,7 @@ document.getElementById("layerApplyBtn").onclick = async () => {
     state.layerData = state.layerData.map(e => e.index === idx ? r.key : e);
     selectLayerKey(idx);
     toast(`Position ${idx} set to ${r.key.name || "usage " + usage}`);
+    if (q.fn_sys !== null) loadFnSummary();
   } catch (err) { toast(err.message, true); }
 };
 
