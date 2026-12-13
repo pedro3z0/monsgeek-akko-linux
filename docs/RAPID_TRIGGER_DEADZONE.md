@@ -53,11 +53,10 @@ flowchart TD
 2. **Bottom-Out Bounce Guard**:
    - The driver and firmware default to `0.00mm` bottom deadzone (allowing active tracking down to the physical bottom).
    - Rebound dampening prevents stem flex from registering as an accidental lift when hitting the mechanical stop hard.
-3. **Safe Interception of Sub-command `0xFB` (Top Deadzone)**:
+3. **Per-key top deadzone (sub-command `0xFB`)**:
    - Stock v309 firmware lacks a handler for sub-command `0xFB`, causing out-of-bounds RAM table lookups that return junk values (e.g. 64485).
-   - `handle_vendor_cmd` intercepts `0x65` (SET) and `0xE5` (GET) sub-command `0xFB`:
-     - SET: Absorbed safely without overflowing RAM tables.
-     - GET: Returns clean `0.00mm` for all keys.
+   - `handle_vendor_cmd` keeps a per-key table in patch SRAM for `0x65` (SET, both paged and per-key forms) and serves it on `0xE5` (GET).
+   - `handle_adc_filter` subtracts the per-key value from the reported depth, so press, release and RT all see the same adjusted travel. The filter state stays on the raw estimate, so changing the deadzone cannot skew its velocity tier.
 
 ---
 
@@ -114,6 +113,11 @@ flowchart TD
 | **Calibration Latch (driver)** | `iot_driver_linux/monsgeek-keyboard/src/lib.rs`, `monsgeek-web/src/board.rs` | **DONE** | `get_cal_latch_progress(page)`, `PatchInfo::has_cal_latch()`, `CMD 0xA3`; the web poller uses the latch when present and falls back to stock `0xFE` otherwise. Completion stays a host heuristic (`CAL_DONE_DEPTH_RAW = 300` / 3.00 mm). |
 | **Web UI** | `iot_driver_linux/monsgeek-web/src/ui.html`, `server.rs` | **DONE** | Monochrome redesign, per-key calibration matrix with peak fill, optimistic setting apply + deferred reconcile read (no more 2 s save-then-freeze), auto multi-select with Select All/Deselect All, scoped priority picker, phantom SnapTap validation, and a `[write]` audit log for persistent changes. |
 | **ADC filter synthetic study** | `scripts/adc_filter_sim.py` | **FLASHED** | Models the filter as a pure function of the per-sweep sample stream. Keeping the 4-sample trimmed mean but raising the rest-state EMA from `1/4` to `1/8` cut synthetic threshold crossings from ~113 to ~4 at σ=2 ADC counts and from ~206 to ~29 at σ=3, while depth-at-0.80mm-crossing for slow/mid/fast presses (86/98/111 counts) and single-spike rejection (0 overshoot) were unchanged. `1/16` and a wider rest band add little. Flashed 2026-12-12; a physical single-key chatter test is still pending. |
+| **Per-key top deadzone (firmware)** | `firmwares/2304-v309/patch/handlers.c`, `fw_at32_patched.bin` | **FLASHED** | `0x65/0xFB` stores a per-key table (paged and per-key wire forms) and `0xE5/0xFB` serves it; `handle_adc_filter` subtracts it from the reported depth. Flashed 2026-12-13 and verified: key 9 round-trips `0 -> 0.05 -> 0` mm. |
+| **Per-key top deadzone (driver/web)** | `iot_driver_linux/monsgeek-keyboard/src/lib.rs`, `monsgeek-web/src/{board,server}.rs`, `ui.html` | **DONE** | `set_top_deadzone_key` (guarded like the all-keys setter), `top_deadzone_mm` per key in the snapshot, carried through `/api/key` and profile backup/restore, edited next to bottom deadzone in the key inspector. |
+| **DKS / Mod-Tap / Toggle editors** | `iot_driver_linux/monsgeek-web/src/{board,server}.rs`, `ui.html` | **DONE** | `/api/dks` (travel, four output rows, phase roles, RT) and `/api/modtap` (decision time, optional tap/hold outputs); Advanced Key Features card on the main page. Verified a DKS write/read/restore round-trip on CapsLock. |
+| **Fn layer editor** | `iot_driver_linux/monsgeek-web/src/ui.html` | **DONE** | Stock Fn table shown on the main page; entries with complex vendor actions (media/system) and Fn+Esc are locked and rendered red, matching the official app. Right Fn is a non-analog matrix position with no actuation to calibrate. |
+| **Wooting profile importer** | `iot_driver_linux/monsgeek-web/src/wooting.rs`, `server.rs`, `ui.html` | **DONE** | Fetches `https://wootabase.com/fetch-profile/<code>` server-side and imports per-key actuation/RT (release derived from RT sensitivity), key remap, Mod-Tap and SOCD for 60HE profiles. RGB, DKS and gamepad are reported as not imported. |
 | **Documentation**  | `docs/RECOVERY.md`, `docs/FUN60_PRO.md`, `docs/RAPID_TRIGGER_DEADZONE.md` | **DONE** | Documented PCB `BOOT1`↔`J1` Pin 1 (`3.3V`) Artery DFU recovery, corrected hook analysis, noise-hardening changes, and open missed-input report. |
 
 ---

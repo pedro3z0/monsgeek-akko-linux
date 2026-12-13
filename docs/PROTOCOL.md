@@ -620,7 +620,7 @@ Used with SET/GET_MULTI_MAGNETISM for per-key hall effect settings:
 | 0x08 | DKS_TRIGGER_MODES_SET | DKS packed trigger modes (SET simple only, 4 bytes/key) |
 | 0x09 | SNAPTAP_ENABLE | Snap Tap anti-SOCD enable |
 | 0x0A | DKS_MODES | DKS trigger modes/actions (GET, 8 pages — interleaved 128B/slot) |
-| 0xFB | TOP_DEADZONE | Top dead zone (firmware >= 1024) |
+| 0xFB | TOP_DEADZONE | Top dead zone (firmware >= 1024; stock v309 mis-indexes it, the MONSMOD patch stores it per key) |
 | 0xFC | SWITCH_TYPE | Switch type (if replaceable) |
 | 0xFE | CALIBRATION | Raw sensor calibration values |
 

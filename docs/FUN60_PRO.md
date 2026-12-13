@@ -196,8 +196,12 @@ Read: `[0xE5, sub, 0x01, page]` → 64 raw bytes per page.
 | u16 LE | 0x00 press, 0x01 lift, 0x02 rt_press, 0x03 rt_lift, 0x04 dks_travel, 0x06 bottom deadzone, 0xFB top deadzone | 2 |
 | — | 0x0A dks_modes | 8 (not decoded here) |
 
-- **Top deadzone (0xFB) is junk on v309.** It reads like `64485`, `7424` —
-  treat it as unsupported even though the sub-command echoes normally.
+- **Top deadzone (0xFB) is junk on stock v309.** It reads like `64485`, `7424` —
+  the stock table lookup is out of bounds. The MONSMOD patch intercepts SET and
+  GET for `0xFB` and keeps its own per-key table in patch SRAM; the ADC hook
+  subtracts it from the filtered depth, so press, release and RT all see the
+  adjusted travel. The driver writes it per key (`set_top_deadzone_key`) and
+  exposes it in the web key inspector.
 - Sub-command 0x04 is worth a second look: on this board `dks_travel` read back
   as one u16 per key over 2 pages, and the driver's `get_dks_travels` agrees.
   [PROTOCOL.md](PROTOCOL.md) section 3.5 lists 0x04 as 4-byte values, 16 pairs
@@ -351,7 +355,7 @@ gap is visible rather than implied.
 | Read gate after a magnetism commit | **Handled in `monsgeek-keyboard/src/lib.rs`.** Enforces a 2 s gate (`MAGNETISM_READ_GATE`) since the last committed magnetism write before `get_magnetism` reads tables back, plus `400 ms` (`POLLING_RATE_READ_GATE`) after `set_polling_rate` and `250 ms` settle per committed write. | yes |
 | Rate read-back after `SET_REPORT` | Enforced via `POLLING_RATE_READ_GATE` (`400 ms`) in `KeyboardInterface::get_polling_rate` (`monsgeek-keyboard/src/lib.rs`). | yes |
 | Identity plausibility | `get_device_id` / `get_version` retry once after `20 ms` if a stale `0x8F` frame returns `0`. | yes |
-| Top deadzone (0xFB) | **Handled by MONSMOD patch + driver guard.** `handle_vendor_cmd` intercepts `0x65/sub=0xFB` (SET) and `0xE5/sub=0xFB` (GET) in firmware, returning clean 0.00mm across all keys without touching the stock dispatch table. Driver `set_top_deadzone_all` and `get_all_triggers` skip the 0xFB transaction on unpatched v309 via `get_patch_info()` version gate in `monsgeek-keyboard/src/lib.rs`. | yes |
+| Top deadzone (0xFB) | **Implemented by the MONSMOD patch.** `handle_vendor_cmd` keeps a per-key table for `0x65/sub=0xFB` (SET, paged and per-key forms) and serves it on `0xE5/sub=0xFB` (GET); `handle_adc_filter` subtracts it from the reported depth. Driver `set_top_deadzone_key` and the web key inspector write it per key; `get_all_triggers` exposes it in the snapshot. Verified on hardware: 0.10 mm writes and reads back, 0 restores. On unpatched v309 the driver still refuses `0xFB` writes. | yes |
 | Precision from the version word | thresholds 1280 / 768 → ×200 / ×100 / ×10 (`monsgeek-transport/src/protocol.rs`, `Precision`) | yes |
 | `0x80` RT flag kept orthogonal to the base mode, unknown bases preserved | `KeyMode` / `ModeByte` (`monsgeek-keyboard/src/magnetism.rs`) | yes |
 | Polling rate code at frame[2] | `POLLING_RATE_FRAME_OFFSET` (`monsgeek-keyboard/src/lib.rs`) | yes |

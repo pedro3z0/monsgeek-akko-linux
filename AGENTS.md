@@ -154,3 +154,17 @@ Trigger/magnetism commands (`set-rt`, `set-actuation`, etc.) are **global** — 
 - **Host additions**: `monsgeek-analog` (seqlock analog table + C ABI),
   `monsgeek-analog-wooting` (Wooting Analog SDK plugin), and web gamepad
   mapping (per-key bindings, persisted to the config dir).
+- **Top deadzone** (`0xFB`): the patch keeps a per-key table and the ADC hook
+  subtracts it from the reported depth (verified `0 -> 0.05 -> 0` mm). The web
+  key inspector edits it per key next to the bottom deadzone.
+- **Web UI feature editors**: DKS, Mod-Tap and Toggle live in the Advanced Key
+  Features card on the main page (`/api/dks`, `/api/modtap`); the Fn table is
+  summarized there and edited in the Layers tab, with fixed stock entries
+  locked. `WASD -> Arrows` is a layer action, not a firmware option.
+- **Wooting importer**: fetches a profile code server-side and imports per-key
+  actuation/RT, remap, Mod-Tap and SOCD for 60HE profiles.
+- **Shallow-actuation guidance**: rest is ~0.06 mm and the firmware rest gate is
+  0.10 mm, so effective actuation (actuation minus top deadzone) below ~0.15 mm
+  sits inside the noise band and can cause phantom or stuck keys. Prefer
+  actuation >= 0.2 mm, recalibrate rest/max after flashing, and use RT with a
+  real hysteresis band rather than 0.1 mm fixed actuation.
