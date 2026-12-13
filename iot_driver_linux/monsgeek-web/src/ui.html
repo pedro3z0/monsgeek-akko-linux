@@ -2005,13 +2005,14 @@ function syncInspector() {
   setPair("kActRange", "kAct", first.actuation_mm);
   setPair("kBdzRange", "kBdz", first.bottom_deadzone_mm);
   setPair("kTdzRange", "kTdz", first.top_deadzone_mm);
-  // Rest sits around 0.06 mm and the firmware's own rest gate is 0.10 mm, so
-  // an effective actuation this close to rest is inside the noise band.
-  const margin = first.actuation_mm - first.top_deadzone_mm;
+  // Rest sits around 0.06 mm. The top deadzone shifts the zero, so the noise
+  // margin is the actuation minus any rest offset it does not cover.
+  const restRemainder = Math.max(0, 0.06 - first.top_deadzone_mm);
+  const margin = first.actuation_mm - restRemainder;
   const marginHint = document.getElementById("kMarginHint");
   marginHint.style.color = margin < 0.15 ? "var(--warn)" : "";
   marginHint.textContent = margin < 0.15
-    ? `Effective actuation above rest is ${Math.max(0, margin).toFixed(2)} mm. Below 0.15 mm the noise band can cause phantom presses or a key that will not release; raise actuation or top deadzone.`
+    ? `Actuation is only ${Math.max(0, margin).toFixed(2)} mm above the resting noise band. Below 0.15 mm keys can phantom-press or fail to release; raise actuation (top deadzone shifts the zero but does not add margin).`
     : "";
   setPair("kRtPressRange", "kRtPress", first.rt_press_mm);
   setPair("kRtLiftRange", "kRtLift", first.rt_lift_mm);

@@ -164,7 +164,8 @@ Trigger/magnetism commands (`set-rt`, `set-actuation`, etc.) are **global** — 
 - **Wooting importer**: fetches a profile code server-side and imports per-key
   actuation/RT, remap, Mod-Tap and SOCD for 60HE profiles.
 - **Shallow-actuation guidance**: rest is ~0.06 mm and the firmware rest gate is
-  0.10 mm, so effective actuation (actuation minus top deadzone) below ~0.15 mm
-  sits inside the noise band and can cause phantom or stuck keys. Prefer
-  actuation >= 0.2 mm, recalibrate rest/max after flashing, and use RT with a
-  real hysteresis band rather than 0.1 mm fixed actuation.
+  0.10 mm, so actuation below ~0.15 mm sits inside the noise band and can cause
+  phantom or stuck keys. A top deadzone shifts the zero (if it covers the rest
+  offset) but does not add margin above actuation. Prefer actuation >= 0.2 mm,
+  recalibrate rest/max after flashing, and use RT with a real hysteresis band
+  rather than 0.1 mm fixed actuation.
