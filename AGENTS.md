@@ -155,8 +155,9 @@ Trigger/magnetism commands (`set-rt`, `set-actuation`, etc.) are **global** — 
   `monsgeek-analog-wooting` (Wooting Analog SDK plugin), and web gamepad
   mapping (per-key bindings, persisted to the config dir).
 - **Top deadzone** (`0xFB`): the patch keeps a per-key table and the ADC hook
-  subtracts it from the reported depth (verified `0 -> 0.05 -> 0` mm). The web
-  key inspector edits it per key next to the bottom deadzone.
+  clamps depth to zero below it (values above pass unchanged). Verified
+  `0 -> 0.10 -> 0` mm. The web key inspector edits it per key next to the bottom
+  deadzone.
 - **Web UI feature editors**: DKS, Mod-Tap and Toggle live in the Advanced Key
   Features card on the main page (`/api/dks`, `/api/modtap`); the Fn table is
   summarized there and edited in the Layers tab, with fixed stock entries

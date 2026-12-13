@@ -881,10 +881,13 @@ void handle_adc_filter(uint32_t col, uint32_t row) {
     } else {
         report = last;
     }
-    /* Top deadzone: travel this close to rest reads as zero. Kept out of the
-     * filter state so changing it cannot skew the velocity tier. */
+    /* Top deadzone: travel this close to rest reads as zero. Above it the
+     * value passes through unchanged, so the deadzone cannot make the key feel
+     * heavier or eat into the bottom of the travel (a plain subtraction does
+     * both). Kept out of the filter state so changing it cannot skew the
+     * velocity tier. */
     uint32_t dz = g_top_dz[key_idx];
-    *adc_out  = (uint16_t)(report > dz ? report - dz : 0u);
+    *adc_out  = (report > dz) ? (uint16_t)report : 0u;
     *prev_ema = (uint16_t)out;
 }
 
