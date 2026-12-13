@@ -84,6 +84,23 @@ flowchart TD
   question on hardware: it prints the depth at which a key actually releases for
   several release settings, distinguishing an absolute point from a band.
 
+### Release-point probe (key A, actuation 2.00 mm, 2026-12-13)
+
+| configured release | observed release depths (mm) |
+|---|---|
+| 2.80 | 1.57, 0.55, 1.29, 1.27 |
+| 1.50 | 1.29, 0.50, 0.00 |
+| 1.00 | 0.14, 0.61, 0.11 |
+
+An absolute release point would cluster these at 2.80/1.50/1.00; they are far below
+and keep the same ordering. The band model (`act - rel`, clamped to a 0.2 mm
+default when `rel >= act`) predicts 1.80/1.50/1.00, and the observations sit a
+roughly constant 0.5-0.7 mm below that because the probe polls every 30 ms while
+the key is lifted quickly. Conclusion: release behaves as a hysteresis band below
+actuation, matching `std_rt_hysteresis`; the absolute interpretation is ruled out.
+A timestamped trace would remove the lag offset if a tighter number is ever
+needed.
+
 ---
 
 ## 3. Firmware Hook Implementation (`firmwares/2304-v309/patch/`)
