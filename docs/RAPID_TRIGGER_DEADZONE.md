@@ -94,12 +94,17 @@ flowchart TD
 
 An absolute release point would cluster these at 2.80/1.50/1.00; they are far below
 and keep the same ordering. The band model (`act - rel`, clamped to a 0.2 mm
-default when `rel >= act`) predicts 1.80/1.50/1.00, and the observations sit a
-roughly constant 0.5-0.7 mm below that because the probe polls every 30 ms while
-the key is lifted quickly. Conclusion: release behaves as a hysteresis band below
-actuation, matching `std_rt_hysteresis`; the absolute interpretation is ruled out.
-A timestamped trace would remove the lag offset if a tighter number is ever
-needed.
+default when `rel >= act`) predicts 1.80/1.50/1.00. That first run polled every
+30 ms, so the numbers are lower bounds.
+
+A second run with `/api/depth-trace` (timestamped events, clocks aligned on the
+first press) gave release intervals of 2.96-3.01 (rel 2.80), 2.54-2.83 (1.50) and
+1.28-1.42 (1.00). These are confounded by the depth stream lagging the key event:
+on a fast lift the recorded depth at key-up is still near the bottom. The
+press-side bounds (1.5-1.8 mm at 2.00 mm actuation) show the lag directly.
+Conclusion so far: the release question is **open**; it needs a quasi-static
+lift (press to bottom, lift very slowly) to remove the lag. The probe now asks
+for exactly that.
 
 ---
 

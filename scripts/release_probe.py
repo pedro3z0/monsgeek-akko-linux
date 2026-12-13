@@ -95,7 +95,7 @@ def phase(label, actuation, release):
     set_key(actuation, release)
     time.sleep(0.5)
     print(f'\n[{label}] actuation={actuation:.2f} mm  release={release:.2f} mm')
-    print('Press and release the A key slowly three times, then let it rest.')
+    print('Press the key to the bottom, then lift it as slowly as you can, three times.')
     input('Press Enter when ready... ')
     client_start, trace, transitions = record(8)
 
