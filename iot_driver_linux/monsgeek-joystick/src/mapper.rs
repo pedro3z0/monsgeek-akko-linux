@@ -64,6 +64,9 @@ pub struct AxisMapper {
     /// Opt-in 1€ smoothing per axis.
     filters: HashMap<AxisId, OneEuro>,
     last_tick: Option<Instant>,
+    /// Radial deadzone hysteresis: once the stick is out, a slightly smaller
+    /// magnitude keeps it out instead of flickering around the edge.
+    radial_active: bool,
 }
 
 impl AxisMapper {
@@ -75,17 +78,21 @@ impl AxisMapper {
             axis_values: HashMap::new(),
             filters: HashMap::new(),
             last_tick: None,
+            radial_active: false,
         }
     }
 
     /// Update a key's depth value and its rest baseline.
     pub fn update_key_depth(&mut self, key_index: u8, depth_mm: f32) {
-        let rest = self.key_rest.entry(key_index).or_insert(depth_mm);
-        // Downward only: converges to true rest on release and can never
-        // absorb a deliberate press. Upward drift (temperature) is left to
-        // calibration rather than tracked here.
+        let rest = self.key_rest.entry(key_index).or_insert(0.0);
         if depth_mm < *rest {
+            // Snap down immediately: a lower reading is definitely rest.
             *rest = depth_mm;
+        } else if depth_mm < 0.12 {
+            // Learn the small resting offset slowly. The 0.12mm band is above
+            // the measured rest (~0.06) but below any deliberate press, so a
+            // real press is never absorbed.
+            *rest += (depth_mm - *rest) * 0.005;
         }
         self.key_depths.insert(key_index, depth_mm);
     }
@@ -111,7 +118,6 @@ impl AxisMapper {
     ///
     /// Returns a list of (AxisId, value) pairs for all enabled axes.
     pub fn compute_axes(&mut self, config: &JoystickConfig) -> Vec<(AxisId, i32)> {
-        let mut results = Vec::new();
         let now = Instant::now();
         let dt = self
             .last_tick
@@ -120,24 +126,76 @@ impl AxisMapper {
             .clamp(0.0002, 0.05);
         self.last_tick = Some(now);
 
+        // First pass: per-axis values, plus the raw (pre-deadzone) magnitude of
+        // every bipolar axis so the pair can share one circular deadzone.
+        let mut values: Vec<(AxisId, i32)> = Vec::new();
+        let mut cals: HashMap<AxisId, AxisCalibration> = HashMap::new();
+        let mut bipolar: Vec<(AxisId, f32)> = Vec::new();
         for axis_config in &config.axes {
             if !axis_config.enabled {
                 continue;
             }
+            cals.insert(axis_config.id, axis_config.calibration.clone());
+            values.push((axis_config.id, self.compute_axis(axis_config)));
+            if let AxisMappingMode::TwoKey {
+                positive_key,
+                negative_key,
+            } = &axis_config.mapping
+            {
+                let raw = normalized_combined(
+                    self.get_key_depth(positive_key.index.get()),
+                    self.get_key_depth(negative_key.index.get()),
+                    &axis_config.calibration,
+                );
+                bipolar.push((axis_config.id, raw));
+            }
+        }
 
-            let mut value = self.compute_axis(axis_config) as f32;
-            let hz = axis_config.calibration.smoothing_hz;
-            if hz > 0.0 {
-                let beta = axis_config.calibration.smoothing_beta;
-                value = self
-                    .filters
-                    .entry(axis_config.id)
-                    .or_insert_with(|| OneEuro::new(hz, beta, 1.0))
-                    .filter(value, dt);
+        // A per-axis deadzone leaves a square hole; a radial one is circular.
+        // Apply it to the first two bipolar axes (normally X and Y).
+        if bipolar.len() >= 2 {
+            let dz = cals
+                .get(&bipolar[0].0)
+                .map(|c| (c.deadzone_percent / 100.0).clamp(0.0, 0.99))
+                .unwrap_or(0.0);
+            let (x, y) = (bipolar[0].1, bipolar[1].1);
+            let mag = (x * x + y * y).sqrt();
+            // Schmitt: while out, the effective deadzone shrinks.
+            let eff = if self.radial_active { dz * 0.8 } else { dz };
+            let (nx, ny) = if mag <= eff {
+                self.radial_active = false;
+                (0.0, 0.0)
+            } else {
+                self.radial_active = true;
+                let scale = ((mag - eff) / (1.0 - eff).max(1e-6)) / mag;
+                (x * scale, y * scale)
+            };
+            for (id, raw) in [(bipolar[0].0, nx), (bipolar[1].0, ny)] {
+                if let Some(cal) = cals.get(&id) {
+                    let curved = apply_curve(raw, cal.curve_exponent, cal.curve_mix);
+                    let iv = (curved * AXIS_MAX as f32).round() as i32;
+                    if let Some(slot) = values.iter_mut().find(|(a, _)| *a == id) {
+                        slot.1 = iv;
+                    }
+                }
+            }
+        }
+
+        let mut results = Vec::new();
+        for (id, raw_value) in values {
+            let mut value = raw_value as f32;
+            if let Some(cal) = cals.get(&id) {
+                if cal.smoothing_hz > 0.0 {
+                    value = self
+                        .filters
+                        .entry(id)
+                        .or_insert_with(|| OneEuro::new(cal.smoothing_hz, cal.smoothing_beta, 1.0))
+                        .filter(value, dt);
+                }
             }
             let value = value.round() as i32;
-            self.axis_values.insert(axis_config.id, value);
-            results.push((axis_config.id, value));
+            self.axis_values.insert(id, value);
+            results.push((id, value));
         }
 
         results
@@ -182,13 +240,16 @@ impl Default for AxisMapper {
 ///
 /// Positive key increases value, negative key decreases it.
 /// If both are pressed, they can cancel out.
-fn map_two_key(pos_depth_mm: f32, neg_depth_mm: f32, cal: &AxisCalibration) -> i32 {
-    // Normalize each key's depth to 0.0-1.0
+/// Combined -1.0..1.0 value for a two-key axis, before deadzone or curve.
+fn normalized_combined(pos_depth_mm: f32, neg_depth_mm: f32, cal: &AxisCalibration) -> f32 {
     let pos_norm = normalize_depth(pos_depth_mm, cal);
     let neg_norm = normalize_depth(neg_depth_mm, cal);
+    (pos_norm - neg_norm).clamp(-1.0, 1.0)
+}
 
+fn map_two_key(pos_depth_mm: f32, neg_depth_mm: f32, cal: &AxisCalibration) -> i32 {
     // Combine: positive pushes up, negative pushes down
-    let combined = pos_norm - neg_norm; // Range: -1.0 to +1.0
+    let combined = normalized_combined(pos_depth_mm, neg_depth_mm, cal); // -1.0..1.0
 
     // Apply deadzone (as a fraction of the combined range). Clamp below 1.0:
     // a hand-edited config of 100 used to divide by zero (NaN axis value).
@@ -282,6 +343,64 @@ mod tests {
     }
 
     #[test]
+    fn radial_deadzone_is_circular_and_hysteretic() {
+        use monsgeek_transport::protocol::{KeyRef, Layer, MatrixPos};
+
+        let cal = AxisCalibration {
+            deadzone_percent: 10.0,
+            max_travel_mm: 3.4,
+            ..default_cal()
+        };
+        let axis = |id, pos, neg| AxisConfig {
+            id,
+            enabled: true,
+            mapping: AxisMappingMode::TwoKey {
+                positive_key: KeyRef::new(MatrixPos::new(pos), Layer::Base),
+                negative_key: KeyRef::new(MatrixPos::new(neg), Layer::Base),
+            },
+            calibration: cal.clone(),
+        };
+        let cfg = JoystickConfig {
+            device_name: "test".into(),
+            axes: vec![axis(AxisId::X, 21, 9), axis(AxisId::Y, 14, 15)],
+        };
+        let depth = |pct: f32| pct * 3.4; // default max travel
+        let read = |m: &mut AxisMapper| {
+            let out = m.compute_axes(&cfg);
+            let x = out.iter().find(|(a, _)| *a == AxisId::X).unwrap().1;
+            let y = out.iter().find(|(a, _)| *a == AxisId::Y).unwrap().1;
+            (x, y)
+        };
+
+        // 8% on each axis is 11.3% radially: a per-axis 10% deadzone would zero
+        // both, a circular one keeps both.
+        let mut m = AxisMapper::new();
+        m.update_key_depth(21, depth(0.08));
+        m.update_key_depth(14, depth(0.08));
+        let (x, y) = read(&mut m);
+        assert!(x != 0 && y != 0, "radial deadzone should accept the diagonal");
+
+        // 6% each = 8.5% radial, inside the deadzone but inside the hysteresis
+        // band (80% of it), so the stick must stay active.
+        m.update_key_depth(21, depth(0.06));
+        m.update_key_depth(14, depth(0.06));
+        let (x, y) = read(&mut m);
+        assert!(x != 0 && y != 0, "hysteresis should keep the stick active");
+
+        // 5% each = 7.1% radial: below the hysteresis band, so it recenters.
+        m.update_key_depth(21, depth(0.05));
+        m.update_key_depth(14, depth(0.05));
+        let (x, y) = read(&mut m);
+        assert_eq!((x, y), (0, 0), "below the band the stick must center");
+
+        // A fresh mapper has no hysteresis: 6% each is zero from the start.
+        let mut fresh = AxisMapper::new();
+        fresh.update_key_depth(21, depth(0.06));
+        fresh.update_key_depth(14, depth(0.06));
+        assert_eq!(read(&mut fresh), (0, 0));
+    }
+
+    #[test]
     fn one_euro_converges_and_stays_monotonic() {
         let mut f = OneEuro::new(10.0, 0.0, 1.0);
         let mut y = 0.0;
@@ -317,18 +436,19 @@ mod tests {
     }
 
     #[test]
-    fn rest_baseline_is_subtracted_and_only_tracks_down() {
+    fn rest_baseline_learns_small_offset_without_eating_presses() {
         let mut m = AxisMapper::new();
-        // Key rests at 0.06mm: baseline learns it, output is zero.
-        m.update_key_depth(9, 0.06);
-        assert_eq!(m.get_key_depth(9), 0.0);
-        // A press is measured from rest.
+        // Rest at 0.06mm: the baseline learns it and the output is zero.
+        for _ in 0..2000 {
+            m.update_key_depth(9, 0.06);
+        }
+        assert!((m.get_key_rest(9) - 0.06).abs() < 0.005);
+        assert!(m.get_key_depth(9) < 0.01);
+        // A press is measured from rest and must not raise the baseline.
         m.update_key_depth(9, 0.56);
-        assert!((m.get_key_depth(9) - 0.50).abs() < 1e-6);
-        // A higher "rest" reading must not raise the baseline (it would eat presses).
-        m.update_key_depth(9, 0.10);
-        assert!((m.get_key_rest(9) - 0.06).abs() < 1e-6);
-        // Returning lower re-learns the true rest.
+        assert!((m.get_key_depth(9) - 0.50).abs() < 0.01);
+        assert!(m.get_key_rest(9) < 0.08);
+        // A lower reading is definitely rest and snaps immediately.
         m.update_key_depth(9, 0.02);
         assert!((m.get_key_rest(9) - 0.02).abs() < 1e-6);
     }
