@@ -1487,6 +1487,18 @@ function linkRangeAndNumber(rangeId, numId) {
   const n = document.getElementById(numId);
   r.addEventListener("input", () => { n.value = Number(r.value).toFixed(2); });
   n.addEventListener("input", () => { r.value = n.value; });
+  // A typed or pasted value can ignore min/max; clamp it on commit so an
+  // out-of-range number never reaches the request payload.
+  n.addEventListener("change", () => {
+    const min = Number(n.min);
+    const max = Number(n.max);
+    let v = Number(n.value);
+    if (!Number.isFinite(v)) v = min;
+    if (Number.isFinite(min)) v = Math.max(min, v);
+    if (Number.isFinite(max)) v = Math.min(max, v);
+    n.value = v.toFixed(2);
+    r.value = n.value;
+  });
 }
 linkRangeAndNumber("kActRange", "kAct");
 linkRangeAndNumber("kBdzRange", "kBdz");
@@ -1642,6 +1654,14 @@ function renderStatus(snap) {
   }
 
   document.getElementById("rtStabSel").value = String(snap.options.rt_stability);
+  // The inspector's hardcoded 3.80 ceiling exceeds this board's real travel
+  // (3.40 mm on the FUN60 Pro), so typed values could bypass the range.
+  const maxMm = Number(snap.max_travel_mm || 3.8).toFixed(2);
+  for (const id of ["kActRange", "kAct", "kRelRange", "kRel",
+                   "kRtPressRange", "kRtPress", "kRtLiftRange", "kRtLift"]) {
+    const el = document.getElementById(id);
+    if (el) el.max = maxMm;
+  }
   document.getElementById("antiMistouchChk").checked = !!snap.options.anti_mistouch;
   if (snap.led) {
     const modeEl = document.getElementById("ledModeSel");
@@ -1905,10 +1925,12 @@ function renderCalMatrix(snap) {
 function applyCalValues(peaks) {
   for (const el of document.querySelectorAll("#calRows .cal-cap[data-idx]")) {
     const idx = Number(el.dataset.idx);
-    const v = peaks.get(idx) || 0;
+    // One stale latch page can report junk far past the switch's travel; a key
+    // cannot physically exceed the calibrated maximum.
+    const v = Math.min(peaks.get(idx) || 0, CAL_FULL_RAW);
     const pct = Math.max(0, Math.min(100, (v / CAL_FULL_RAW) * 100));
     el.querySelector(".cal-cap-fill").style.height = pct.toFixed(1) + "%";
-    el.querySelector(".cal-cap-value").textContent = (v / 100).toFixed(2);
+    el.querySelector(".cal-cap-value").textContent = (v / 100).toFixed(2) + " mm";
     el.classList.toggle("done", v >= CAL_DONE_RAW);
   }
 }
@@ -2607,7 +2629,16 @@ document.getElementById("presetStdBtn").onclick = () => {
 document.getElementById("applyKeyBtn").onclick = async () => {
   const keys = [...state.selected];
   if (!keys.length || state.mutating) return;
-  const num = (id) => Number(document.getElementById(id).value);
+  const num = (id) => {
+    const el = document.getElementById(id);
+    let v = Number(el.value);
+    const min = Number(el.min);
+    const max = Number(el.max);
+    if (!Number.isFinite(v)) v = Number.isFinite(min) ? min : 0;
+    if (Number.isFinite(min)) v = Math.max(min, v);
+    if (Number.isFinite(max)) v = Math.min(max, v);
+    return v;
+  };
   const byIdx = new Map(state.snap.keys.map(k => [k.index, k]));
   const first = byIdx.get(keys[0]);
 
@@ -3264,7 +3295,7 @@ document.getElementById("calMaxFinishBtn").onclick = async () => {
     await api("/api/calibrate/max/finish", "POST", {});
     // Feed the sweep's per-key peaks to the gamepad normalizer so each key
     // scales by its own full travel instead of one global value.
-    const peaks = [...state.calPeaks].map(([index, value]) => ({ index, value }));
+    const peaks = [...state.calPeaks].map(([index, value]) => ({ index, value: Math.min(value, CAL_FULL_RAW) }));
     if (peaks.length) {
       try { await api("/api/gamepad/calibration", "POST", { peaks }); } catch (_) {}
     }
