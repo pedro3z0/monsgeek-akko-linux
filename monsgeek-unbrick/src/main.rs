@@ -562,6 +562,14 @@ fn read_full_flash(dev: &dfuse::DfuSeDevice) -> Result<Vec<u8>> {
         );
         std::io::Write::flush(&mut std::io::stdout()).ok();
         let chunk = dev.read_data(addr, this_size)?;
+        // A short transfer would shift every later byte while addresses keep
+        // advancing, producing a corrupt dump that still looks complete.
+        if chunk.len() != this_size {
+            anyhow::bail!(
+                "short read at 0x{addr:08X}: got {} of {this_size} bytes",
+                chunk.len()
+            );
+        }
         data.extend_from_slice(&chunk);
     }
     println!(

@@ -80,10 +80,21 @@ pub fn page_align(addr: u32) -> u32 {
 }
 
 /// Iterator over page addresses that need erasing for a write at `addr` of `len` bytes.
+///
+/// Uses checked arithmetic: `addr + len - 1` overflowed near the top of the
+/// address space (and `len == 0` underflowed).
 pub fn pages_to_erase(addr: u32, len: u32) -> impl Iterator<Item = u32> {
     let start = page_align(addr);
-    let end = page_align(addr + len - 1);
-    (0..=((end - start) / FLASH_PAGE_SIZE)).map(move |i| start + i * FLASH_PAGE_SIZE)
+    let last = addr
+        .checked_add(len.saturating_sub(1))
+        .unwrap_or(u32::MAX);
+    let end = page_align(last);
+    let count = if len == 0 {
+        0
+    } else {
+        ((end - start) / FLASH_PAGE_SIZE) + 1
+    };
+    (0..count).map(move |i| start + i * FLASH_PAGE_SIZE)
 }
 
 #[cfg(test)]

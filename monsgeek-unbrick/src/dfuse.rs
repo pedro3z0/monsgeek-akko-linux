@@ -203,12 +203,31 @@ impl DfuSeDevice {
     pub fn write_data(&self, addr: u32, data: &[u8]) -> Result<()> {
         let len = data.len() as u32;
         crate::flash_map::validate_write_address(addr, len)?;
+        // Erase works on whole pages aligned *down* from addr: an unaligned
+        // start would erase the bytes before addr and never rewrite them
+        // (e.g. a write at 0x08005001 would wipe the chip-ID header).
+        if addr % crate::flash_map::FLASH_PAGE_SIZE != 0 {
+            anyhow::bail!(
+                "write address 0x{addr:08X} is not {}-byte page aligned",
+                crate::flash_map::FLASH_PAGE_SIZE
+            );
+        }
         self.write_data_inner(addr, data)
     }
 
     /// Write without bootloader protection — for restoring corrupted bootloaders.
     /// Caller is responsible for ensuring the data is a valid bootloader image.
     pub fn write_data_force(&self, addr: u32, data: &[u8]) -> Result<()> {
+        // Still refuse arithmetic that cannot describe a real flash range.
+        if data.is_empty()
+            || addr % crate::flash_map::FLASH_PAGE_SIZE != 0
+            || addr.checked_add(data.len() as u32).is_none()
+        {
+            anyhow::bail!(
+                "refusing forced write: addr=0x{addr:08X} len={} (must be non-empty, page aligned, non-wrapping)",
+                data.len()
+            );
+        }
         self.write_data_inner(addr, data)
     }
 

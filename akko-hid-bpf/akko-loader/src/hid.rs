@@ -141,12 +141,17 @@ pub fn find_vendor_hidraw() -> Option<String> {
             continue;
         }
 
-        let vid = u16::from_str_radix(parts[1], 16).ok()?;
+        // Skip a malformed entry instead of aborting the whole search with `?`.
+        let Some(vid) = u16::from_str_radix(parts[1], 16).ok() else {
+            continue;
+        };
         let pid_id: Vec<&str> = parts[2].split('.').collect();
         if pid_id.len() != 2 {
             continue;
         }
-        let pid = u16::from_str_radix(pid_id[0], 16).ok()?;
+        let Some(pid) = u16::from_str_radix(pid_id[0], 16).ok() else {
+            continue;
+        };
 
         if vid != VID_AKKO || pid != PID_DONGLE {
             continue;
@@ -154,7 +159,9 @@ pub fn find_vendor_hidraw() -> Option<String> {
 
         // Read descriptor to check if vendor interface
         let rdesc_path = entry.path().join("report_descriptor");
-        let rdesc = fs::read(&rdesc_path).ok()?;
+        let Ok(rdesc) = fs::read(&rdesc_path) else {
+            continue;
+        };
 
         let is_vendor = rdesc.len() >= 3
             && rdesc[0] == 0x06

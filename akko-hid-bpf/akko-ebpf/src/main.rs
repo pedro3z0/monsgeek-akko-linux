@@ -258,17 +258,21 @@ pub extern "C" fn akko_on_demand_rdesc_fixup(ctx_wrapper: *mut u64) -> i32 {
     // SAFETY: kernel passes valid context wrapper, extract the actual hid_bpf_ctx pointer
     let ctx = unsafe { HidBpfContext::new(extract_ctx(ctx_wrapper)) };
 
-    let Some(mut data) = ctx.data(0, 128) else {
+    // Size the access to the real descriptor, not a fixed guess: a 128-byte
+    // request fails outright on a smaller allocation, and a descriptor of
+    // 101-127 bytes used to be read and then discarded.
+    let orig_size = ctx.retval() as usize;
+    let needed = orig_size + BATTERY_FEATURE_DESC.len();
+    if orig_size == 0 || needed > ctx.allocated_size() as usize {
+        return 0;
+    }
+
+    let Some(mut data) = ctx.data(0, needed) else {
         return 0;
     };
 
     // Verify keyboard interface (05 01 09 06)
     if !data.starts_with(&KEYBOARD_SIGNATURE) {
-        return 0;
-    }
-
-    let orig_size = ctx.retval() as usize;
-    if orig_size > 100 {
         return 0;
     }
 
@@ -306,8 +310,10 @@ pub extern "C" fn akko_on_demand_hw_request(ctx_wrapper: *mut u64) -> i32 {
         return 0;
     };
 
-    // Only handle battery report requests (Report ID 0 or 5)
-    if report_id != 0x00 && report_id != BATTERY_REPORT_ID {
+    // Only handle the battery Feature report. Report ID 0 is the generic
+    // vendor channel: overwriting it with battery data corrupted every other
+    // feature GET on this interface.
+    if report_id != BATTERY_REPORT_ID {
         return 0;
     }
 

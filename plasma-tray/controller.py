@@ -208,7 +208,10 @@ class KeyboardController(QObject):
                 elif term == "gnome-terminal":
                     subprocess.Popen([term, "--", self._binary, "tui"])
                 else:
-                    subprocess.Popen([term, "-e", f"{self._binary} tui"])
+                    # Separate argv entries: xterm/alacritty/kitty exec the
+                    # first element after -e, so a single "bin tui" string
+                    # would be looked up as one program name.
+                    subprocess.Popen([term, "-e", self._binary, "tui"])
                 return
 
     # Properties for QML

@@ -219,9 +219,12 @@ fn find_device_path(vid: u16, pid: u16) -> Result<Vec<u16>> {
                 bail!("SetupDiEnumDeviceInterfaces failed: error {err}");
             }
 
-            // Get required size
+            // Get required size. The call is expected to fail with
+            // ERROR_INSUFFICIENT_BUFFER; any other failure leaves
+            // required_size at 0 and the old code then wrote through a
+            // dangling pointer.
             let mut required_size: u32 = 0;
-            SetupDiGetDeviceInterfaceDetailW(
+            let sized = SetupDiGetDeviceInterfaceDetailW(
                 devinfo,
                 &iface_data,
                 ptr::null_mut(),
@@ -229,13 +232,26 @@ fn find_device_path(vid: u16, pid: u16) -> Result<Vec<u16>> {
                 &mut required_size,
                 ptr::null_mut(),
             );
+            if sized == 0 && GetLastError() != ERROR_INSUFFICIENT_BUFFER {
+                bail!(
+                    "SetupDiGetDeviceInterfaceDetailW sizing failed: error {}",
+                    GetLastError()
+                );
+            }
+            let min_size = std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
+            if (required_size as usize) < min_size {
+                bail!(
+                    "device interface detail buffer too small: {required_size} < {min_size}"
+                );
+            }
 
-            // Allocate and fill detail data
-            let mut buf = vec![0u8; required_size as usize];
-            let detail = buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
+            // Allocate and fill detail data. Vec<u32> guarantees 4-byte
+            // alignment, which Vec<u8> does not.
+            let mut backing = vec![0u32; (required_size as usize).div_ceil(4)];
+            let detail =
+                backing.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
             // cbSize must be the size of the fixed part of the struct (on 64-bit: 8)
-            (*detail).cbSize =
-                std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+            (*detail).cbSize = min_size as u32;
 
             if SetupDiGetDeviceInterfaceDetailW(
                 devinfo,

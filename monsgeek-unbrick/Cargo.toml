@@ -1,3 +1,7 @@
+# Standalone package: the repository root is a workspace for monsgeek-gui, so
+# without this the crate cannot be built from its own directory.
+[workspace]
+
 [package]
 name = "monsgeek-unbrick"
 version = "0.6.0"
