@@ -1038,6 +1038,16 @@ class PatchProject:
 
     def cmd_validate(self) -> None:
         engine = self._build_engine()
+        # Stub sizes depend on the assembler/linker, so the planned addresses
+        # can differ from the built ones. `patch` corrects them from hook.elf;
+        # validate must report the same addresses the image would use.
+        if self.elf_path.exists():
+            try:
+                symbols = self.read_elf_symbols()
+                self.fix_stub_addresses(engine, symbols)
+                print("(stub addresses from hook.elf)")
+            except Exception as e:  # noqa: BLE001 - validation should still report
+                print(f"(could not read {self.elf_path.name}: {e}; showing planned addresses)")
         print(engine.summary())
         print("\nAll hook points validated OK.")
 

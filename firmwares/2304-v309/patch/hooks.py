@@ -215,11 +215,31 @@ BINARY_PATCHES = [
         "Main loop: skip redundant 1464B LED DMA memcpy once frame latched in Turbo mode",
         bl_symbol="handle_led_dma_copy",
     ),
+    # Depth dispatch (0x0800DF18): clamp depth to zero below the top deadzone
+    # before 0x0800E560 stores it at 0x200047B8, so normal-mode keys (not just
+    # RT/SnapTap) honour 0xFB. r0=row, r1=col, r2=depth at this call.
+    BinaryPatch(
+        0x0800DF18,
+        b'\x00\xf0\x22\xfb',  # bl 0x0800E560 (key_eval_dispatch)
+        b'',                   # replaced by BL to handle_key_eval_depth
+        "depth_calc: apply top deadzone to every key mode before dispatch",
+        bl_symbol="handle_key_eval_depth",
+    ),
     BinaryPatch(
         0x0801C276,
         b'\x01',               # 0x0801C274+2 in ROM factory config struct: 1 = 4000Hz
         b'\x00',               # 0 = 8000Hz default on wipe / factory reset
         "Factory defaults table (0x0801C274+2): default polling rate 8000Hz (0) instead of 4000Hz (1)",
+    ),
+    # GET_MACRO (0x8B) read stride: 0x08012064 computes macroIndex << 9 (x512)
+    # before adding chunkIndex*64 and FLASH_MACROS_BASE (0x0802B800). SET_MACRO
+    # and macro playback both use a 256-byte stride, so reads of index >= 1
+    # returned the wrong slot (N read as 2N). Change the shift to <<8.
+    BinaryPatch(
+        0x08012064,
+        b'\x40\x02',          # lsls r0, r0, #9
+        b'\x00\x02',          # lsls r0, r0, #8  (macroIndex * 256)
+        "GET_MACRO (0x8B): macro index stride 512 -> 256 bytes to match SET/playback",
     ),
 ]
 

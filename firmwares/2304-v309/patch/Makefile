@@ -43,8 +43,10 @@ hooks_gen.S: hooks.py $(SHARED)/hook_framework.py $(FIRMWARE)
 %.o: %.S
 	$(AS) $(ASFLAGS) -c $< -o $@
 
-# C handlers compiled separately
-handlers.o: handlers.c
+# C handlers compiled separately. Local headers are dependencies too: without
+# them a header-only logic change silently reused a stale object.
+PATCH_HEADERS := $(wildcard *.h)
+handlers.o: handlers.c $(PATCH_HEADERS)
 	$(CC) $(CFLAGS) -c handlers.c -o $@
 
 hook.elf: $(HOOK_OBJS) $(LDSCRIPT)
@@ -68,4 +70,4 @@ patch: hook.bin $(FIRMWARE)
 	$(PYTHON) hooks.py patch
 
 clean:
-	$(PYTHON) -c "import os; [os.remove(f) for f in ['hooks_gen.o','handlers.o','hook.elf','hook.bin','cold_adc.bin','dead_exit.bin','dead2.bin','hooks_gen.S','../fw_at32_patched.bin'] if os.path.exists(f)]"
+	$(PYTHON) -c "import os; [os.remove(f) for f in ['hooks_gen.o','handlers.o','hook.elf','hook.bin','cold_adc.bin','dead_exit.bin','dead2.bin','text2.bin','hooks_gen.S','../fw_at32_patched.bin'] if os.path.exists(f)]"
