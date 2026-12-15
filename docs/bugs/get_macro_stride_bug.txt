@@ -58,6 +58,16 @@ Affected
 Firmware version 4.07 (device ID 2949). Other versions not tested but likely
 share the same code.
 
+MONSMOD patch (FUN60 Pro v309, device 2304)
+-------------------------------------------
+
+The same stride bug exists at `0x08012064` in the v309 image: the GET_MACRO
+handler at `0x08012050` computes `macroIndex << 9`, adds `chunkIndex << 6` and
+the macro base `0x0802B800`. `firmwares/2304-v309/patch/hooks.py` now carries a
+validated binary patch replacing the 16-bit `lsls r0, r0, #9` (`0x0240`) with
+`lsls r0, r0, #8` (`0x0200`). Rebuilt and validated; not yet flashed to
+hardware.
+
 
 ==================================================
 

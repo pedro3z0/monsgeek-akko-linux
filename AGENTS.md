@@ -139,10 +139,11 @@ Trigger/magnetism commands (`set-rt`, `set-actuation`, etc.) are **global** — 
   `0` bounded (default) is the 3-state `IDLE → PRESSED → HELD` machine; the
   hysteresis band comes from the configured RT sensitivity (clamped
   0.05–0.50 mm) and a released key stays disarmed until a real re-press past
-  actuation. `1` continuous passes through to the stock CRT engine. `2`
-  relative tracks peak/valley and uses a Schmitt re-arm (must return to the
-  previous peak). The web UI, `rt-flavour` and the TUI expose all three on
-  patched firmware; `get_rt_flavour` masks 2 bits.
+  actuation. `1` continuous and `2` relative both pass through to the stock CRT
+  engine, which already does relative press/lift tracking (the patch's own
+  relative engine was removed as redundant). All three values persist across a
+  reboot via `cfg_nvs_rt_flavour`. The web UI, `rt-flavour` and the TUI expose
+  all three on patched firmware; `get_rt_flavour` masks 2 bits.
 - **Patch layout**: code spans `.text` (0x0801E700–0x0801F7FF), `.text2`
   (0x08020000+, the erased gap inside the app region before config at
   0x08028000), and the stock holes `.cold_adc`, `.dead_exit`, `.dead2`.
@@ -154,10 +155,12 @@ Trigger/magnetism commands (`set-rt`, `set-actuation`, etc.) are **global** — 
 - **Host additions**: `monsgeek-analog` (seqlock analog table + C ABI),
   `monsgeek-analog-wooting` (Wooting Analog SDK plugin), and web gamepad
   mapping (per-key bindings, persisted to the config dir).
-- **Top deadzone** (`0xFB`): the patch keeps a per-key table and the ADC hook
-  clamps depth to zero below it (values above pass unchanged). Verified
-  `0 -> 0.10 -> 0` mm. The web key inspector edits it per key next to the bottom
-  deadzone.
+- **Top deadzone** (`0xFB`): the patch keeps a per-key table and clamps depth
+  to zero below it with Schmitt hysteresis (enter at `dz`, leave above `dz+2`;
+  values above pass unchanged). The clamp runs in the depth-dispatch hook
+  (`0x0800DF18`) before the key mode is chosen, so normal keys, RT and SnapTap
+  all honour it. Verified `0 -> 0.10 -> 0` mm. The web key inspector edits it
+  per key next to the bottom deadzone.
 - **Web UI feature editors**: DKS, Mod-Tap and Toggle live in the Advanced Key
   Features card on the main page (`/api/dks`, `/api/modtap`); the Fn table is
   summarized there and edited in the Layers tab, with fixed stock entries

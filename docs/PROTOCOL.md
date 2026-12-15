@@ -445,6 +445,41 @@ Clear this context after receiving a response to avoid stale matches.
 | 0x30 | SET_OLEDBOOTLOADER | Enter OLED bootloader mode |
 | 0x31 | SET_OLEDBOOTSTART | Start OLED firmware transfer |
 
+##### Screen / TFT image transfer
+
+`SET_TFTLCDDATA` (0x25, 16-bit color) and `SET_SCREEN_24BITDATA` (0x29, 24-bit)
+send an image as 56-byte pages. Each report is:
+
+```text
+[cmd] [frame] [frameNum] [frameDelay] [pageLo] [pageHi] [chunkLen] [checksum] [payload 56]
+```
+
+`chunkLen` is the real length before zero padding. Before writing, the host
+issues the matching read command with the frame header, total data length and
+rectangle, and waits for response byte 1 to be `1`: `GETTFTLCDDATA` (0xA5) or
+`GET_SCREEN_24BITDATA` (0xA9). Its request data (the transport inserts the
+checksum) is:
+
+```text
+[frame] [frameNum] [frameDelay] [len0] [len1] [0]
+[left] [top] [right] [bottom] [leftHi] [topHi] [rightHi] [bottomHi] [len2] [len3]
+```
+
+`right`/`bottom` are exclusive, i.e. width and height. Image bytes follow the
+firmware scan order: column-major (x then y) by default, row-major when the
+device's OLED direction is `row`. 16-bit pixels are RGB565 **big-endian** (high
+byte first); 24-bit pixels are R, G, B.
+
+The vendor app uses the GET image command only as a prepare/clear handshake:
+it checks the acknowledgement and never reads pixels back. `GET_OLED_VERSION`
+(0xAD, u16 LE) is the screen identity read it does use.
+
+Clock and language are write-only in the vendor logic:
+
+- `SET_OLEDCLOCK` (0x28): date/time live **after** the checksum slot,
+  `[0..6 params][chk][yearHi][yearLo][month][day][hour][minute][second]`.
+- `SET_OLEDLANGUAGE` (0x27): `[cmd, enabled]`. There is no GET counterpart.
+
 ### 4.2 GET Commands (Device → Host)
 
 #### Core Configuration
@@ -813,8 +848,14 @@ enum MacroEvent {
 // Keyboard: [keycode, delay_or_action]
 //   - delay_or_action & 0x80 = down, else up
 //   - delay_or_action & 0x7F = delay if < 128
+// Mouse button: same shape, with the keycode taken from mouseKeyTable[button][2]:
+//   0xF0 left, 0xF1 right, 0xF2 middle, 0xF3 back, 0xF4 forward
+//   (0xF5 is the wheel code; the direction is not carried in the macro byte)
 // Mouse move: [0xF9, delay_short, dx, dy]
+//   if delay > 127: [0xF9, 0, dx, dy, delay_lo, delay_hi]
 ```
+
+Source: the vendor `MacroUtils.macroEventToByte` encoder.
 
 ### 5.6 Audio Visualizer (SET_AUDIO_VIZ 0x0D)
 

@@ -65,6 +65,11 @@ flowchart TD
 - Raw 12-bit ADC samples (`GET_RAW_ADC` via `/api/raw-adc`, 80 calls x 8 samples per
   key) sit on a ~2200-count baseline with σ ≈ 1-4 counts. The full travel span is on
   the order of 2000 counts, so electrical noise is roughly 0.002-0.007 mm.
+- The baseline is also **not uniform across keys**: a hardware `raw-scan` of all 60
+  analog keys measured per-key rest means spanning roughly 2078-2239 counts
+  (standard deviation of the means ~51). A fixed raw threshold therefore cannot
+  separate a shallow press on a low-baseline key from rest on a high-baseline
+  key; any raw-depth-aware watchdog needs a per-key rest baseline.
 - Consequence: at 0.1 mm actuation the failure mode is the ~0.06 mm rest offset and
   mechanical movement, not sensor noise. A top deadzone that covers the offset
   removes it; a smaller one cannot help. The firmware's 0.10 mm rest gate also means
@@ -123,14 +128,14 @@ on lift speed. The corrected run needs only normal presses.
    - `0x1F` / `0x9F`: `SET_RTMODE` / `GET_RTMODE` (0 = traditional/standard, 1 = continuous).
    - `0x20` / `0xA0`: `SET_TURBO` / `GET_TURBO` (`0` = off, `1` = blackout via `0xC0`, `2` = static `1/4` RGB with LED DMA copy gated).
    - `0x21` / `0xA1`: `SET_PRIORITY_MASK` / `GET_PRIORITY_MASK` (mode byte + 8-byte LE key list or 64-bit mask, persisted to patch NVS).
-   - `0x22` / `0xA2`: `SET_BENCH` / `GET_BENCH` (ARM Cortex-M4 DWT 144MHz hardware cycle profiler).
+   - `0x22` / `0xA2`: `SET_BENCH` / `GET_BENCH` (ARM Cortex-M4 DWT 216MHz hardware cycle profiler).
    - `0x1E`: `SET_MAGNETISM_MAX_CAL` — passthrough to stock, but resets the calibration latch when the sweep starts.
    - `0xA3`: `GET_CAL_LATCH` - paged latched max-travel table (32 keys/page, 64 bytes at `cmd_buf[2]`), added so a progress meter survives key release; stock `0xFE` semantics stay untouched for the vendor app.
    - `0xA4`: `GET_RAW_ADC` - newest 8 raw ADC ring samples for one key (`[col, row]` -> 8 LE u16). Read-only diagnostic for noise/baseline work, exposed by `monsgeek-web raw-adc <key> --repeat N`.
    - `0x65` / `0xE5` (sub-command `0xFB`): Safe Top Deadzone interception.
 
 3. **`matrix_scan` (`0x08005774`), `press_hid_key` (`0x080078FC`), & Binary Patches (`hooks.py`)**:
-   - `0x08005C94..0x08005CA1` (`handle_adc_filter`): Replaces stock 8-sample boxcar + fixed 2-EMA (`0x08005C94..0x08005E28`, `~5.1 ms` group delay) with an adaptive 4-sample trimmed-mean (drops min and max of the 4 newest samples, averaging the middle 2 to reject isolated 1-sample MUX/EMI spikes) + three-speed EMA (`1/8` IIR for `|delta| <= 4` counts, `1/2` EMA for `4 < |delta| <= 12`, `3/4` EMA for larger edges), cutting fast press/release edge lag while preserving steady-state stability.
+   - `0x08005C94..0x08005CA1` (`handle_adc_filter`): Replaces stock 8-sample boxcar + fixed 2-EMA (`0x08005C94..0x08005E28`, `~5.1 ms` group delay) with an adaptive 4-sample trimmed-mean (drops min and max of the 4 newest samples, averaging the middle 2 to reject isolated 1-sample MUX/EMI spikes) + accumulated-movement velocity and a three-speed EMA (`1/4` rest while `|vel| <= 5`, `1/2` for `6..12`, `3/4` above; velocity decays while still and restarts on direction reversal). Above `60` velocity counts the output is the mean of the newest two raw samples: the 4-sample window's group delay grows with press speed, and the synthetic model measures the 0.80 mm crossing spread across 12–200-sample press ramps dropping from 53 to 27 counts, with threshold chatter and steady-state jitter unchanged.
    - `0x0800DF10` / `0x0800DF22` / `0x0800DF5A` (`0x14 -> 0x0A`): Lowers the depth-evaluation entry/exit gate and `0x1B` depth telemetry threshold from `0.20mm` to `0.10mm` to match `rt_eval`'s `0.10mm` (`0x0A`) floor while keeping `0.00–0.09mm` rest jitter clamped to `0`.
    - `0x0800DFC0` (`0x1E -> 0x08`): Restricts dynamic rest-baseline re-zeroing (`[r4, #0x3E0]`) to true mechanical rest `<= 0.08mm` instead of `0.30mm`, preventing baseline creep while feathering a finger at `0.10–0.30mm`.
    - `0x0800E7A0..0x0800E7A7` (`nop` x4): Honors `--anti-mistouch false` consistently across multi-key holds (`>= 2` keys past `0.30mm`) instead of silently overriding actuation/RT floors.
@@ -159,13 +164,20 @@ on lift speed. The corrected run needs only normal presses.
 | **Calibration Latch (driver)** | `iot_driver_linux/monsgeek-keyboard/src/lib.rs`, `monsgeek-web/src/board.rs` | **DONE** | `get_cal_latch_progress(page)`, `PatchInfo::has_cal_latch()`, `CMD 0xA3`; the web poller uses the latch when present and falls back to stock `0xFE` otherwise. Completion stays a host heuristic (`CAL_DONE_DEPTH_RAW = 300` / 3.00 mm). |
 | **Web UI** | `iot_driver_linux/monsgeek-web/src/ui.html`, `server.rs` | **DONE** | Monochrome redesign, per-key calibration matrix with peak fill, optimistic setting apply + deferred reconcile read (no more 2 s save-then-freeze), auto multi-select with Select All/Deselect All, scoped priority picker, phantom SnapTap validation, and a `[write]` audit log for persistent changes. |
 | **ADC filter synthetic study** | `scripts/adc_filter_sim.py` | **FLASHED** | Models the filter as a pure function of the per-sweep sample stream. Keeping the 4-sample trimmed mean but raising the rest-state EMA from `1/4` to `1/8` cut synthetic threshold crossings from ~113 to ~4 at σ=2 ADC counts and from ~206 to ~29 at σ=3, while depth-at-0.80mm-crossing for slow/mid/fast presses (86/98/111 counts) and single-spike rejection (0 overshoot) were unchanged. `1/16` and a wider rest band add little. Flashed 2026-12-12; a physical single-key chatter test is still pending. |
-| **Per-key top deadzone (firmware)** | `firmwares/2304-v309/patch/handlers.c`, `fw_at32_patched.bin` | **FLASHED** | `0x65/0xFB` stores a per-key table (paged and per-key wire forms) and `0xE5/0xFB` serves it; `handle_adc_filter` clamps depth to zero below it and passes values above unchanged. Flashed 2026-12-13 and verified: key 9 round-trips `0 -> 0.10 -> 0` mm. |
+| **ADC fast-window tier** | `adc_filter_core.h`, `scripts/adc_filter_sim.py`, `scripts/check_adc_model.py` | **BUILT, NOT FLASHED** | The filter math is a shared header compiled by both the firmware and a host harness; the Python model mirrors it and matches the C on 80 configurations (20 random streams × 4 top-deadzones, 200,000 samples). Above 60 counts of accumulated movement the two newest samples are averaged, guarded by matching the last sample pair with the movement direction so a lone spike cannot enter. `--check` asserts the 0.80 mm crossing spread across six press speeds falls from 53 to 27 counts, worst-case threshold chatter over five seeds is unchanged (114) and jitter improves 0.93 → 0.89. Patch builds at `.text` 3788/4352; flashing needs the owner's go-ahead because it wipes app config. |
+| **Per-key top deadzone (firmware)** | `firmwares/2304-v309/patch/handlers.c`, `hooks.py`, `fw_at32_patched.bin` | **FLASHED (pre-hysteresis)** | `0x65/0xFB` stores a per-key table (paged and per-key wire forms) and `0xE5/0xFB` serves it. `handle_key_eval_depth` hooks the `0x0800DF18` call to the per-key dispatcher (`r0=row, r1=col, r2=depth`) and clamps depth with `topdz_clamp_depth` (`topdz_core.h`, enter at `dz`/leave above `dz+2`) before `0x0800E560` stores it at `0x200047B8`; every mode reads that value, so normal keys are covered too. The inert raw-count copy in the ADC filter was removed. Earlier hard-clamp version flashed 2026-12-13 and verified: key 9 round-trips `0 -> 0.10 -> 0` mm. The hysteresis + normal-mode version is host-checked only. |
 | **Per-key top deadzone (driver/web)** | `iot_driver_linux/monsgeek-keyboard/src/lib.rs`, `monsgeek-web/src/{board,server}.rs`, `ui.html` | **DONE** | `set_top_deadzone_key` (guarded like the all-keys setter), `top_deadzone_mm` per key in the snapshot, carried through `/api/key` and profile backup/restore, edited next to bottom deadzone in the key inspector. |
 | **DKS / Mod-Tap / Toggle editors** | `iot_driver_linux/monsgeek-web/src/{board,server}.rs`, `ui.html` | **DONE** | `/api/dks` (travel, four output rows, phase roles, RT) and `/api/modtap` (decision time, optional tap/hold outputs); Advanced Key Features card on the main page. Verified a DKS write/read/restore round-trip on CapsLock. |
 | **Fn layer editor** | `iot_driver_linux/monsgeek-web/src/ui.html` | **DONE** | Stock Fn table shown on the main page; entries with complex vendor actions (media/system) and Fn+Esc are locked and rendered red, matching the official app. Right Fn is a non-analog matrix position with no actuation to calibrate. |
 | **Wooting profile importer** | `iot_driver_linux/monsgeek-web/src/wooting.rs`, `server.rs`, `ui.html` | **DONE** | Fetches `https://wootabase.com/fetch-profile/<code>` server-side and imports per-key actuation/RT (release derived from RT sensitivity), key remap, Mod-Tap and SOCD for 60HE profiles. RGB, DKS and gamepad are reported as not imported. |
 | **Input hardening batch** | `firmwares/2304-v309/patch/handlers.c` | **FLASHED** | Top deadzone gained Schmitt hysteresis (enter at `dz`, leave above `dz+2`) so boundary noise cannot toggle the output. The stuck-key watchdog now reads the raw filter estimate instead of the deadzone-clamped depth, and clears `rt_armed` and the RT state on a forced release. The SnapTap partner latch (`0x14AC`) is cleared when the partner is observed up, so a second suppression cycle can re-engage it instead of leaving it stuck. Flashed 2026-12-13; SRAM 24%. |
+| **Watchdog rest baseline** | `watchdog_core.h`, `scripts/watchdog_sim.py`, `scripts/check_watchdog_model.py` | **BUILT, NOT FLASHED** | The stock depth table zeroes entries below 0.20 mm, so a key held at 0.15 mm looked stuck. The watchdog learns a per-key rest baseline (one column per scan, EMA) from the filtered raw estimate and skips the forced release while `raw > baseline + 20`; an unlearned baseline keeps the old table-only behaviour. Upward changes are now adopted only after `WD_DRIFT_SCANS` (4096) sustained samples above `baseline + 6`, so a light 0.15 mm hover no longer poisons the baseline (it used to absorb the hover in ~500 samples and then force-release a real 0.15 mm hold after 8 scans); downward changes stay immediate. The C harness and Python model agree on 132,800 events across 20 random scenarios (hover, drift, shallow holds, stuck keys). Rest means span 2078–2239 counts on the FUN60, so a fixed threshold would not work. Patch: Flash 3862/4352, SRAM 1963/4096. |
 | **RT band source** | `firmwares/2304-v309/patch/handlers.c` | **FLASHED** | `std_rt_hysteresis` now takes `rt_lift` (`0x200028CC`, confirmed from disassembly next to act/rel/rt_press) as the band; the absolute release point is only a fallback when RT sensitivity is unset. Editing release no longer silently changes RT behaviour. Flashed 2026-12-13. |
+| **RT band/state differential check** | `rt_core.h`, `scripts/check_rt_model.py` | **BUILT, NOT FLASHED** | The band math and bounded-RT transitions are a shared header compiled by both the firmware and host harnesses. C and Python agree on 10,420 band edge cases and 60,600 state-machine samples over 200 random sequences; the test asserts the clamp invariants and that ARMs only happen at/after actuation. Patch: `.text` 4052/4352. |
+| **Priority scheduler differential check** | `prio_core.h`, `scripts/check_prio_model.py` | **BUILT, NOT FLASHED** | C and Python schedulers agree over 14,000 passes for every priority column count 1-14. The model found a real back-to-back duplicate after a priority pass, fixed in the shared header. Measured per-column boost: 6.50x with 1 priority column, 2.20x with 5, 1.48x with 13; priority columns always scan more often than background. Mode-3 list packing, presets and dedupe match the Python model on 2,004 cases. |
+| **Calibration latch differential check** | `cal_latch_core.h`, `scripts/check_cal_model.py` | **BUILT, NOT FLASHED** | The peak-hold sampler is a shared header compiled by firmware and a host harness. C and Python agree on 20 sequences / 10,000 events, the test asserts the latch equals the per-position maximum, and all four 32-entry GET pages are checked. Zeroing the stock progress table at sweep start is kept but still an open question. Patch: `.text` 3418/4352. |
+| **Top-deadzone table differential check** | `topdz_core.h`, `scripts/check_topdz_model.py` | **BUILT, NOT FLASHED** | C and Python agree on 3,000 random per-key/paged SETs and GETs, including pages past the 84-entry table. Patch: `.text` 4194/4352. |
+| **SnapTap differential check** | `snaptap_core.h`, `scripts/check_snaptap_model.py` | **BUILT, NOT FLASHED** | C and Python agree on 20,000 random states; the test asserts the partner/latch invariants (release clears the latch, a synthetic partner press only when held and inactive, partner-up clears its latch). Cold config code moved to `.text2`: Flash 3418/4352, Text2 1854/32768. |
 | **Documentation**  | `docs/RECOVERY.md`, `docs/FUN60_PRO.md`, `docs/RAPID_TRIGGER_DEADZONE.md` | **DONE** | Documented PCB `BOOT1`↔`J1` Pin 1 (`3.3V`) Artery DFU recovery, corrected hook analysis, noise-hardening changes, and open missed-input report. |
 
 ---
@@ -187,7 +199,7 @@ iot_driver rt-flavour continuous
 
 ### Benchmarking Loop Latency
 ```bash
-# Run on-device 144MHz hardware cycle profiling
+# Run on-device 216MHz hardware cycle profiling
 iot_driver bench
 ```
 Verified on hardware (`MONSMOD v1 [standard_rt, turbo]`): `12,401.0 Hz` effective scan rate (`80.64 µs` average sweep period).
@@ -201,16 +213,20 @@ Verified on hardware (`MONSMOD v1 [standard_rt, turbo]`): `12,401.0 Hz` effectiv
     the actuation band (`act − hyst`), then keep RT disarmed until a real
     re-press past actuation. Hysteresis is the configured sensitivity clamped
     to 0.05–0.50 mm.
-  - `1` continuous: stock CRT, unchanged.
-  - `2` relative: tracks the last peak while pressed (release at
-    `peak − sensitivity`) and the last valley after release, with a Schmitt
-    re-arm requiring a return to the previous peak. This avoids the
-    release/re-fire oscillation a plain "re-arm at actuation" produced while a
-    key was held.
+  - `1` continuous and `2` relative both pass through to the stock engine: it
+    already tracks a per-key reference depth with separate press/lift
+    sensitivities. The patch no longer overlays its own relative engine (the
+    earlier one was removed as redundant), so the two values are distinct only
+    as labels/UI state today.
+  - All three values persist across a reboot. The boot path used to mask the
+    stored value with one bit, so `2` came back as `0` (bounded).
 - **Second code region**: large/cold handlers can live at `0x08020000`
   (`.text2`), inside the app region the bootloader erases and before config at
   `0x08028000`. This removed the 4 KB patch-hole ceiling.
 - **ADC filter tier** follows accumulated movement: slow deliberate presses
-  reach the faster EMA tiers instead of being smoothed as noise.
+  reach the faster EMA tiers instead of being smoothed as noise. Above 60
+  counts of accumulated movement the two newest samples are averaged directly
+  (monotonic guard), which removes the trimmed-mean lag on real press/release
+  edges while keeping a lone ADC spike out of the fast path.
 - **NVS writes are deferred** to an idle pass, removing the flash-erase input
   stall when changing Turbo / RT flavour / Priority Scan.

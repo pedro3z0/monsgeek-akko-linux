@@ -156,7 +156,7 @@ Disassembly of `firmwares/2304-v309/fw_at32.bin` established important correctio
   - After 4 latch frames in either `on` or `dim`, skips redundant `1,464B` LED `memset` (`0x08014292` → `handle_led_memset`) and `DMA memcpy` (`0x080142B2` → `handle_led_dma_copy`).
   - Suppresses indicator LED overlay (`0x0801429A` → `handle_indicator_led` skipping `0x08014880`) and **suppresses new Caps Lock key presses (`0x080078FC` → `handle_press_hid_key`, `HID 0x39`)** while allowing releases (`0x08007840`) to pass cleanly.
   - Note on the `~200 µs` max sweep latency in `bench`: disassembly of `matrix_scan` (`0x08005774..0x0800640E`) shows each call scans **1 column per call** (`col 0..13`, looping `row 0..5`) and skips unpopulated matrix slots immediately at `0x08005898`. Thus empty/sparse columns finish in `2.85–7.47 µs`, typical columns average `~80 µs`, and dense 6-key columns (MUX settle + ADC poll + filter + `sdiv` interpolation + RT eval) plus USB OTGHS / timer IRQs / periodic housekeeping hit `~190–213 µs` — not the `~5 µs` LED `memset`/`memcpy`.
-- **Hardware Telemetry Profiler (`0x22` SET / `0xA2` GET):** Uses ARM Cortex-M4 DWT cycle counter (`0xE0001004` @ 144 MHz).
+- **Hardware Telemetry Profiler (`0x22` SET / `0xA2` GET):** Uses ARM Cortex-M4 DWT cycle counter (`0xE0001004` @ 216 MHz, measured: 216.36 MHz from cycles over a host-timed window).
 - **Priority Scan retired:** Sequential MUX progression (`0x080133B4`) requires whole-matrix sweeps to keep even columns from dropping.
 - **Default 8 kHz Polling Rate (`0x0801C276`):** The ROM factory config struct (`0x0801C274`, `0xEC` bytes loaded by `0x08011144` after flash wipes or factory resets) stores `0x01` (`4000 Hz`) at byte offset `+2`. `hooks.py` patches `0x0801C276` to `0x00` (`8000 Hz`) so fresh flashes boot directly at 8 kHz.
 
@@ -167,13 +167,19 @@ Disassembly of `firmwares/2304-v309/fw_at32.bin` established important correctio
 | Profile | 0x84 / 0x04 | frame[1] | 4 profiles |
 | Polling | 0x83 / 0x03 | code at **frame[2]** | SET `[0x00, code]`; frame[1] is reserved and reads 0, so reading there makes every rate look like the 8 kHz code (see 3.1) |
 | Debounce | 0x86 / 0x06 | frame[1], ms | currently 0 |
-| LED on/off | 0x85 / 0x05 | frame[1] | polarity looks inverted (0 = on); WRITE polarity unconfirmed, needs a see-it-with-your-eyes test |
+| LED on/off | 0x85 / 0x05 | frame[1] | inverted: `0` = on, `1` = off. Hardware-verified by writing off/on and reading back (`scripts/hardware_smoke.py`). |
 | LED params | 0x87 / 0x07 (Bit8) | `[mode, speed_raw, brightness, option, r, g, b]` | user speed = `4 - speed_raw`; current mode 1 (constant), rgb ≈ white |
-| KBOPTION | 0x89 / 0x09 | `[os, fn_layer, anti_mistouch, rt_stability, wasd_swap]` | `v309` firmware reads/writes only the first 4 bytes (`wasd_swap` at byte 5 is ignored on this 61-key layout; use `iot_driver fn-arrows on` to bind `Fn+W/A/S/D` → arrows in the Fn layer) |
+| KBOPTION | 0x89 / 0x09 | `[os, fn_layer, anti_mistouch, rt_stability, wasd_swap]` | `v309` firmware reads/writes only the first 4 bytes (`wasd_swap` at byte 5 is ignored on this 61-key layout; use `iot_driver fn-arrows on` to bind `Fn+W/A/S/D` → arrows in the Fn layer). OS mode and Fn layer were verified by write/read/restore |
 
-- Two LED readings are open questions on v309: brightness reads 0 while the
-  board is clearly lit, and the option low nibble reads `0x07` ("dazzle" in the
-  usual decode) while the LEDs are a static white. Take both with salt.
+- The option low nibble is `8` = dazzle (rainbow cycling) and `7` = normal,
+  matching the vendor's `DAZZLE`/`NORMAL` constants (the old note had them
+  backwards). The high nibble is the effect option (wave direction, music
+  style, ...). Both nibbles were verified on hardware by writing and reading
+  them back. One LED reading is still open on v309: brightness reads 0 while the
+  board is clearly lit, so take that one with salt.
+- Auto-OS (`0x17`/`0x97`): `SET` echoes the written value, but `GET` still reads
+  `0` after writing `1` on this unit. Treat the read-back as stubbed/unconfirmed,
+  the same pattern as `0x9D`.
 - `rt_stability` is the only anti-jitter knob for Rapid Trigger: level 0–5,
   25 ms per step. This board runs at 0, i.e. with no stability gating.
 - LED modes named so far: 0 off, 1 constant, 2 breathing, 3 neon, 4 wave,
@@ -193,8 +199,27 @@ Read: `[0xE5, sub, 0x01, page]` → 64 raw bytes per page.
 | width | sub-commands | pages |
 |---|---|---|
 | u8 | 0x07 key mode, 0x09 snap-tap enable, 0x05 mod-tap time | 1 |
+| u8 | 0xFC switch/axis type (global vendor enum, one per 128 matrix positions) | 2 |
 | u16 LE | 0x00 press, 0x01 lift, 0x02 rt_press, 0x03 rt_lift, 0x04 dks_travel, 0x06 bottom deadzone, 0xFB top deadzone | 2 |
 | — | 0x0A dks_modes | 8 (not decoded here) |
+
+`0xFC` is the Axis Type table: the wire value is an index into the vendor's
+global switch enum (`monsgeek_keyboard::magnetism::SWITCH_TYPES`), not into a
+model's `supportedSwitchTypes` list. The official app reads it with two pages
+and writes it with the paged form (`flag=1`, 56 bytes/page, commit on the last
+page), even on boards that need the per-key form for travel tables. FUN60 Pro's
+supported list maps to indices 0-5 (GaoTe, Magnetic Jade, Jade Pro, Jade
+Gaming, Heavenly King, Magneto).
+
+Hardware check (FUN60 Pro, fw v309, `scripts/hardware_smoke.py`): the table
+read all zeros (GaoTe), key #1 was written as `1` (Magnetic Jade), read back as
+`1`, then restored to `0` and read back as `0`. The same script cannot confirm
+the global magnetic response mode: `SET_KEY_MAGNETISM_MODE` (`0x1D`) is
+accepted, but `GET_KEY_MAGNETISM_MODE` (`0x9D`) reports `0` even after writing
+`1`, so the read-back is stubbed on this model. A raw `0x9D` query returns
+`9d 00 00 00 00 00 00 62` followed by zeros: an echo with a zero payload and
+the correct checksum (`0x62`), not a stored value. Whether `SET 0x1D` changes
+internal behaviour is not observable from the host.
 
 - **Top deadzone (0xFB) is junk on stock v309.** It reads like `64485`, `7424` —
   the stock table lookup is out of bounds. The MONSMOD patch intercepts SET and
@@ -356,7 +381,7 @@ gap is visible rather than implied.
 | Read gate after a magnetism commit | **Handled in `monsgeek-keyboard/src/lib.rs`.** Enforces a 2 s gate (`MAGNETISM_READ_GATE`) since the last committed magnetism write before `get_magnetism` reads tables back, plus `400 ms` (`POLLING_RATE_READ_GATE`) after `set_polling_rate` and `250 ms` settle per committed write. | yes |
 | Rate read-back after `SET_REPORT` | Enforced via `POLLING_RATE_READ_GATE` (`400 ms`) in `KeyboardInterface::get_polling_rate` (`monsgeek-keyboard/src/lib.rs`). | yes |
 | Identity plausibility | `get_device_id` / `get_version` retry once after `20 ms` if a stale `0x8F` frame returns `0`. | yes |
-| Top deadzone (0xFB) | **Implemented by the MONSMOD patch.** `handle_vendor_cmd` keeps a per-key table for `0x65/sub=0xFB` (SET, paged and per-key forms) and serves it on `0xE5/sub=0xFB` (GET). The RT and SnapTap hooks apply it in depth units (the ADC path is raw counts, so it cannot). Driver `set_top_deadzone_key` and the web key inspector write it per key; `get_all_triggers` exposes it in the snapshot. Verified on hardware: 0.06 mm writes and reads back, 0 restores. Normal-mode keys without RT rely on the stock rest re-zeroing instead. On unpatched v309 the driver still refuses `0xFB` writes. | yes |
+| Top deadzone (0xFB) | **Implemented by the MONSMOD patch.** `handle_vendor_cmd` keeps a per-key table for `0x65/sub=0xFB` (SET, paged and per-key forms) and serves it on `0xE5/sub=0xFB` (GET). The depth-dispatch hook at `0x0800DF18` clamps depth to zero below it with Schmitt hysteresis (enter at `dz`, leave above `dz+2`) before the mode handler runs, so normal keys, RT and SnapTap all honour it; the ADC filter no longer carries a raw-count copy of this check. Driver `set_top_deadzone_key` and the web key inspector write it per key; `get_all_triggers` exposes it in the snapshot. Verified on hardware (hard-clamp version): 0.06 mm writes and reads back, 0 restores. On unpatched v309 the driver still refuses `0xFB` writes. | yes |
 | Precision from the version word | thresholds 1280 / 768 → ×200 / ×100 / ×10 (`monsgeek-transport/src/protocol.rs`, `Precision`) | yes |
 | `0x80` RT flag kept orthogonal to the base mode, unknown bases preserved | `KeyMode` / `ModeByte` (`monsgeek-keyboard/src/magnetism.rs`) | yes |
 | Polling rate code at frame[2] | `POLLING_RATE_FRAME_OFFSET` (`monsgeek-keyboard/src/lib.rs`) | yes |
@@ -368,7 +393,7 @@ gap is visible rather than implied.
 | Max-cal progress (`0xFE` zeroes entries under 0.20 mm) | Read path is handled: `poll_max_calibration` uses the patch's `0xA3` latch when present (`has_cal_latch()`) and falls back to stock `0xFE` otherwise. Stock `0xFE` is still a live-depth table, so the fallback completion test stays a host heuristic (`CAL_DONE_DEPTH_RAW = 300` = 3.00 mm). Correctness never depends on the meter: the firmware's own accept rule does the real work. | yes (host side) |
 | Priority Scan (`0x21`/`0xA1`, patch-only) | `get_priority_mask` / `set_priority_mask` behind `PatchInfo::has_priority_scan()`; `board::decode_priority_keys` / `encode_priority_key_list` implement mode 1 (WASD mask) and mode 3 (canonical key list padded with `0xFF`, max 5 keys); reads are echo-validated. Every write is logged by the server (`[write] priority-scan ...`). | yes |
 | SnapTap bind table misreads (`0x09`, no command echo) | `board::valid_snaptap_partner` only reports a pair when the binding is **mutual** between two real analog keys; self-references, matrix gaps and one-sided writes are dropped, and the UI skips pairs whose partner is absent from the snapshot. `mag-raw <sub> --pages N --repeat M` dumps raw pages for bisecting this class of problem. | yes |
-| Stock ADC filter & main loop stability | Custom ADC filter: `handle_adc_filter` replaces the stock 8-sample boxcar at `0x08005C94` with a 4-sample trimmed mean (drop min/max) plus a 3-tier adaptive EMA (`1/4` stationary, `1/2` moderate, `3/4` fast edge). The raw 1-sample bypass (`0x08005C10`) stays reverted, and the USB configured check (`0x08014234`) and periodic loop (`0x0801424A`) stay stock to avoid raw-ADC double tapping; `CAP_FAST_SCAN` omitted. | yes |
+| Stock ADC filter & main loop stability | Custom ADC filter: `handle_adc_filter` replaces the stock 8-sample boxcar at `0x08005C94` with a 4-sample trimmed mean (drop min/max) plus a 3-tier adaptive EMA (`1/4` stationary, `1/2` moderate, `3/4` fast edge) and, above 60 counts of accumulated movement, a guarded two-newest-sample fast window (monotonic with the movement direction). The raw 1-sample bypass (`0x08005C10`) stays reverted, and the USB configured check (`0x08014234`) and periodic loop (`0x0801424A`) stay stock to avoid raw-ADC double tapping; `CAP_FAST_SCAN` omitted. | yes |
 | Default bottom deadzone | Stock driver default was 0.3mm. Changed to 0.0mm in `TravelSettings::default()` (`iot_driver_linux/src/profile/types.rs`) and auto-applied by `set-rt standard` (`triggers.rs`). | yes |
 
 ## 9. Rules for not bricking it
@@ -426,15 +451,22 @@ keys, `data/device_matrices.json` has 60 named positions, and the runtime scan
 extent is 84 matrix slots. The matrix is sparse (14 columns × 6 rows) and 60
 positions carry keys; the 61st is not in the matrix (Fn is a layer modifier, not
 a matrix key). Treat 60 as the matrix key count and 84 as the scan extent.
+Row 0 of the 14×6 scan matrix is unpopulated: all 60 named keys are on rows
+1–5, which is why the patch's ring-counter advance skips row 0.
 
 ## 11. RT flavours and patch layout (December 2026)
 
-- `0x1F`/`0x9F` select three RT engines: `0` bounded (3-state, default), `1`
-  continuous (stock CRT), `2` relative (peak/valley with Schmitt re-arm).
-  `get_rt_flavour` now masks two bits; the web UI offers all three.
+- `0x1F`/`0x9F` select three RT flavour values: `0` bounded (3-state,
+  default), `1` continuous and `2` relative. Values `1` and `2` both pass
+  through to the stock engine, which already tracks a per-key reference depth
+  with separate press/lift sensitivities; the patch's own relative engine was
+  removed as redundant. The web UI offers all three, and the stored value
+  (0-2) now survives a reboot (`cfg_nvs_rt_flavour`); it used to be masked to
+  one bit, turning `2` back into `0`.
 - The MONSMOD patch no longer fits in the 4 KB hole alone: `.text2` lives at
   `0x08020000`, the erased gap inside the app region before config
   (`0x08028000`). The flashed image therefore extends past `0x08020000`; the
   bootloader erases and accepts that whole region.
-- ADC filtering uses a trimmed mean plus movement-accumulated EMA tiers, and
-  patch NVS saves are deferred until the keyboard is idle.
+- ADC filtering uses a trimmed mean plus movement-accumulated EMA tiers (with
+  a guarded two-sample fast window on sustained movement), and patch NVS saves
+  are deferred until the keyboard is idle.

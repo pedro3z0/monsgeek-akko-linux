@@ -1,8 +1,8 @@
 {
   "version": 1,
-  "generatedAt": "2026-07-23T22:16:36.702Z",
+  "generatedAt": "2026-12-14T05:12:28.167Z",
   "source": "merged",
-  "count": 370,
+  "count": 373,
   "layouts": {
     "CommonHitBox": "HitBox17键",
     "CommonHitBoxAkko": "HitBox17键 akko",
@@ -26,7 +26,7 @@
     "Common61_gk06": "常规61键(gk06 alt fn menu ctrl)",
     "Common61_gk06uk": "常规61键(gk06uk)",
     "Common61_fun60maxc": "常规61键(alt fn win ctrl)",
-    "Common61_H60_UK": "常规61键(gk06 uk)",
+    "Common61_H60_UK": "常规61键(h60uk)",
     "Common61_nbd_mk606_tr": "常规61键(gk06 土耳其语版本)",
     "Common61_sg9040": "常规61键(sg9040 alt menu ctrl fn)",
     "Common61_FUN60B": "常规61键(FUN60B jp)",
@@ -177,7 +177,7 @@
     "Common82_SG9000_v3": "常规82键(SG9000_v2 del 旋钮 home pgup pgdn end)",
     "Common82_M1_V5_TMR": "常规82键(M1 V5 TMR 旋钮 AudioVolumeDown VolumeBrightnessToggle3 AudioVolumeUp)",
     "Common82_SG9000_v2": "常规82键(SG9000 旋钮 home pgup pgdn end) 机械轴",
-    "Common82_MOD007BHE": "常规82键(MOD007BHE) 只与sg9000旋钮不同,音量减,Volume_Brightness,音量加",
+    "Common82_MOD007BHE": "常规82键(MOD007BHE) 只与sg9000旋钮不同,音量减,Volume_Brightness,音量加 us",
     "Common82_PC75S": "常规82键(MOD007BHE) 音量减,Volume_Brightness1,音量加 us 机械轴",
     "Common83_mod007sv3heuk_vb": "常规83键(mod007sv3heuk) 只与mod007sv3heuk旋钮不同,音量减,Volume_Brightness,音量加",
     "Common82_5075B": "常规82键(SG9000 del 旋钮 home pgup pgdn end 中间是音亮互换)",
@@ -373,6 +373,9 @@
     "Common69_HE986UK": "常规69键(HE986UK) (AudioVolumeDown,mute,AudioVolumeUp)",
     "Common83_HK440": "常规83键(HK440)",
     "Common108_5108V5HE": "常规108键(5108V5HE) 计算器 u- u+ mute",
-    "Unknown": "未知/还没加"
+    "Unknown": "未知/还没加",
+    "Common82_M1_V5_ISO": "常规82键(M1 V5 ISO UK 旋钮 AudioVolumeDown VolumeBrightnessToggle3 AudioVolumeUp)",
+    "Common88_akko_fun87_he": "Common88_akko_fun87_he",
+    "Common87_MonsGeek_TMR_C": "Common87_MonsGeek_TMR_C"
   }
 }

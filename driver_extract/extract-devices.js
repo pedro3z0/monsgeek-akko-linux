@@ -121,7 +121,32 @@ if (mergeMode) {
                 if (!existing.reportRate && dev.reportRate) existing.reportRate = dev.reportRate;
                 if (!existing.magnetism && dev.magnetism) existing.magnetism = dev.magnetism;
                 if (!existing.sideLightLayout && dev.sideLightLayout) existing.sideLightLayout = dev.sideLightLayout;
-                if (!existing.travelSetting && dev.travelSetting) existing.travelSetting = dev.travelSetting;
+                // The light effect list is generated from the layout object; a
+                // newer extraction carries capabilities an older one lacked, so
+                // take it when present instead of keeping the stale list.
+                if (dev.lightEffects) existing.lightEffects = dev.lightEffects;
+                if (dev.sideLightEffects) existing.sideLightEffects = dev.sideLightEffects;
+                // Fields a newer source may know and an older one may not. The
+                // first source wins on conflict (its data stays untouched).
+                for (const field of [
+                    'travelSetting',
+                    'sleep24',
+                    'sleepBT',
+                    'knobKeyCodes',
+                    'supportedSwitchTypes',
+                    'specialSwitchDisplayName',
+                    'screen',
+                    'membranceSwitchKeyHidCodeSet',
+                    'lightLayoutName',
+                    'lightEffects',
+                    'lightIsRgb',
+                    'sideLightLayoutName',
+                    'sideLightEffects',
+                ]) {
+                    if (existing[field] === undefined && dev[field] !== undefined) {
+                        existing[field] = dev[field];
+                    }
+                }
             } else {
                 deviceMap.set(key, { ...dev });
             }
@@ -356,8 +381,19 @@ function normalizeDevice(raw, source) {
 
     // Feature flags
     if (raw.magnetism) device.magnetism = true;
-    if (raw.lightLayout) device.hasLightLayout = true;
-    if (raw.sideLightLayout) device.hasSideLight = true;
+    if (raw.lightLayout) {
+        device.hasLightLayout = true;
+        // "$ref:Ee" -> "Ee"; the layout object is resolved after traversal.
+        if (typeof raw.lightLayout === 'string') {
+            device.lightLayoutName = raw.lightLayout.replace(/^\$ref:/, '');
+        }
+    }
+    if (raw.sideLightLayout) {
+        device.hasSideLight = true;
+        if (typeof raw.sideLightLayout === 'string') {
+            device.sideLightLayoutName = raw.sideLightLayout.replace(/^\$ref:/, '');
+        }
+    }
 
     // Other settings
     if (raw.other) {
@@ -365,6 +401,23 @@ function normalizeDevice(raw, source) {
         if (raw.other.noMagneticSwitch) device.noMagneticSwitch = true;
         if (raw.other.travelSetting) {
             device.travelSetting = raw.other.travelSetting;
+        }
+        // Per-model capabilities the vendor app reads from `other`. They are
+        // kept under the vendor's own names so driver code can opt in one at a
+        // time: sleep24/sleepBT (wireless timeout defaults), knobKeyCodes
+        // (encoder mapping), supportedSwitchTypes (axis/switch profiles),
+        // screen (OLED/TFT geometry) and remembranceSwitchKeyHidCodeSet
+        // (membrane/mechanical HID codes).
+        for (const key of [
+            'sleep24',
+            'sleepBT',
+            'knobKeyCodes',
+            'supportedSwitchTypes',
+            'specialSwitchDisplayName',
+            'screen',
+            'membranceSwitchKeyHidCodeSet',
+        ]) {
+            if (raw.other[key] !== undefined) device[key] = raw.other[key];
         }
     }
 
@@ -385,6 +438,34 @@ const keyLayouts = {};
 const keyCodes = {};  // keyCode array name -> array of key names
 const layoutToKeyCode = {};  // KeyLayout name -> keyCode array name
 const reportRateByUsb = new Map();  // "vid:pid" -> max polling rate in Hz
+const lightLayouts = {};  // minified layout variable -> { isRgb, types: [...] }
+// The vendor's LightList maps effect ids to Light* type names. It is a flat
+// object inside `rn(this,"LightList",{...})`, so a regex is enough and avoids
+// coupling the extractor to how the class is minified.
+const lightTypeToMode = new Map();
+// Fallback order from the vendor protocol core's LightList (0-25). The webapp
+// bundle references the names but does not define the list itself.
+const LIGHT_MODE_ORDER = [
+    'LightOff', 'LightAlwaysOn', 'LightBreath', 'LightNeon', 'LightWave',
+    'LightRipple', 'LightRaindrop', 'LightSnake', 'LightPressAction',
+    'LightConverage', 'LightSineWave', 'LightKaleidoscope', 'LightLineWave',
+    'LightUserPicture', 'LightLaser', 'LightCircleWave', 'LightDazzing',
+    'LightRainDown', 'LightMeteor', 'LightPressActionOff', 'LightMusicFollow3',
+    'LightScreenColor', 'LightMusicFollow2', 'LightTrain', 'LightFireWorks',
+    'LightUserColor',
+];
+{
+    const m = code.match(/LightList[",:]+\\?\{([^}]*)\}/);
+    if (m) {
+        for (const e of m[1].matchAll(/(\d+):"(Light\w+)"/g)) {
+            lightTypeToMode.set(e[2], Number(e[1]));
+        }
+    }
+    if (!lightTypeToMode.size) {
+        LIGHT_MODE_ORDER.forEach((type, mode) => lightTypeToMode.set(type, mode));
+    }
+    console.error(`  Light effect ids: ${lightTypeToMode.size}`);
+}
 
 console.error('Extracting device definitions...');
 
@@ -466,6 +547,15 @@ traverse(ast, {
         if (layouts && (name === 'KeyLayout' || looksLikeKeyLayoutEnum(layouts))) {
             Object.assign(keyLayouts, layouts);
             console.error(`  Found KeyLayout (as "${name}"): ${Object.keys(layouts).length} layouts`);
+        }
+
+        // Light layout object: { isRgb, types: [{ type: "LightWave", ... }] }
+        if (t.isObjectExpression(init)) {
+            const value = extractValue(init);
+            if (value && Array.isArray(value.types)
+                && value.types.some(x => x && typeof x.type === 'string' && x.type.startsWith('Light'))) {
+                lightLayouts[name] = value;
+            }
         }
 
         // Look for keyCode arrays: const keyCode_* = [...] or const keyCodeAll = [...]
@@ -563,6 +653,60 @@ for (const dev of devices) {
 
 const uniqueDevices = [...uniqueMap.values()].sort((a, b) => a.id - b.id);
 console.error(`Unique devices: ${uniqueDevices.length}`);
+
+// Resolve a layout alias to its effect list. The alias is a direct object
+// literal in this bundle, so no transitive lookup is needed.
+const resolveLayoutEffects = (name) => {
+    const def = lightLayouts[name];
+    if (!def || !Array.isArray(def.types)) return null;
+    const seen = new Set();
+    const effects = [];
+    for (const entry of def.types) {
+        const type = entry && entry.type;
+        if (!type || !lightTypeToMode.has(type)) continue;
+        const mode = lightTypeToMode.get(type);
+        if (seen.has(mode)) continue;
+        seen.add(mode);
+        effects.push({
+            mode,
+            type,
+            // Capabilities the vendor UI uses to enable/disable its controls.
+            maxValue: entry.maxValue ?? null,
+            maxSpeed: entry.maxSpeed ?? null,
+            options: Array.isArray(entry.options) ? entry.options : [],
+            rgb: !!entry.rgb,
+            dazzle: !!entry.dazzle,
+        });
+    }
+    return { effects, isRgb: !!def.isRgb };
+};
+
+let lightResolved = 0;
+let lightUnresolved = 0;
+let sideResolved = 0;
+for (const dev of uniqueDevices) {
+    if (dev.lightLayoutName) {
+        const r = resolveLayoutEffects(dev.lightLayoutName);
+        if (r && r.effects.length) {
+            dev.lightEffects = r.effects;
+            dev.lightIsRgb = r.isRgb;
+            lightResolved++;
+        } else {
+            lightUnresolved++;
+        }
+    }
+    if (dev.sideLightLayoutName) {
+        const r = resolveLayoutEffects(dev.sideLightLayoutName);
+        if (r && r.effects.length) {
+            dev.sideLightEffects = r.effects;
+            sideResolved++;
+        }
+    }
+}
+console.error(
+    `Light layouts: ${lightResolved} devices resolved, ${lightUnresolved} unresolved, ` +
+    `${sideResolved} side-light lists, ${Object.keys(lightLayouts).length} layout objects`
+);
 
 // Fold the per-USB-product max polling rate onto each device, the way the app does when
 // a device connects. Absent means the model has no polling rate control at all.
