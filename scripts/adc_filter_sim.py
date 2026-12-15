@@ -1,26 +1,31 @@
 #!/usr/bin/env python3
-"""Synthetic comparison of the FUN60 Pro ADC depth filter variants.
+"""Synthetic model of the FUN60 Pro ADC depth filter.
 
 No hardware needed. The matrix scan hands each key one raw ADC sample per
-column sweep, so the filter in `firmwares/2304-v309/patch/handlers.c`
-(`handle_adc_filter`) is a pure function of that sample stream. This script
-feeds it ramps (press speeds) and noisy holds, and reports:
+column sweep, so `handle_adc_filter` in
+`firmwares/2304-v309/patch/handlers.c` is a pure function of that sample
+stream. This script mirrors the shipped C step by step:
 
-  depth@80  - true raw depth when the filtered value first reaches 80 counts
-              (0.80 mm). The actuation point should not depend on press speed,
-              so the spread between a fast slam (n=20) and a slow press
-              (n=200) is the consistency metric.
-  xings     - threshold crossings for a key held one count below actuation
-              with Gaussian noise. Fewer means less chatter.
-  spike     - output jump from one 350-count ADC spike, and the samples it
-              takes to settle back.
+  4-sample trimmed mean (drop min/max, average the middle two)
+  -> accumulated-movement velocity (decay on no movement, reset on reversal)
+  -> 3-tier adaptive EMA (1/4 rest, 1/2 moderate, 3/4 fast), or a guarded
+     two-newest-sample window on sustained movement
+  -> +/-1 output deadband
+
+Metrics:
+  depth@80  true raw depth when the output first reaches 80 counts (0.80 mm).
+            Actuation should not depend on press speed, so spread = fast - slow.
+  xings     threshold crossings for a key held one count below actuation with
+            Gaussian noise (chatter).
+  spike     output jump from one 350-count ADC spike and samples to settle.
+  step      samples to reach 80 after a 0 -> 300 step (latency).
+  jitter    output std after settling on a noisy 150-count hold.
 
 Usage: python scripts/adc_filter_sim.py
 """
 import math
 import random
-
-RND = random.Random(1234)
+import sys
 
 
 def trimmed_mid(hist):
@@ -31,82 +36,218 @@ def trimmed_mid(hist):
     return (sum(s) - min(s) - max(s) + 1) >> 1
 
 
-def mk_filter(rest_shift=2, rest_band=4):
-    """Adaptive EMA on the trimmed mean.
+class AdcFilter:
+    """Faithful model of handle_adc_filter for one key."""
 
-    rest_shift 2 = 1/4 (current firmware), 3 = 1/8, 4 = 1/16.
-    rest_band is the |diff| at or below which the rest tier applies.
-    """
-    def f(hist, prev):
-        mid = trimmed_mid(hist)
-        if prev == 0:
-            return mid
-        diff = abs(mid - prev)
-        if diff <= rest_band:
-            if rest_shift == 2:
-                return (mid + 3 * prev + 2) >> 2
-            if rest_shift == 3:
-                return (mid + 7 * prev + 4) >> 3
-            return (mid + 15 * prev + 8) >> 4
-        if diff <= 12:
-            return (mid + prev + 1) >> 1
-        if diff <= 32:
-            return (3 * mid + prev + 2) >> 2
-        return mid
-    return f
+    def __init__(
+        self,
+        rest_shift=2,
+        fast_threshold=5,
+        mid_threshold=12,
+        clamp=120,
+        decay_shift=2,
+        deadband=1,
+        snap_threshold=None,
+        fast_window_threshold=None,
+        fast_window_len=1,
+        fast_guard=None,
+        fast_guard_delta=8,
+    ):
+        self.rest_shift = rest_shift
+        self.fast_threshold = fast_threshold
+        self.mid_threshold = mid_threshold
+        self.clamp = clamp
+        self.decay_shift = decay_shift
+        self.deadband = deadband
+        self.snap_threshold = snap_threshold
+        self.fast_window_threshold = fast_window_threshold
+        self.fast_window_len = fast_window_len
+        self.fast_guard = fast_guard
+        self.fast_guard_delta = fast_guard_delta
+        # The firmware ring starts zeroed; matching that makes the first
+        # samples comparable with the C harness.
+        self.hist = [0, 0, 0, 0]
+        self.prev = 0
+        self.vel = 0
+        self.last_out = 0
+
+    def _rest_ema(self, mid):
+        p = self.prev
+        if self.rest_shift == 2:
+            return (mid + 3 * p + 2) >> 2
+        if self.rest_shift == 3:
+            return (mid + 7 * p + 4) >> 3
+        return (mid + 15 * p + 8) >> 4
+
+    def step(self, sample):
+        self.hist.append(sample)
+        mid = trimmed_mid(self.hist)
+
+        if self.prev == 0:
+            out = mid
+        else:
+            delta = mid - self.prev
+            if delta == 0:
+                self.vel -= self.vel >> self.decay_shift
+            elif self.vel == 0 or (delta > 0) == (self.vel > 0):
+                self.vel += delta
+            else:
+                self.vel = delta
+            self.vel = max(-self.clamp, min(self.clamp, self.vel))
+            speed = abs(self.vel)
+            use_fast = (self.fast_window_threshold is not None
+                        and speed > self.fast_window_threshold)
+            if use_fast and self.fast_guard == "monotonic" and len(self.hist) >= 2:
+                pair = int(self.hist[-1]) - int(self.hist[-2])
+                direction = 1 if self.vel > 0 else -1
+                use_fast = pair * direction >= 0
+            elif use_fast and self.fast_guard == "delta" and len(self.hist) >= 2:
+                use_fast = (abs(int(self.hist[-1]) - int(self.hist[-2]))
+                            >= self.fast_guard_delta)
+            if use_fast:
+                recent = self.hist[-self.fast_window_len:]
+                # Round like the C: (sum + len/2) / len.
+                out = (sum(recent) + len(recent) // 2) // len(recent)
+            elif self.snap_threshold is not None and speed > self.snap_threshold:
+                out = mid
+            elif speed <= self.fast_threshold:
+                out = self._rest_ema(mid)
+            elif speed <= self.mid_threshold:
+                out = (mid + self.prev + 1) >> 1
+            else:
+                out = (3 * mid + self.prev + 2) >> 2
+
+        # +/-deadband on the reported value (prev keeps the true estimate).
+        report = out
+        if self.deadband:
+            if out + self.deadband < self.last_out or out > self.last_out + self.deadband:
+                self.last_out = out
+            else:
+                report = self.last_out
+        else:
+            self.last_out = out
+
+        self.prev = out
+        return report
 
 
-def run(f, raw):
-    hist, prev, out = [], 0, []
-    for x in raw:
-        hist.append(x)
-        prev = f(hist, prev)
-        out.append(prev)
-    return out
+def run(factory, raw):
+    f = factory()
+    return [f.step(x) for x in raw]
 
 
 def ramp(n, peak=300):
     return [int(round(peak * i / (n - 1))) for i in range(n)]
 
 
-def depth_at_cross(f, n):
+def depth_at_cross(factory, n):
     raw = ramp(n)
-    out = run(f, raw)
+    out = run(factory, raw)
     i = next(i for i, v in enumerate(out) if v >= 80)
     return raw[i]
 
 
-def crossings(f, sigma):
-    raw = [max(0, int(round(RND.gauss(79, sigma)))) for _ in range(6000)]
-    out = run(f, raw)
+def crossings(factory, sigma, seed=1234):
+    rnd = random.Random(seed)
+    raw = [max(0, int(round(rnd.gauss(79, sigma)))) for _ in range(6000)]
+    out = run(factory, raw)
     return sum(1 for i in range(1, len(out)) if out[i - 1] < 80 <= out[i])
 
 
-def spike(f):
+def spike(factory):
     raw = [50] * 20 + [400] + [50] * 80
-    out = run(f, raw)
+    out = run(factory, raw)
     peak = max(out[20:30]) - 50
     rec = next((i for i in range(21, len(out)) if abs(out[i] - 50) <= 1), None)
     return peak, rec - 21 if rec is not None else None
 
 
+def step_latency(factory):
+    raw = [0] * 10 + [300] * 60
+    out = run(factory, raw)
+    return next((i - 10 for i in range(10, len(out)) if out[i] >= 80), None)
+
+
+def jitter(factory, sigma=2, seed=1234):
+    rnd = random.Random(seed)
+    raw = [150] * 20 + [max(0, int(round(rnd.gauss(150, sigma)))) for _ in range(2000)]
+    out = run(factory, raw)[20:]
+    mean = sum(out) / len(out)
+    return math.sqrt(sum((v - mean) ** 2 for v in out) / len(out))
+
+
 def main():
     variants = {
-        "1/4 rest (current)": mk_filter(2),
-        "1/8 rest": mk_filter(3),
-        "1/16 rest": mk_filter(4),
-        "1/8 rest, band 6": mk_filter(3, 6),
+        "current (1/4)": lambda: AdcFilter(),
+        "1/8 rest": lambda: AdcFilter(rest_shift=3),
+        "1/16 rest": lambda: AdcFilter(rest_shift=4),
+        "fast@3": lambda: AdcFilter(fast_threshold=3),
+        "fast@8": lambda: AdcFilter(fast_threshold=8),
+        "clamp 60": lambda: AdcFilter(clamp=60),
+        "clamp 240": lambda: AdcFilter(clamp=240),
+        "decay 1/8": lambda: AdcFilter(decay_shift=3),
+        "no deadband": lambda: AdcFilter(deadband=0),
+        "deadband 2": lambda: AdcFilter(deadband=2),
+        "snap@30": lambda: AdcFilter(snap_threshold=30),
+        "snap@60": lambda: AdcFilter(snap_threshold=60),
+        "snap@30 db2": lambda: AdcFilter(snap_threshold=30, deadband=2),
+        "fastwin1@30": lambda: AdcFilter(fast_window_threshold=30, fast_window_len=1),
+        "fastwin2@30": lambda: AdcFilter(fast_window_threshold=30, fast_window_len=2),
+        "fastwin2@60": lambda: AdcFilter(fast_window_threshold=60, fast_window_len=2),
+        "fastwin2 mono": lambda: AdcFilter(
+            fast_window_threshold=60, fast_window_len=2, fast_guard="monotonic"),
+        "fastwin2 d8": lambda: AdcFilter(
+            fast_window_threshold=60, fast_window_len=2, fast_guard="delta",
+            fast_guard_delta=8),
+        "fastwin2 d20": lambda: AdcFilter(
+            fast_window_threshold=60, fast_window_len=2, fast_guard="delta",
+            fast_guard_delta=20),
     }
     print("depth@80 is the true raw depth at the 0.80 mm crossing "
           "(lower is earlier); spread = fast - slow.\n")
-    print(f"{'variant':20} {'slow':>5} {'mid':>5} {'fast':>5} {'spread':>6} "
-          f"{'xings s1':>8} {'s2':>4} {'s3':>4} {'spike':>5} {'recov':>5}")
-    for name, f in variants.items():
-        slow, mid, fast = depth_at_cross(f, 200), depth_at_cross(f, 50), depth_at_cross(f, 20)
-        x1, x2, x3 = crossings(f, 1), crossings(f, 2), crossings(f, 3)
-        sp, rec = spike(f)
-        print(f"{name:20} {slow:>5} {mid:>5} {fast:>5} {fast - slow:>6} "
-              f"{x1:>8} {x2:>4} {x3:>4} {sp:>5} {rec!s:>5}")
+    print(f"{'variant':16} {'slow':>5} {'mid':>5} {'fast':>5} {'spread':>6} "
+          f"{'xing1':>6} {'xing2':>6} {'xing3':>6} {'spike':>6} {'rec':>4} "
+          f"{'step':>5} {'jit':>5}")
+    for name, factory in variants.items():
+        slow = depth_at_cross(factory, 200)
+        mid = depth_at_cross(factory, 50)
+        fast = depth_at_cross(factory, 20)
+        x1, x2, x3 = crossings(factory, 1), crossings(factory, 2), crossings(factory, 3)
+        sp, rec = spike(factory)
+        step = step_latency(factory)
+        jit = jitter(factory)
+        print(f"{name:16} {slow:>5} {mid:>5} {fast:>5} {fast - slow:>6} "
+              f"{x1:>6} {x2:>6} {x3:>6} {sp:>6} {rec!s:>4} {step!s:>5} {jit:>5.2f}")
+
+    if "--check" in sys.argv:
+        base = lambda: AdcFilter(fast_window_threshold=None)
+        tuned = lambda: AdcFilter(
+            fast_window_threshold=60, fast_window_len=2, fast_guard="monotonic")
+        speeds = [12, 20, 30, 50, 100, 200]
+        seeds = [1, 2, 3, 4, 5]
+
+        def spread(factory):
+            depths = [depth_at_cross(factory, n) for n in speeds]
+            return max(depths) - min(depths), depths
+
+        base_spread, base_depths = spread(base)
+        tuned_spread, tuned_depths = spread(tuned)
+        base_chatter = max(crossings(base, 2, s) for s in seeds)
+        tuned_chatter = max(crossings(tuned, 2, s) for s in seeds)
+        base_jitter = max(jitter(base, 2, s) for s in seeds)
+        tuned_jitter = max(jitter(tuned, 2, s) for s in seeds)
+
+        assert tuned_spread <= 30, tuned_spread
+        assert tuned_spread <= base_spread - 20, (tuned_spread, base_spread)
+        assert tuned_chatter <= base_chatter + 25, (tuned_chatter, base_chatter)
+        assert tuned_jitter < 1.5, tuned_jitter
+        print(
+            f"\nadc filter check: OK\n"
+            f"  speeds {speeds}: depths {base_depths} -> {tuned_depths}\n"
+            f"  spread {base_spread} -> {tuned_spread} counts\n"
+            f"  worst chatter over seeds {seeds}: {base_chatter} -> {tuned_chatter}\n"
+            f"  worst jitter: {base_jitter:.2f} -> {tuned_jitter:.2f}"
+        )
 
 
 if __name__ == "__main__":
