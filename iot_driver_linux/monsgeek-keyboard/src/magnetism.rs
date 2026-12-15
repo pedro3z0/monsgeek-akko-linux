@@ -119,9 +119,11 @@ impl TriggerSettings {
     /// Decode a raw byte buffer of LE u16 pairs into a Vec<u16>
     pub fn decode_u16_values(bytes: &[u8], key_count: usize) -> Vec<u16> {
         bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .take(key_count)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .map(|pair| u16::from_le_bytes(*pair))
             .collect()
     }
 
@@ -266,6 +268,52 @@ impl KeyMode {
 impl std::fmt::Display for KeyMode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.label())
+    }
+}
+
+/// Global magnetic response preset (`SET_KEY_MAGNETISM_MODE 0x1D` /
+/// `GET_KEY_MAGNETISM_MODE 0x9D`).
+///
+/// This is a board-wide curve/profile choice, not a per-key mode: the vendor
+/// UI calls it Comfort, Sensitive, Gaming or Custom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MagnetismMode {
+    #[default]
+    Comfort,
+    Sensitive,
+    Gaming,
+    Custom,
+}
+
+impl MagnetismMode {
+    pub const ALL: [Self; 4] = [Self::Comfort, Self::Sensitive, Self::Gaming, Self::Custom];
+
+    pub fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Comfort),
+            1 => Some(Self::Sensitive),
+            2 => Some(Self::Gaming),
+            3 => Some(Self::Custom),
+            _ => None,
+        }
+    }
+
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::Comfort => 0,
+            Self::Sensitive => 1,
+            Self::Gaming => 2,
+            Self::Custom => 3,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Comfort => "Comfort",
+            Self::Sensitive => "Sensitive",
+            Self::Gaming => "Gaming",
+            Self::Custom => "Custom",
+        }
     }
 }
 
@@ -537,6 +585,137 @@ impl DksConfig {
     }
 }
 
+/// Global switch ("axis") type table used by magnetism sub-command `0xFC`.
+///
+/// The wire value is an index into this table, **not** into a device's
+/// `supportedSwitchTypes` array. A model lists only the types it accepts, and
+/// each keeps its global index: ZAP68 lists 高特 (0), 磁玉定制 (9), 磁玉pro (2),
+/// 磁玉gaming (3), 天王 (4), 天王SE (11), 万磁王 (5), 万磁王pro (10). Indices with
+/// no entry are unused. Extracted from the vendor bundle's `axisType` enum.
+pub const SWITCH_TYPES: &[(u8, &str)] = &[
+    (0, "高特"),
+    (1, "磁玉"),
+    (2, "磁玉pro"),
+    (3, "磁玉gaming"),
+    (4, "天王"),
+    (5, "万磁王"),
+    (6, "科泰"),
+    (7, "机械轴"),
+    (8, "磁白轴"),
+    (9, "磁玉定制"),
+    (10, "万磁王pro"),
+    (11, "天王SE"),
+    (12, "万磁王RGB"),
+    (13, "万磁王POM"),
+    (14, "磁神轴"),
+    (15, "凯华轴"),
+    (16, "TTC万磁王"),
+    (17, "幻晶白"),
+    (18, "磁橙"),
+    (19, "新秀"),
+    (20, "兵王"),
+    (21, "水瓶座"),
+    (22, "磁粉"),
+    (23, "冰薄荷"),
+    (24, "星引力"),
+    (25, "炫光"),
+    (26, "桃晶"),
+    (27, "青玉"),
+    (28, "磁极"),
+    (29, "Cherry魔晶磁轴"),
+    (30, "紫晶"),
+    (31, "闪电"),
+    (32, "幻晶蓝"),
+    (33, "冰玉"),
+    (34, "禾金"),
+    (35, "矮磁玉"),
+    (36, "磁稻"),
+    (37, "海木北极轴"),
+    (38, "青花"),
+    (39, "高特蓝冰轴"),
+    (40, "白玉磁轴"),
+    (41, "高特风暴轴"),
+    (42, "高特暮蝶轴"),
+    (43, "灭霸轴"),
+    (44, "精灵王轴"),
+    (45, "凯华D30D32"),
+    (46, "赤霄轴"),
+    (47, "玄武轴"),
+    (48, "造迪轴"),
+    (50, "极磁轴PRO"),
+    (51, "龙华轴"),
+    (52, "FL轴"),
+    (53, "如意轴"),
+    (54, "凯华粉轴"),
+    (55, "天青轴"),
+    (56, "天马磁轴"),
+    (57, "凤凰静音磁轴"),
+    (58, "极磁轴RGB"),
+    (59, "欧米伽磁轴"),
+    (60, "KB009E轴"),
+    (61, "芭比轴"),
+    (62, "天霸轴"),
+    (63, "星耀"),
+    (64, "磁玉Max"),
+    (65, "星磁轴"),
+    (66, "玄爪轴"),
+    (67, "风吟轴"),
+    (68, "紫焰磁轴"),
+    (69, "玄磁轴"),
+    (70, "璃玉轴"),
+    (71, "矮磁轴"),
+    (72, "冠泰轴"),
+    (73, "海蓝轴"),
+    (77, "冰玉磁轴"),
+    (78, "璞玉轴"),
+    (79, "冰玉Pro"),
+    (80, "冰淇淋轴"),
+    (81, "磁紫轴"),
+    (84, "神启轴"),
+    (86, "泰山轴"),
+    (88, "EPOMAKER线性磁轴"),
+    (89, "电磁轴"),
+    (90, "WOMIER轴"),
+    (91, "糯米糍磁轴"),
+    (92, "白星"),
+    (93, "云玉磁轴"),
+    (94, "水母磁轴"),
+    (95, "星芒磁轴"),
+    (96, "紫云轴"),
+    (97, "粉泰山轴"),
+    (98, "极光绿"),
+    (99, "磁夜轴"),
+    (100, "高特触底磁轴"),
+    (101, "高特静音磁轴"),
+    (102, "极光轴"),
+    (105, "冰静V2磁轴"),
+    (106, "静谧轴"),
+    (107, "云青轴"),
+    (108, "卡簧轴"),
+    (109, "高特冰玉"),
+    (111, "水晶轴"),
+    (113, "紫刃磁轴"),
+    (118, "白泽轴"),
+    (124, "棱镜轴"),
+    (131, "双星轴"),
+];
+
+/// Name of a global switch type index, if the vendor table defines it.
+pub fn switch_type_name(index: u8) -> Option<&'static str> {
+    SWITCH_TYPES
+        .iter()
+        .find(|(i, _)| *i == index)
+        .map(|(_, name)| *name)
+}
+
+/// Global switch type index for a vendor name (exact match).
+pub fn switch_type_index(name: &str) -> Option<u8> {
+    SWITCH_TYPES
+        .iter()
+        .find(|(_, n)| *n == name)
+        .map(|(i, _)| *i)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -553,6 +732,15 @@ mod tests {
                 assert_eq!(base.to_u8() & ModeByte::RT_FLAG, 0);
             }
         }
+    }
+
+    #[test]
+    fn magnetism_mode_roundtrips_vendor_values() {
+        for mode in MagnetismMode::ALL {
+            assert_eq!(MagnetismMode::from_u8(mode.to_u8()), Some(mode));
+        }
+        assert_eq!(MagnetismMode::from_u8(1), Some(MagnetismMode::Sensitive));
+        assert_eq!(MagnetismMode::from_u8(9), None);
     }
 
     #[test]
@@ -577,6 +765,24 @@ mod tests {
         assert_eq!(mb.base, KeyMode::Unknown(6));
         assert!(mb.rapid_trigger);
         assert_eq!(mb.to_u8(), 0x86);
+    }
+
+    #[test]
+    fn switch_type_table_uses_global_indices_not_device_order() {
+        // FUN60 Pro's supported list is the first six global entries.
+        for (i, name) in ["高特", "磁玉", "磁玉pro", "磁玉gaming", "天王", "万磁王"]
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(switch_type_index(name), Some(i as u8));
+            assert_eq!(switch_type_name(i as u8), Some(*name));
+        }
+        // ZAP68 lists 磁玉定制 second, but its global index is 9, not 1.
+        assert_eq!(switch_type_index("磁玉定制"), Some(9));
+        assert_eq!(switch_type_name(9), Some("磁玉定制"));
+        // Holes in the enum stay unknown.
+        assert_eq!(switch_type_name(49), None);
+        assert_eq!(switch_type_index("not-a-switch"), None);
     }
 
     #[test]

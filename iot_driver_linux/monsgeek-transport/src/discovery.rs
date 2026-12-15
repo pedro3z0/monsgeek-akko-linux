@@ -22,6 +22,18 @@ use crate::printer::{Printer, PrinterConfig};
 use crate::protocol::device;
 use crate::types::{DiscoveredDevice, DiscoveryEvent, TransportDeviceInfo, TransportType};
 
+/// Preference order when several interfaces for a keyboard respond.
+///
+/// Wired is fastest (direct USB), then the 2.4 GHz dongle relay, then BLE.
+pub fn transport_rank(transport: TransportType) -> u8 {
+    match transport {
+        TransportType::HidWired => 0,
+        TransportType::HidDongle => 1,
+        TransportType::Bluetooth => 2,
+        _ => 3,
+    }
+}
+
 /// Device discovery abstraction
 pub trait DeviceDiscovery: Send + Sync {
     /// List currently available devices
@@ -94,6 +106,26 @@ impl HidDiscovery {
             && device_info.usage() == device::USAGE_INPUT
     }
 
+    /// Extract the deepest USB port segment from a sysfs path string.
+    ///
+    /// e.g. `/sys/devices/.../usb1/1-2/1-2.3/1-2.3:1.2/0003:3151:5030.065C/...`
+    /// returns `"1-2.3"` (the device's own port), not the hub port `"1-2"`.
+    /// Interface segments (`1-2.3:1.2`) are skipped because they carry a `:`.
+    fn usb_port_segment(sysfs_path: &str) -> Option<String> {
+        let mut port = None;
+        for component in sysfs_path.split('/') {
+            // USB port segments look like "1-2" or "1-2.3"; the interface
+            // below the device appends ":<config>.<interface>" and is skipped.
+            if component.contains('-')
+                && !component.contains(':')
+                && component.chars().next().is_some_and(|c| c.is_ascii_digit())
+            {
+                port = Some(component.to_string());
+            }
+        }
+        port
+    }
+
     /// Extract USB bus location from a hidraw sysfs path.
     /// e.g., `/sys/devices/.../usb9/9-2/9-2:1.2/0003:3151:5030.065C/hidraw/hidraw10`
     /// returns `"9-2"` — the USB port, shared by all interfaces of the same device.
@@ -101,19 +133,7 @@ impl HidDiscovery {
         // Read the sysfs path for this hidraw device
         let devname = std::path::Path::new(hidraw_path).file_name()?.to_str()?;
         let sysfs = std::fs::read_link(format!("/sys/class/hidraw/{}", devname)).ok()?;
-        let sysfs_str = sysfs.to_string_lossy();
-        // Find the USB port segment (e.g., "9-2" in ".../usb9/9-2/9-2:1.2/...")
-        for component in sysfs_str.split('/') {
-            // USB port segments match pattern like "1-2", "3-4.1", "9-2"
-            if component.contains('-')
-                && !component.contains(':')
-                && !component.contains('.')
-                && component.chars().next().is_some_and(|c| c.is_ascii_digit())
-            {
-                return Some(component.to_string());
-            }
-        }
-        None
+        Self::usb_port_segment(&sysfs.to_string_lossy())
     }
 
     /// Check if two hidraw devices are on the same USB physical device.
@@ -423,7 +443,7 @@ impl HidDiscovery {
     /// is actually connected to the keyboard.
     ///
     /// Returns a list of all discovered devices with their probe results,
-    /// sorted by preference (Bluetooth > Dongle > Wired) with responsive
+    /// sorted by preference (Wired > Dongle > Bluetooth) with responsive
     /// devices first.
     pub fn probe_devices(&self) -> Result<Vec<ProbedDevice>, TransportError> {
         use crate::ChecksumType;
@@ -484,22 +504,16 @@ impl HidDiscovery {
             });
         }
 
-        // Sort: responsive first, then by transport preference (BT > Dongle > Wired)
+        // Sort: responsive first, then by transport preference (Wired > Dongle > BT)
         probed.sort_by(|a, b| {
             // Responsive devices first
             match (a.responsive, b.responsive) {
                 (true, false) => std::cmp::Ordering::Less,
                 (false, true) => std::cmp::Ordering::Greater,
                 _ => {
-                    // Same responsiveness, sort by transport type preference
-                    let priority = |t: &TransportType| match t {
-                        TransportType::Bluetooth => 0,
-                        TransportType::HidDongle => 1,
-                        TransportType::HidWired => 2,
-                        _ => 3,
-                    };
-                    priority(&a.device.info.transport_type)
-                        .cmp(&priority(&b.device.info.transport_type))
+                    // Same responsiveness: wired is fastest, then dongle, then BLE.
+                    transport_rank(a.device.info.transport_type)
+                        .cmp(&transport_rank(b.device.info.transport_type))
                 }
             }
         });
@@ -517,7 +531,7 @@ impl HidDiscovery {
     ///
     /// Probes all devices and returns a transport for the best one:
     /// - If only one device responds, use that one
-    /// - If multiple respond, prefer Bluetooth > Dongle > Wired
+    /// - If multiple respond, prefer Wired > Dongle > Bluetooth
     /// - If none respond but devices exist, try to open the preferred transport type anyway
     pub fn open_preferred(&self) -> Result<Arc<dyn Transport>, TransportError> {
         let probed = self.probe_devices()?;
@@ -630,4 +644,60 @@ pub fn format_device_list(labels: &[crate::types::DeviceLabel]) -> String {
         out.push_str(&format!("{label}\n"));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wired_is_preferred_over_dongle_and_bluetooth() {
+        let mut kinds = [
+            TransportType::Bluetooth,
+            TransportType::HidDongle,
+            TransportType::HidWired,
+        ];
+        kinds.sort_by_key(|t| transport_rank(*t));
+        assert_eq!(
+            kinds,
+            [
+                TransportType::HidWired,
+                TransportType::HidDongle,
+                TransportType::Bluetooth,
+            ]
+        );
+    }
+
+    #[test]
+    fn usb_port_segment_keeps_the_device_port_not_the_hub() {
+        // Directly on a root port.
+        assert_eq!(
+            HidDiscovery::usb_port_segment(
+                "/sys/devices/pci0000:00/0000:00:14.0/usb1/1-2/1-2:1.2/0003:3151:5030.065C"
+            )
+            .as_deref(),
+            Some("1-2")
+        );
+        // Behind a hub: the device is on 1-2.3, not on the hub port 1-2.
+        assert_eq!(
+            HidDiscovery::usb_port_segment(
+                "/sys/devices/pci0000:00/0000:00:14.0/usb1/1-2/1-2.3/1-2.3:1.2/0003:3151:5030.065C"
+            )
+            .as_deref(),
+            Some("1-2.3")
+        );
+        // Two devices on different sub-ports of one hub must not compare equal.
+        let a = HidDiscovery::usb_port_segment(
+            "/sys/devices/.../usb1/1-2/1-2.3/1-2.3:1.2/0003:3151:5030.1",
+        );
+        let b = HidDiscovery::usb_port_segment(
+            "/sys/devices/.../usb1/1-2/1-2.4/1-2.4:1.2/0003:3151:5030.2",
+        );
+        assert_ne!(a, b);
+        // No USB port segment at all.
+        assert_eq!(
+            HidDiscovery::usb_port_segment("/sys/class/hidraw/hidraw0"),
+            None
+        );
+    }
 }

@@ -74,7 +74,13 @@ impl Transport for HidWiredTransport {
 
     fn read_report(&self) -> Result<Vec<u8>, TransportError> {
         let resp = self.read_response()?;
-        Ok(resp[1..].to_vec())
+        // A zero-length feature reply is possible on a stalled/empty queue;
+        // slicing [1..] unconditionally panicked on it.
+        Ok(if resp.len() > 1 {
+            resp[1..].to_vec()
+        } else {
+            Vec::new()
+        })
     }
 
     // send_flush: uses default no-op

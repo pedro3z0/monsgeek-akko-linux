@@ -568,6 +568,23 @@ mod tests {
         assert!(matches!(event, VendorEvent::Sleep));
     }
 
+    /// Arbitrary/truncated reports must never panic, whatever the report id.
+    #[test]
+    fn arbitrary_reports_never_panic() {
+        let mut seed = 0x1234_5678u32;
+        for len in 0..80usize {
+            for _ in 0..20 {
+                let mut data = vec![0u8; len];
+                for b in &mut data {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    *b = (seed >> 24) as u8;
+                }
+                let _ = parse_usb_event(&data);
+                let _ = parse_ble_event(&data);
+            }
+        }
+    }
+
     #[test]
     fn test_parse_power_state_deep_sleep() {
         // USB format: [05, 00, 02, 00, 00] = deep sleep

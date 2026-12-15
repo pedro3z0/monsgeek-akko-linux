@@ -1,12 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use monsgeek_keyboard::{
     BenchmarkTelemetry, DksAction, KeyMode, KeyTriggerSettings, KeyboardError, KeyboardInterface,
     KeyboardOptions, LedMode, ModeByte, PatchInfo, Precision, ProtocolFamily, RgbColor,
-    TravelDepth,
+    TravelDepth, TriggerSettings,
 };
-use monsgeek_transport::protocol::{KeymatrixLayer, Profile};
+use monsgeek_transport::protocol::{KeymatrixLayer, Layer, MacroSlot, Profile, magnetism as mag_cmd};
 use monsgeek_transport::{PollingRate, list_devices_sync, open_device_sync};
 use serde::{Deserialize, Serialize};
 
@@ -56,6 +57,79 @@ struct DevicesJsonFile {
     devices: Vec<DeviceJsonEntry>,
 }
 
+#[derive(Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct DeviceTravelSetting {
+    #[serde(default)]
+    travel: Option<DeviceTravelRange>,
+}
+
+#[derive(Clone, Deserialize, Default)]
+struct DeviceTravelRange {
+    #[serde(default)]
+    max: Option<f32>,
+}
+
+#[derive(Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct DeviceScreen {
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    size: Option<DeviceScreenSize>,
+    #[serde(default)]
+    layer: Option<Vec<String>>,
+    /// The screen has a settable clock.
+    #[serde(default)]
+    date: Option<bool>,
+    #[serde(default)]
+    can_switch_language: Option<bool>,
+    #[serde(default)]
+    can_sync_system_info: Option<bool>,
+}
+
+#[derive(Clone, Deserialize, Default)]
+struct DeviceScreenSize {
+    #[serde(default)]
+    w: u16,
+    #[serde(default)]
+    h: u16,
+}
+
+/// Screen capability resolved from the vendor device database.
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenSnapshot {
+    pub width: u16,
+    pub height: u16,
+    /// Vendor color mode string: "16" (RGB565) or anything else (RGB24).
+    pub mode: String,
+    pub bytes_per_pixel: u8,
+    /// On-screen UI layers the firmware exposes.
+    pub layers: Vec<String>,
+    pub can_set_clock: bool,
+    pub can_switch_language: bool,
+    pub can_sync_system_info: bool,
+}
+
+fn screen_snapshot(s: &DeviceScreen) -> Option<ScreenSnapshot> {
+    let size = s.size.as_ref()?;
+    if size.w == 0 || size.h == 0 {
+        return None;
+    }
+    let color = monsgeek_keyboard::screen::ScreenColorMode::from_vendor_mode(&s.mode);
+    Some(ScreenSnapshot {
+        width: size.w,
+        height: size.h,
+        mode: s.mode.clone(),
+        bytes_per_pixel: color.bytes_per_pixel() as u8,
+        layers: s.layer.clone().unwrap_or_default(),
+        can_set_clock: s.date.unwrap_or(false),
+        can_switch_language: s.can_switch_language.unwrap_or(false),
+        can_sync_system_info: s.can_sync_system_info.unwrap_or(false),
+    })
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DeviceJsonEntry {
@@ -74,6 +148,50 @@ struct DeviceJsonEntry {
     no_magnetic_switch: Option<bool>,
     #[serde(default)]
     report_rate: Option<u16>,
+    /// Vendor travel ranges (`travelSetting.travel.max` is the real travel).
+    #[serde(default)]
+    travel_setting: Option<DeviceTravelSetting>,
+    /// Hot-swappable switches: the vendor app only offers Axis Type when set.
+    #[serde(default)]
+    hot_swap: Option<bool>,
+    /// Switch names this model accepts (global indices come from
+    /// `monsgeek_keyboard::magnetism::SWITCH_TYPES`).
+    #[serde(default)]
+    supported_switch_types: Vec<String>,
+    /// Vendor display-name overrides, e.g. `{"高特":"炫光"}`.
+    #[serde(default)]
+    special_switch_display_name: BTreeMap<String, String>,
+    /// TFT/OLED geometry and color mode, when the model has a screen.
+    #[serde(default)]
+    screen: Option<DeviceScreen>,
+    /// Light effects this model's firmware supports, resolved from the
+    /// vendor `lightLayout` object.
+    #[serde(default)]
+    light_effects: Vec<DeviceLightEffect>,
+    #[serde(default)]
+    has_side_light: Option<bool>,
+    /// Effects the side strip supports (resolved from `sideLightLayout`).
+    #[serde(default)]
+    side_light_effects: Vec<DeviceLightEffect>,
+}
+
+#[derive(Clone, Deserialize, Default)]
+struct DeviceLightEffect {
+    #[serde(default)]
+    mode: u8,
+    #[serde(default, rename = "type")]
+    kind: String,
+    #[serde(default)]
+    max_value: Option<u8>,
+    #[serde(default)]
+    max_speed: Option<u8>,
+    /// Effect-specific option labels (wave direction, music mode, ...).
+    #[serde(default)]
+    options: Vec<Option<String>>,
+    #[serde(default)]
+    rgb: Option<bool>,
+    #[serde(default)]
+    dazzle: Option<bool>,
 }
 
 impl DeviceJsonEntry {
@@ -120,6 +238,162 @@ pub struct BoardContext {
     /// physical travel, but the vendor app reserves the last 0.1 mm because
     /// with no bottom deadzone it cannot be reached reliably (3.3 mm here).
     pub trigger_max_mm: f32,
+    /// Whether this model exposes the `0xFC` switch-type table.
+    pub axis_type_supported: bool,
+    /// Switch types this model accepts, with their global wire indices.
+    pub switch_types: Vec<SwitchTypeOption>,
+    /// Light effects this model supports (vendor mode id + type name).
+    pub light_effects: Vec<LightEffectOption>,
+    /// Whether this model has a separately addressable side-light strip.
+    pub has_side_light: bool,
+    /// Effects the side strip supports (empty when unknown).
+    pub side_light_effects: Vec<LightEffectOption>,
+    /// Whether GET 0x9D returns a real magnetic response mode. False on models
+    /// whose reply is an echo with a zero payload (the FUN60 Pro).
+    pub magnetic_mode_readback: bool,
+    /// Screen geometry/color mode when the model has a TFT or OLED display.
+    pub screen: Option<ScreenSnapshot>,
+    /// Cached bottom/top deadzone tables, invalidated on writes.
+    pub deadzone_cache: Mutex<Option<(Vec<u16>, Vec<u16>)>>,
+    /// Cached switch-type table, invalidated on writes.
+    pub axis_types_cache: Mutex<Option<Vec<u8>>>,
+    /// Cached RT press/lift sensitivity tables, invalidated on writes.
+    pub rt_sensitivity_cache: Mutex<Option<(Vec<u16>, Vec<u16>)>>,
+    /// Cached host-only scalar settings (Turbo, RT flavour, Priority),
+    /// invalidated when any of them is written.
+    pub scalar_cache: Mutex<Option<CachedScalars>>,
+}
+
+#[derive(Clone)]
+pub struct CachedScalars {
+    pub turbo: Option<u8>,
+    pub rt_flavour: Option<u8>,
+    pub priority: Option<(u8, u64)>,
+}
+
+impl BoardContext {
+    pub fn invalidate_deadzones(&self) {
+        *self
+            .deadzone_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub fn invalidate_axis_types(&self) {
+        *self
+            .axis_types_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub fn invalidate_rt_sensitivity(&self) {
+        *self
+            .rt_sensitivity_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub fn invalidate_scalars(&self) {
+        *self
+            .scalar_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// Models where `GET_KEY_MAGNETISM_MODE 0x9D` is a stub (echo + zero payload).
+/// FUN60 Pro (2304) was verified on hardware: the raw reply is
+/// `9d 00 00 00 00 00 00 62` followed by zeros, regardless of the value written.
+pub const MAGNETIC_MODE_READBACK_STUB_IDS: &[u32] = &[2304];
+
+pub fn magnetic_mode_readback_supported(dev_id: u32) -> bool {
+    !MAGNETIC_MODE_READBACK_STUB_IDS.contains(&dev_id)
+}
+
+/// One supported LED effect: the vendor mode id and its display name.
+#[derive(Serialize, Clone)]
+pub struct LightEffectOption {
+    pub mode: u8,
+    pub name: String,
+    pub max_value: Option<u8>,
+    pub max_speed: Option<u8>,
+    pub options: Vec<Option<String>>,
+    pub rgb: Option<bool>,
+    pub dazzle: Option<bool>,
+}
+
+/// Vendor display names for the `Light*` effect types (from the webapp i18n).
+pub const LIGHT_TYPE_LABELS: &[(&str, &str)] = &[
+    ("LightAPMBreatheCycle", "Breathing"),
+    ("LightAlwaysOn", "Constant Light"),
+    ("LightBreath", "Breathing"),
+    ("LightCircleWave", "Loop"),
+    ("LightConverage", "Layers"),
+    ("LightDazzing", "Color Grid"),
+    ("LightFireWorks", "Endless"),
+    ("LightGreedySnake", "Snake Game"),
+    ("LightKaleidoscope", "Color Spring"),
+    ("LightLaser", "Radiant"),
+    ("LightLineWave", "Neon"),
+    ("LightMeteor", "Meteor"),
+    ("LightMusicFollow", "Music Sync"),
+    ("LightMusicFollow2", "Music Sync"),
+    ("LightMusicFollow3", "Music Sync 3"),
+    ("LightNeon", "Spectrum Cycle"),
+    ("LightObliqueWave", "Oblique Wave"),
+    ("LightOff", "Off"),
+    ("LightPressAction", "Shadow"),
+    ("LightPressActionOff", "Silent Snow"),
+    ("LightRainDown", "Snowfall"),
+    ("LightRaindrop", "Star Dots"),
+    ("LightRingWaterFall", "Ring Waterfall"),
+    ("LightRipple", "Water Ripple"),
+    ("LightRoundRipple", "Fireworks"),
+    ("LightScreenColor", "Light Shadow"),
+    ("LightSineWave", "Sine Wave"),
+    ("LightSingleRipple", "Laser"),
+    ("LightSnake", "Flow"),
+    ("LightSpectrumCycle", "Spectrum Cycle"),
+    ("LightStarry", "Starlight"),
+    ("LightTrain", "Train"),
+    ("LightUserColor", "Light Effect Edit"),
+    ("LightUserPicture", "Custom"),
+    ("LightWaterFall", "Waterfall"),
+    ("LightWave", "Flowing Light"),
+    ("LightYC3123UserPicture", "Custom"),
+];
+
+/// Human name for a vendor `Light*` type.
+pub fn light_type_label(kind: &str) -> &str {
+    LIGHT_TYPE_LABELS
+        .iter()
+        .find(|(k, _)| *k == kind)
+        .map(|(_, label)| *label)
+        .unwrap_or_else(|| kind.strip_prefix("Light").unwrap_or(kind))
+}
+
+/// One selectable switch ("axis") type: global wire index + vendor name.
+#[derive(Serialize, Clone)]
+pub struct SwitchTypeOption {
+    pub index: u8,
+    pub name: String,
+}
+
+/// Resolve a model's supported switch names to wire indices, applying the
+/// vendor's per-model display-name overrides (FUN60 PRO shows 高特 as 炫光).
+pub fn switch_type_options(
+    supported: &[String],
+    special: &BTreeMap<String, String>,
+) -> Vec<SwitchTypeOption> {
+    supported
+        .iter()
+        .filter_map(|name| {
+            monsgeek_keyboard::magnetism::switch_type_index(name).map(|index| SwitchTypeOption {
+                index,
+                name: special.get(name).cloned().unwrap_or_else(|| name.clone()),
+            })
+        })
+        .collect()
 }
 
 #[derive(Serialize)]
@@ -156,6 +430,9 @@ pub struct KeySnapshot {
     pub mode: String,
     pub rapid_trigger: bool,
     pub snaptap_partner: Option<u8>,
+    /// Global switch-type index (`0xFC` table), 0 when unavailable.
+    pub switch_type: u8,
+    pub switch_type_name: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -164,6 +441,8 @@ pub struct LedSnapshot {
     pub brightness: u8,
     pub speed: u8,
     pub rainbow: bool,
+    /// Effect-specific option from the option byte's high nibble.
+    pub option: u8,
     pub r: u8,
     pub g: u8,
     pub b: u8,
@@ -178,6 +457,9 @@ pub struct StatusSnapshot {
     pub cols: u8,
     pub version: String,
     pub precision: String,
+    /// Raw travel units per millimetre (10 / 20 / 100 / 200), so the UI can
+    /// render raw counters exactly instead of assuming 0.01 mm units.
+    pub precision_factor: f32,
     pub profile: u8,
     pub polling_hz: u16,
     pub supported_rates: Vec<u16>,
@@ -190,6 +472,18 @@ pub struct StatusSnapshot {
     pub priority_cols: Vec<u8>,
     pub patch: Option<PatchSnapshot>,
     pub options: OptionsSnapshot,
+    /// Switch/axis types this model accepts (empty when not hot-swappable).
+    pub switch_types: Vec<SwitchTypeOption>,
+    /// Light effects this model supports (empty when unknown).
+    pub light_effects: Vec<LightEffectOption>,
+    /// Whether this model has a side-light strip.
+    pub has_side_light: bool,
+    /// Effects the side strip supports (empty when unknown).
+    pub side_light_effects: Vec<LightEffectOption>,
+    /// The side strip's own compact effect enum.
+    pub side_led_modes: Vec<SideLedModeView>,
+    /// Screen capability, if this model has a TFT/OLED display.
+    pub screen: Option<ScreenSnapshot>,
     pub keys: Vec<KeySnapshot>,
     /// Actuation ceiling for this board (3.4 mm on the FUN60 Pro).
     pub max_travel_mm: f32,
@@ -259,6 +553,12 @@ pub struct BenchResult {
     pub jitter_us: f64,
     pub freq_hz: f64,
     pub samples: u32,
+    /// Raw DWT cycle counts, so the timings can be recomputed for another HCLK.
+    pub min_cycles: u32,
+    pub max_cycles: u32,
+    pub avg_cycles: u32,
+    pub last_cycles: u32,
+    pub assumed_clock_hz: f64,
 }
 
 fn find_data_file(filename: &str) -> Option<PathBuf> {
@@ -428,6 +728,11 @@ pub fn decode_keymatrix_names(data: &[u8]) -> Vec<String> {
 /// matrix (4 bytes per slot), so no binding ever lands off the end.
 pub const LAYER_PAGES: usize = 8;
 
+/// Logical positions in one keymatrix or Fn view. Eight pages read 128 slots,
+/// but the vendor table is 126 positions (9 × 56 bytes); the last two slots are
+/// padding and the firmware rejects writes to them.
+pub const LAYER_POSITIONS: usize = 126;
+
 /// One keymatrix slot as shown by the layers editor.
 #[derive(Serialize)]
 pub struct LayerEntry {
@@ -438,6 +743,55 @@ pub struct LayerEntry {
     /// "key", "fn", "empty" (all-zero) or "other" (mode/media binding).
     pub kind: String,
     pub raw: [u8; 4],
+}
+
+/// Curated `SPECIAL_FN` (config type 10) actions for the Fn-table editor.
+///
+/// Sub-ids match `iot_driver::key_action::special_fn` (verified against v407
+/// `keycode_dispatch` case 10). Entries are `(label, sub, b2, b3)`.
+pub const FN_ACTIONS: &[(&str, u8, u8, u8)] = &[
+    ("Fn (hold layer)", 1, 0, 0),
+    ("Game mode (hold)", 2, 0, 0),
+    ("Win lock toggle", 3, 0, 0),
+    ("OS mode cycle", 5, 3, 0),
+    ("OS mode: Windows", 5, 0, 0),
+    ("OS mode: macOS", 5, 1, 0),
+    ("OS mode: iOS", 5, 2, 0),
+    ("Pair device", 8, 0, 0),
+    ("Fn layer toggle", 9, 0, 0),
+    ("WASD/arrows swap", 0x0a, 0, 0),
+    ("NKRO toggle", 0x0b, 0, 0),
+    ("Fn lock", 0x0c, 0, 0),
+    ("Report mode toggle", 0x0d, 0, 0),
+    ("Knob mode toggle", 0x0e, 0, 0),
+];
+
+/// One Fn action as served to the web UI.
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct FnActionView {
+    pub index: u8,
+    pub label: String,
+    pub sub: u8,
+    pub b2: u8,
+    pub b3: u8,
+    pub raw: [u8; 4],
+}
+
+/// All Fn actions with their exact 4-byte config payloads.
+pub fn fn_action_list() -> Vec<FnActionView> {
+    FN_ACTIONS
+        .iter()
+        .enumerate()
+        .map(|(i, &(label, sub, b2, b3))| FnActionView {
+            index: i as u8,
+            label: label.to_string(),
+            sub,
+            b2,
+            b3,
+            raw: [10, sub, b2, b3],
+        })
+        .collect()
 }
 
 fn decode_keymatrix_entry(s: &[u8]) -> (String, u8, &'static str) {
@@ -477,7 +831,7 @@ pub fn read_layer(
     .map_err(|e| e.to_string())?;
 
     let mut out = Vec::with_capacity(data.len() / 4);
-    for (i, chunk) in data.chunks_exact(4).enumerate() {
+    for (i, chunk) in data.as_chunks::<4>().0.iter().enumerate().take(LAYER_POSITIONS) {
         let (name, code, kind) = decode_keymatrix_entry(chunk);
         out.push(LayerEntry {
             index: i as u8,
@@ -488,6 +842,108 @@ pub fn read_layer(
         });
     }
     Ok(out)
+}
+
+/// Copy one keymatrix layer onto another in the same profile, or swap them.
+///
+/// Uses the vendor's paged `SET_KEYMATRIX` form (126 positions, 9 pages), so a
+/// whole layer is nine reports instead of 126 per-key writes. Returns how many
+/// entries were written. The Fn table is a separate store and is not handled
+/// here.
+pub fn copy_layer(
+    ctx: &BoardContext,
+    profile: u8,
+    from: u8,
+    to: u8,
+    swap: bool,
+) -> Result<usize, String> {
+    if from == to {
+        return Ok(0);
+    }
+    let prof = Profile::try_from(profile).map_err(|e| e.to_string())?;
+    let src_layer = KeymatrixLayer::try_from(from).map_err(|e| e.to_string())?;
+    let dst_layer = KeymatrixLayer::try_from(to).map_err(|e| e.to_string())?;
+
+    let src = ctx
+        .kb
+        .get_keymatrix(prof, src_layer, LAYER_PAGES)
+        .map_err(|e| e.to_string())?;
+    let dst = if swap {
+        Some(
+            ctx.kb
+                .get_keymatrix(prof, dst_layer, LAYER_PAGES)
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+
+    let bytes = KeyboardInterface::KEYMATRIX_TABLE_BYTES;
+    ctx.kb
+        .set_keymatrix_paged(prof, dst_layer, &src[..bytes])
+        .map_err(|e| e.to_string())?;
+    let mut written = bytes / 4;
+    if let Some(dst) = dst {
+        ctx.kb
+            .set_keymatrix_paged(prof, src_layer, &dst[..bytes])
+            .map_err(|e| e.to_string())?;
+        written += bytes / 4;
+    }
+    Ok(written)
+}
+
+/// Copy one Fn table (Windows/Mac) onto the other, or swap them, for a profile.
+///
+/// Uses the vendor's paged SET_FN form, so a whole table costs one settle
+/// rather than one per key.
+pub fn copy_fn_view(
+    ctx: &BoardContext,
+    profile: u8,
+    from: u8,
+    to: u8,
+    swap: bool,
+) -> Result<usize, String> {
+    if from == to {
+        return Ok(0);
+    }
+    if from > 1 || to > 1 {
+        return Err("Fn table index must be 0 (Windows) or 1 (Mac)".to_string());
+    }
+    let prof = Profile::try_from(profile).map_err(|e| e.to_string())?;
+    let src = ctx
+        .kb
+        .get_fn_keymatrix(prof, from, LAYER_PAGES)
+        .map_err(|e| e.to_string())?;
+    let dst = if swap {
+        Some(
+            ctx.kb
+                .get_fn_keymatrix(prof, to, LAYER_PAGES)
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let bytes = monsgeek_keyboard::KeyboardInterface::FN_TABLE_BYTES;
+    ctx.kb
+        .set_fn_matrix_paged(to, prof, &src[..bytes])
+        .map_err(|e| e.to_string())?;
+    let mut written = bytes / 4;
+    if let Some(dst) = dst {
+        ctx.kb
+            .set_fn_matrix_paged(from, prof, &dst[..bytes])
+            .map_err(|e| e.to_string())?;
+        written += bytes / 4;
+    }
+    Ok(written)
+}
+
+/// Keep only entries the firmware can address (positions 0-125).
+pub fn valid_layer_entries(entries: &[(u8, [u8; 4])]) -> Vec<(u8, [u8; 4])> {
+    entries
+        .iter()
+        .copied()
+        .filter(|(key, _)| (*key as usize) < LAYER_POSITIONS)
+        .collect()
 }
 
 /// Restore a whole keymatrix/Fn view from a backup (full 4-byte entries).
@@ -506,20 +962,54 @@ pub fn restore_layer_view(
         Some(_) => None,
         None => Some(KeymatrixLayer::try_from(layer).map_err(|e| e.to_string())?),
     };
-    for (key, raw) in entries {
+    // Old backups hold 128 slots; positions 126/127 are padding and the
+    // firmware rejects them.
+    let valid = valid_layer_entries(entries);
+    let last = valid.len().saturating_sub(1);
+    for (i, (key, raw)) in valid.iter().enumerate() {
         match fn_sys {
             Some(sys) => ctx
                 .kb
                 .set_fn_config_for_sys(sys.min(1), prof, *key, *raw)
                 .map_err(|e| format!("key {key}: {e}"))?,
-            None => ctx
-                .kb
-                .set_keymatrix_config(prof, *key, km_layer.expect("set when fn_sys is None"), *raw, true)
-                .map_err(|e| format!("key {key}: {e}"))?,
+            None => {
+                // The commit flag is the firmware's flash-dirty bit: it persists
+                // every RAM write since the last commit. Committing per key made
+                // a 100-key restore pay 100 settle delays; commit once at the end.
+                let commit = i == last;
+                ctx.kb
+                    .set_keymatrix_config(
+                        prof,
+                        *key,
+                        km_layer.expect("set when fn_sys is None"),
+                        *raw,
+                        commit,
+                    )
+                    .map_err(|e| format!("key {key}: {e}"))?
+            }
         }
     }
     std::thread::sleep(std::time::Duration::from_millis(300));
-    read_layer(ctx, profile, layer, fn_sys)
+    // The board can answer the first read after a write with the previous
+    // state, so poll until the restored entries appear (bounded) instead of
+    // reporting one possibly-stale read as success.
+    let mut last_read = Vec::new();
+    for attempt in 0..8 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(90));
+        }
+        let got = read_layer(ctx, profile, layer, fn_sys)?;
+        let matches = valid.iter().all(|(key, raw)| {
+            got.iter()
+                .find(|e| e.index == *key)
+                .is_some_and(|e| e.raw == *raw)
+        });
+        last_read = got;
+        if matches {
+            break;
+        }
+    }
+    Ok(last_read)
 }
 
 /// Assign a standard HID usage to one key on a keymatrix view, then read it
@@ -535,23 +1025,43 @@ pub fn write_layer_key(
     key: u8,
     usage: u8,
 ) -> Result<LayerEntry, String> {
+    write_layer_raw(ctx, profile, layer, fn_sys, key, [0, 0, usage, 0])
+}
+
+/// Write a full 4-byte config to one key of a layer view.
+///
+/// This is the Fn-action path as well: a `SPECIAL_FN` entry is
+/// `[10, sub, b2, b3]`. Reads back until the stored entry matches (bounded),
+/// because the board can answer the first read after a write with the
+/// previous state.
+pub fn write_layer_raw(
+    ctx: &BoardContext,
+    profile: u8,
+    layer: u8,
+    fn_sys: Option<u8>,
+    key: u8,
+    raw: [u8; 4],
+) -> Result<LayerEntry, String> {
+    if key as usize >= LAYER_POSITIONS {
+        return Err(format!(
+            "key {key} out of range (max {})",
+            LAYER_POSITIONS - 1
+        ));
+    }
     let prof = Profile::try_from(profile).map_err(|e| e.to_string())?;
     match fn_sys {
         Some(sys) => ctx
             .kb
-            .set_fn_config_for_sys(sys.min(1), prof, key, [0, 0, usage, 0])
+            .set_fn_config_for_sys(sys.min(1), prof, key, raw)
             .map_err(|e| e.to_string())?,
         None => {
             let l = KeymatrixLayer::try_from(layer).map_err(|e| e.to_string())?;
             ctx.kb
-                .set_keymatrix(prof, key, usage, true, l)
+                .set_keymatrix_config(prof, key, l, raw, true)
                 .map_err(|e| e.to_string())?;
         }
     }
-    // Report what the device actually stored, not what we asked for. The board
-    // can answer the first read after a write with the previous state, so poll
-    // until the new value appears (bounded) instead of trusting one read.
-    let want = [0u8, 0, usage, 0];
+    // Report what the device actually stored, not what we asked for.
     let mut last = None;
     for attempt in 0..8 {
         std::thread::sleep(std::time::Duration::from_millis(if attempt == 0 { 40 } else { 90 }));
@@ -560,12 +1070,18 @@ pub fn write_layer_key(
             .into_iter()
             .find(|e| e.index == key)
             .ok_or_else(|| format!("key {key} missing from read-back"))?;
-        if entry.raw == want {
+        if entry.raw == raw {
             return Ok(entry);
         }
         last = Some(entry);
     }
-    Ok(last.expect("loop always reads at least once"))
+    Err(match last {
+        Some(entry) => format!(
+            "key {key} did not persist: wrote {:?}, device reads {:?}",
+            raw, entry.raw
+        ),
+        None => format!("key {key}: no read-back after write"),
+    })
 }
 
 /// Every HID usage this firmware's keymatrix decoder knows, for editor pickers.
@@ -588,22 +1104,78 @@ struct MatrixRef<'a> {
     non_analog_positions: &'a Option<Vec<u8>>,
 }
 
-pub fn connect_board() -> Result<BoardContext, Box<dyn std::error::Error>> {
-    let devices = list_devices_sync()?;
-    // Deterministic preference instead of "whatever enumerated first": a wired
-    // keyboard is directly reachable, the dongle is a relay, BLE is slowest.
-    let dev = devices
-        .into_iter()
-        .min_by_key(|d| match d.info.transport_type {
-            monsgeek_transport::TransportType::HidWired => 0,
-            monsgeek_transport::TransportType::HidDongle => 1,
-            monsgeek_transport::TransportType::Bluetooth => 2,
-            _ => 3,
+/// Rank a transport for "which interface should we talk to".
+///
+/// Wired is fastest (direct USB), then the 2.4 GHz dongle relay, then BLE.
+pub fn device_rank(transport: monsgeek_transport::TransportType) -> u8 {
+    use monsgeek_transport::TransportType;
+    match transport {
+        TransportType::HidWired => 0,
+        TransportType::HidDongle => 1,
+        TransportType::Bluetooth => 2,
+        _ => 3,
+    }
+}
+
+/// Pick one discovered interface: an explicit path wins, otherwise the fastest
+/// transport. Returns `None` when nothing was discovered.
+pub fn choose_device<'a>(
+    devices: &'a [monsgeek_transport::DiscoveredDevice],
+    target: Option<&str>,
+) -> Option<&'a monsgeek_transport::DiscoveredDevice> {
+    if let Some(path) = target
+        && let Some(found) = devices
+            .iter()
+            .find(|d| d.info.device_path == path)
+    {
+        return Some(found);
+    }
+    devices
+        .iter()
+        .min_by_key(|d| device_rank(d.info.transport_type))
+}
+
+/// One selectable interface for the web device switcher.
+#[derive(Serialize)]
+pub struct DeviceEntry {
+    pub path: String,
+    pub vid: u16,
+    pub pid: u16,
+    pub transport: String,
+    pub product: Option<String>,
+    pub active: bool,
+}
+
+/// Every discovered interface, with the one the server would use marked active.
+pub fn list_boards(target: Option<&str>) -> Result<Vec<DeviceEntry>, String> {
+    let devices = list_devices_sync().map_err(|e| e.to_string())?;
+    let preferred = choose_device(&devices, target)
+        .map(|d| d.info.device_path.clone());
+    Ok(devices
+        .iter()
+        .map(|d| DeviceEntry {
+            path: d.info.device_path.clone(),
+            vid: d.info.vid,
+            pid: d.info.pid,
+            transport: format!("{:?}", d.info.transport_type).to_lowercase(),
+            product: d.info.product_name.clone(),
+            active: preferred.as_deref() == Some(d.info.device_path.as_str()),
         })
-        .ok_or("No MonsGeek/Akko HID device found")?;
+        .collect())
+}
+
+pub fn connect_board() -> Result<BoardContext, Box<dyn std::error::Error>> {
+    connect_board_at(None)
+}
+
+/// Connect to a specific interface path, or the preferred one when `None`.
+pub fn connect_board_at(target: Option<&str>) -> Result<BoardContext, Box<dyn std::error::Error>> {
+    let devices = list_devices_sync()?;
+    // Deterministic preference instead of "whatever enumerated first".
+    let dev = choose_device(&devices, target).ok_or("No MonsGeek/Akko HID device found")?;
     let vid = dev.info.vid;
     let pid = dev.info.pid;
-    let flow = open_device_sync(&dev)?;
+    let flow = open_device_sync(dev)?;
 
     // Probe dev_id & version before full KeyboardInterface setup
     let probe_kb = KeyboardInterface::new(flow.clone(), 84, true, ProtocolFamily::Ry5088);
@@ -616,6 +1188,57 @@ pub fn connect_board() -> Result<BoardContext, Box<dyn std::error::Error>> {
 
     let dev_meta = lookup_device(vid, pid, dev_id);
     let has_magnetism = dev_meta.as_ref().map(|d| d.has_magnetism()).unwrap_or(true);
+    // Axis Type is only offered for hot-swappable models by the vendor app.
+    let axis_type_supported = dev_meta
+        .as_ref()
+        .and_then(|d| d.hot_swap)
+        .unwrap_or(false);
+    let switch_types = dev_meta
+        .as_ref()
+        .map(|d| switch_type_options(&d.supported_switch_types, &d.special_switch_display_name))
+        .unwrap_or_default();
+    let light_effects: Vec<LightEffectOption> = dev_meta
+        .as_ref()
+        .map(|d| {
+            d.light_effects
+                .iter()
+                .map(|e| LightEffectOption {
+                    mode: e.mode,
+                    name: light_type_label(&e.kind).to_string(),
+                    max_value: e.max_value,
+                    max_speed: e.max_speed,
+                    options: e.options.clone(),
+                    rgb: e.rgb,
+                    dazzle: e.dazzle,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let has_side_light = dev_meta
+        .as_ref()
+        .and_then(|d| d.has_side_light)
+        .unwrap_or(false);
+    let side_light_effects: Vec<LightEffectOption> = dev_meta
+        .as_ref()
+        .map(|d| {
+            d.side_light_effects
+                .iter()
+                .map(|e| LightEffectOption {
+                    mode: e.mode,
+                    name: light_type_label(&e.kind).to_string(),
+                    max_value: e.max_value,
+                    max_speed: e.max_speed,
+                    options: e.options.clone(),
+                    rgb: e.rgb,
+                    dazzle: e.dazzle,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let screen = dev_meta
+        .as_ref()
+        .and_then(|d| d.screen.as_ref())
+        .and_then(screen_snapshot);
     let matrix = lookup_matrix(vid, pid, dev_id);
     let meta_name = dev_meta
         .as_ref()
@@ -680,7 +1303,7 @@ pub fn connect_board() -> Result<BoardContext, Box<dyn std::error::Error>> {
                 .as_ref()
                 .and_then(|d| d.key_count)
                 .unwrap_or(84) as usize;
-            let extent = last_probed.max(fallback_count).max(60).min(126) as u8;
+            let extent = last_probed.max(fallback_count).clamp(60, 126) as u8;
             let disp = if !meta_name.is_empty() {
                 meta_name
             } else {
@@ -703,6 +1326,16 @@ pub fn connect_board() -> Result<BoardContext, Box<dyn std::error::Error>> {
 
     let protocol = ProtocolFamily::detect(matrix_name.as_deref(), pid);
     let mut kb = KeyboardInterface::new(flow, scan_extent, has_magnetism, protocol);
+    // The vendor database knows each model's real travel span; use it instead
+    // of the per-device-id fallback when present.
+    if let Some(max) = dev_meta
+        .as_ref()
+        .and_then(|d| d.travel_setting.as_ref())
+        .and_then(|t| t.travel.as_ref())
+        .and_then(|r| r.max)
+    {
+        kb.set_max_travel_mm(max);
+    }
     let rates = dev_meta
         .as_ref()
         .map(|d| d.supported_rates())
@@ -747,6 +1380,17 @@ pub fn connect_board() -> Result<BoardContext, Box<dyn std::error::Error>> {
         dev_id,
         max_travel_mm,
         trigger_max_mm,
+        axis_type_supported,
+        switch_types,
+        light_effects,
+        has_side_light,
+        side_light_effects,
+        magnetic_mode_readback: magnetic_mode_readback_supported(dev_id),
+        screen,
+        deadzone_cache: Mutex::new(None),
+        axis_types_cache: Mutex::new(None),
+        rt_sensitivity_cache: Mutex::new(None),
+        scalar_cache: Mutex::new(None),
         version: version.format_dotted(),
         version_raw: version.raw,
         precision,
@@ -814,7 +1458,7 @@ pub fn parse_mode(s: &str) -> Result<KeyMode, String> {
 }
 
 pub fn read_snapshot(ctx: &BoardContext) -> Result<StatusSnapshot, KeyboardError> {
-    let profile = ctx.kb.get_profile().unwrap_or(Profile::default()).get();
+    let profile = ctx.kb.get_profile().unwrap_or_default().get();
     let polling_hz = ctx
         .kb
         .get_polling_rate()
@@ -822,23 +1466,41 @@ pub fn read_snapshot(ctx: &BoardContext) -> Result<StatusSnapshot, KeyboardError
         .unwrap_or(0);
     let patch: Option<PatchInfo> = ctx.patch.clone();
     let has_std_rt = patch.as_ref().is_some_and(|p| p.capabilities & (1 << 7) != 0);
-    let turbo_mode = if patch.as_ref().is_some_and(|p| p.has_turbo()) {
-        ctx.kb.get_turbo_mode().ok()
-    } else {
-        None
+    // These three are host-written only (Turbo, RT flavour, Priority), so
+    // cache them until one of their writers invalidates the entry.
+    let has_turbo = patch.as_ref().is_some_and(|p| p.has_turbo());
+    let has_priority = patch.as_ref().is_some_and(|p| p.has_priority_scan());
+    let scalars = {
+        let mut cache = ctx
+            .scalar_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.is_none() {
+            *cache = Some(CachedScalars {
+                turbo: if has_turbo {
+                    ctx.kb.get_turbo_mode().ok()
+                } else {
+                    None
+                },
+                rt_flavour: if has_std_rt || ctx.version_raw >= 0x0400 {
+                    ctx.kb.get_rt_flavour().ok()
+                } else {
+                    None
+                },
+                priority: if has_priority {
+                    ctx.kb.get_priority_mask().ok()
+                } else {
+                    None
+                },
+            });
+        }
+        cache.as_ref().expect("filled above").clone()
     };
-    let rt_flavour = if has_std_rt || ctx.version_raw >= 0x0400 {
-        ctx.kb.get_rt_flavour().ok()
-    } else {
-        None
-    };
-    let (priority_mode, priority_mask) = if patch.as_ref().is_some_and(|p| p.has_priority_scan()) {
-        ctx.kb
-            .get_priority_mask()
-            .map(|(m, mask)| (Some(m), Some(mask)))
-            .unwrap_or((None, None))
-    } else {
-        (None, None)
+    let turbo_mode = scalars.turbo;
+    let rt_flavour = scalars.rt_flavour;
+    let (priority_mode, priority_mask) = match scalars.priority {
+        Some((mode, mask)) => (Some(mode), Some(mask)),
+        None => (None, None),
     };
     let priority_keys: Vec<u8> = match (priority_mode, priority_mask) {
         (Some(m), Some(mask)) => decode_priority_keys(m, mask)
@@ -857,12 +1519,108 @@ pub fn read_snapshot(ctx: &BoardContext) -> Result<StatusSnapshot, KeyboardError
         brightness: p.brightness,
         speed: p.speed,
         rainbow: (p.direction & 0x0F) == monsgeek_keyboard::led::DAZZLE_ON,
+        option: p.direction >> 4,
         r: p.color.r,
         g: p.color.g,
         b: p.color.b,
     });
-    let all = ctx.kb.get_all_triggers()?;
-    let st_binds = ctx.kb.get_snaptap_binds().unwrap_or_default();
+    // Patch/version identity is cached in the BoardContext, so don't spend two
+    // HID round trips re-reading it for every status snapshot.
+    let top_supported = ctx.patch.is_some() || ctx.version_raw >= 1024;
+    let mut all = ctx
+        .kb
+        .get_all_triggers_with_options(top_supported, false, false)?;
+    let kc = ctx.kb.matrix_positions() as usize;
+    let pages_u16 = (kc * 2).div_ceil(64);
+
+    // Deadzone tables are host-written and rarely change: read them once and
+    // reuse until a write invalidates the cache. This removes 6 HID pages from
+    // most status reads.
+    let (bottom_dz, top_dz) = {
+        let mut cache = ctx
+            .deadzone_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match cache.as_ref() {
+            Some((b, t)) => (b.clone(), t.clone()),
+            None => {
+                let bottom = ctx
+                    .kb
+                    .get_magnetism(mag_cmd::BOTTOM_DEADZONE, pages_u16)
+                    .unwrap_or_default();
+                let top = if top_supported {
+                    ctx.kb
+                        .get_magnetism(mag_cmd::TOP_DEADZONE, pages_u16)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let pair = (
+                    TriggerSettings::decode_u16_values(&bottom, kc),
+                    TriggerSettings::decode_u16_values(&top, kc),
+                );
+                *cache = Some(pair.clone());
+                pair
+            }
+        }
+    };
+    all.bottom_deadzone = bottom_dz;
+    all.top_deadzone = top_dz;
+
+    // Same for RT press/lift sensitivity: host-written, so cache until a
+    // write invalidates it. Saves 6 more HID pages per status read.
+    let (rt_press, rt_lift) = {
+        let mut cache = ctx
+            .rt_sensitivity_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match cache.as_ref() {
+            Some((p, l)) => (p.clone(), l.clone()),
+            None => {
+                let press = ctx
+                    .kb
+                    .get_magnetism(mag_cmd::RT_PRESS, pages_u16)
+                    .unwrap_or_default();
+                let lift = ctx
+                    .kb
+                    .get_magnetism(mag_cmd::RT_LIFT, pages_u16)
+                    .unwrap_or_default();
+                let pair = (
+                    TriggerSettings::decode_u16_values(&press, kc),
+                    TriggerSettings::decode_u16_values(&lift, kc),
+                );
+                *cache = Some(pair.clone());
+                pair
+            }
+        }
+    };
+    all.rt_press = rt_press;
+    all.rt_lift = rt_lift;
+    // The bind table can only matter when some key is in SnapTap mode; skip
+    // its two pages otherwise.
+    let st_binds = if needs_snaptap_binds(&all.key_modes) {
+        ctx.kb.get_snaptap_binds().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    // The switch-type table covers the full 128-position matrix. A board that
+    // answers but has no table simply reports index 0 for every key.
+    let axis_types = if ctx.axis_type_supported {
+        let mut cache = ctx
+            .axis_types_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match cache.as_ref() {
+            Some(v) => v.clone(),
+            None => {
+                let v = ctx.kb.get_axis_types().unwrap_or_default();
+                *cache = Some(v.clone());
+                v
+            }
+        }
+    } else {
+        Vec::new()
+    };
 
     let prec = ctx.precision;
     let mut keys = Vec::with_capacity(ctx.real_keys.len());
@@ -874,6 +1632,7 @@ pub fn read_snapshot(ctx: &BoardContext) -> Result<StatusSnapshot, KeyboardError
         let rtl_raw = all.rt_lift.get(idx).copied().unwrap_or(0);
         let bdz_raw = all.bottom_deadzone.get(idx).copied().unwrap_or(0);
         let partner = valid_snaptap_partner(&st_binds, idx, &ctx.real_keys);
+        let switch_type = axis_types.get(idx).copied().unwrap_or(0);
 
         keys.push(KeySnapshot {
             index: idx as u8,
@@ -892,6 +1651,9 @@ pub fn read_snapshot(ctx: &BoardContext) -> Result<StatusSnapshot, KeyboardError
             mode: mode_name(mb.base).to_string(),
             rapid_trigger: mb.rapid_trigger,
             snaptap_partner: partner,
+            switch_type,
+            switch_type_name: monsgeek_keyboard::magnetism::switch_type_name(switch_type)
+                .map(str::to_string),
         });
     }
 
@@ -905,6 +1667,7 @@ pub fn read_snapshot(ctx: &BoardContext) -> Result<StatusSnapshot, KeyboardError
         cols,
         version: ctx.version.clone(),
         precision: prec.as_str().to_string(),
+        precision_factor: prec.factor() as f32,
         profile,
         polling_hz,
         supported_rates: ctx.supported_rates.clone(),
@@ -937,6 +1700,12 @@ pub fn read_snapshot(ctx: &BoardContext) -> Result<StatusSnapshot, KeyboardError
             rt_stability: opts.rt_stability,
             wasd_swap: opts.wasd_swap,
         },
+        switch_types: ctx.switch_types.clone(),
+        light_effects: ctx.light_effects.clone(),
+        has_side_light: ctx.has_side_light,
+        side_light_effects: ctx.side_light_effects.clone(),
+        side_led_modes: side_led_modes(&ctx.side_light_effects),
+        screen: ctx.screen.clone(),
         keys,
     })
 }
@@ -1023,7 +1792,7 @@ pub fn sample_depth_burst(
     let mut latest: BTreeMap<u8, DepthSample> = BTreeMap::new();
     let deadline = std::time::Instant::now()
         + std::time::Duration::from_millis(duration_ms.clamp(20, 500));
-    let factor = ctx.precision.factor() as f64;
+    let factor = ctx.precision.factor();
     while std::time::Instant::now() < deadline {
         match ctx.kb.read_key_depth(15, factor) {
             Ok(Some(ev)) => {
@@ -1068,7 +1837,7 @@ pub fn trace_depth_burst(
     ctx.kb.start_magnetism_report()?;
     let start = std::time::Instant::now();
     let deadline = start + std::time::Duration::from_millis(duration_ms.clamp(100, 10_000));
-    let factor = ctx.precision.factor() as f64;
+    let factor = ctx.precision.factor();
     let mut out = Vec::new();
     while std::time::Instant::now() < deadline {
         match ctx.kb.read_key_depth(15, factor) {
@@ -1094,7 +1863,7 @@ pub fn sample_drift(ctx: &BoardContext, duration_ms: u64) -> Result<Vec<KeyDrift
     ctx.kb.start_magnetism_report()?;
     let start = std::time::Instant::now();
     let deadline = start + std::time::Duration::from_millis(duration_ms.clamp(5_000, 1_800_000));
-    let factor = ctx.precision.factor() as f64;
+    let factor = ctx.precision.factor();
     let mut acc: BTreeMap<u8, KeyDrift> = BTreeMap::new();
     let mut next_note = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let mut events = 0u32;
@@ -1130,8 +1899,16 @@ pub fn sample_drift(ctx: &BoardContext, duration_ms: u64) -> Result<Vec<KeyDrift
     Ok(acc.into_values().collect())
 }
 
-pub fn run_bench(ctx: &BoardContext, duration_ms: u64) -> Result<BenchResult, KeyboardError> {
+pub fn run_bench(
+    ctx: &BoardContext,
+    duration_ms: u64,
+    clock_mhz: Option<f64>,
+) -> Result<BenchResult, KeyboardError> {
     let clamped = duration_ms.clamp(200, 5000);
+    let clock_hz = clock_mhz
+        .filter(|m| m.is_finite() && *m > 0.0)
+        .map(|m| m * 1e6)
+        .unwrap_or(BenchmarkTelemetry::ASSUMED_CLOCK_HZ);
     ctx.kb.set_benchmark_mode(true)?;
     std::thread::sleep(std::time::Duration::from_millis(clamped));
     // Always disarm, even when the telemetry read fails: benchmark mode changes
@@ -1141,13 +1918,18 @@ pub fn run_bench(ctx: &BoardContext, duration_ms: u64) -> Result<BenchResult, Ke
     let t: BenchmarkTelemetry = t?;
     Ok(BenchResult {
         duration_ms: clamped,
-        min_us: t.min_us(),
-        max_us: t.max_us(),
-        last_us: t.last_us(),
-        avg_us: t.avg_us(),
-        jitter_us: t.jitter_us(),
-        freq_hz: t.freq_hz(),
+        min_us: t.min_us_at(clock_hz),
+        max_us: t.max_us_at(clock_hz),
+        last_us: t.last_us_at(clock_hz),
+        avg_us: t.avg_us_at(clock_hz),
+        jitter_us: t.jitter_us_at(clock_hz),
+        freq_hz: t.freq_hz_at(clock_hz),
         samples: t.sample_count,
+        min_cycles: t.min_cycles,
+        max_cycles: t.max_cycles,
+        avg_cycles: t.avg_cycles,
+        last_cycles: t.last_cycles,
+        assumed_clock_hz: clock_hz,
     })
 }
 
@@ -1193,12 +1975,12 @@ pub fn apply_key_settings(
         ("bottom deadzone", bottom_dz_mm),
         ("top deadzone", top_dz_mm),
     ] {
-        if let Some(v) = value {
-            if !v.is_finite() || v < 0.0 || v > max_mm {
-                return Err(KeyboardError::InvalidParameter(format!(
-                    "{name} must be 0-{max_mm:.1}mm (got {v})"
-                )));
-            }
+        if let Some(v) = value
+            && (!v.is_finite() || v < 0.0 || v > max_mm)
+        {
+            return Err(KeyboardError::InvalidParameter(format!(
+                "{name} must be 0-{max_mm:.1}mm (got {v})"
+            )));
         }
     }
     for &idx in keys {
@@ -1255,6 +2037,12 @@ pub fn apply_key_settings(
             ctx.kb
                 .set_top_deadzone_key(idx, TravelDepth::from_mm(tdz, prec))?;
         }
+    }
+    if bottom_dz_mm.is_some() || top_dz_mm.is_some() {
+        ctx.invalidate_deadzones();
+    }
+    if rt_press_mm.is_some() || rt_lift_mm.is_some() {
+        ctx.invalidate_rt_sensitivity();
     }
     Ok(())
 }
@@ -1370,6 +2158,409 @@ pub fn apply_modtap(
     Ok(applied)
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MacroEventView {
+    pub keycode: u8,
+    pub is_down: bool,
+    pub delay_ms: u16,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MacroKeyView {
+    pub key: u8,
+    pub name: String,
+    pub assigned: bool,
+    pub slot: u8,
+    pub kind: u8,
+    pub repeat: u16,
+    pub events: Vec<MacroEventView>,
+}
+
+/// Read the macro assigned to one key on the base layer.
+pub fn read_macro(ctx: &BoardContext, key: u8) -> Result<MacroKeyView, String> {
+    if !ctx.real_keys.contains(&(key as usize)) {
+        return Err(format!("#{key} is not an analog key on this board"));
+    }
+    let entry = ctx
+        .kb
+        .get_key_config_at_layer(ctx.kb.active_profile(), KeymatrixLayer::BASE, key)
+        .map_err(|e| e.to_string())?;
+    let name = ctx.kb.matrix_key_name(key as usize).to_string();
+    // config_type 9 = macro assignment, [9, kind, macro_index, 0].
+    if entry[0] != 9 {
+        return Ok(MacroKeyView {
+            key,
+            name,
+            assigned: false,
+            slot: 0,
+            kind: 0,
+            repeat: 0,
+            events: Vec::new(),
+        });
+    }
+    let slot = MacroSlot::try_from(entry[2])?;
+    let raw = ctx.kb.get_macro(slot).map_err(|e| e.to_string())?;
+    let (repeat, events) = monsgeek_keyboard::parse_macro_events(&raw);
+    Ok(MacroKeyView {
+        key,
+        name,
+        assigned: true,
+        slot: slot.get(),
+        kind: entry[1],
+        repeat,
+        events: events
+            .into_iter()
+            .map(|e| MacroEventView {
+                keycode: e.keycode,
+                is_down: e.is_down,
+                delay_ms: e.delay_ms,
+            })
+            .collect(),
+    })
+}
+
+/// Write a text macro to a slot and assign it to one key on the base layer.
+pub fn write_macro(
+    ctx: &BoardContext,
+    key: u8,
+    text: &str,
+    delay_ms: u16,
+    repeat: u16,
+    slot: u8,
+    kind: u8,
+) -> Result<MacroKeyView, String> {
+    if !ctx.real_keys.contains(&(key as usize)) {
+        return Err(format!("#{key} is not an analog key on this board"));
+    }
+    if text.is_empty() {
+        return Err("macro text is empty".to_string());
+    }
+    if kind > 2 {
+        return Err("macro kind must be 0 (repeat), 1 (toggle) or 2 (hold)".to_string());
+    }
+    let slot = MacroSlot::try_from(slot)?;
+    ctx.kb
+        .set_text_macro(slot, text, delay_ms, repeat)
+        .map_err(|e| e.to_string())?;
+    ctx.kb
+        .assign_macro_to_key(Layer::Base, key, slot, kind)
+        .map_err(|e| e.to_string())?;
+    read_macro(ctx, key)
+}
+
+/// Write an explicit event sequence (the frame editor's output) to a slot and
+/// assign it to one key. Each event is `(HID usage, is_down, delay_ms)`; the
+/// delay is applied after the event, matching [`KeyboardInterface::set_macro`].
+pub fn write_macro_events(
+    ctx: &BoardContext,
+    key: u8,
+    events: &[(u8, bool, u16)],
+    repeat: u16,
+    slot: u8,
+    kind: u8,
+) -> Result<MacroKeyView, String> {
+    if !ctx.real_keys.contains(&(key as usize)) {
+        return Err(format!("#{key} is not an analog key on this board"));
+    }
+    if events.is_empty() {
+        return Err("macro has no frames".to_string());
+    }
+    if kind > 2 {
+        return Err("macro kind must be 0 (repeat), 1 (toggle) or 2 (hold)".to_string());
+    }
+    let slot = MacroSlot::try_from(slot)?;
+    ctx.kb
+        .set_macro(slot, events, repeat)
+        .map_err(|e| e.to_string())?;
+    ctx.kb
+        .assign_macro_to_key(Layer::Base, key, slot, kind)
+        .map_err(|e| e.to_string())?;
+    read_macro(ctx, key)
+}
+
+/// Write a multi-frame animation to the device's stored user GIF.
+///
+/// Each frame maps matrix position -> `#rrggbb`; unmentioned positions are
+/// black. This overwrites the stored animation, so the web UI confirms first.
+pub fn write_user_gif_frames(
+    ctx: &BoardContext,
+    frames: &[BTreeMap<u8, String>],
+    frame_delay: u8,
+) -> Result<usize, String> {
+    if frames.is_empty() {
+        return Err("animation has no frames".to_string());
+    }
+    if frames.len() > u8::MAX as usize {
+        return Err(format!("at most {} frames are supported", u8::MAX));
+    }
+    let mut pages = 0;
+    for (i, frame) in frames.iter().enumerate() {
+        let mut colors = vec![(0u8, 0u8, 0u8); monsgeek_keyboard::led::USERGIF_POSITIONS];
+        for (pos, hex) in frame {
+            if let Some(slot) = colors.get_mut(*pos as usize) {
+                *slot = parse_hex_rgb(hex)?;
+            }
+        }
+        pages += ctx
+            .kb
+            .write_user_gif_frame(&colors, i as u8, frames.len() as u8, frame_delay)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(pages)
+}
+
+/// One recorded on-device event, resolved for the macro editor.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordedEventView {
+    pub key: u8,
+    pub name: String,
+    pub usage: u8,
+    pub is_down: bool,
+    pub delay_ms: u16,
+}
+
+/// On-device recording status: `(active, event count)`.
+pub fn record_status(ctx: &BoardContext) -> Result<(bool, u16), String> {
+    let (active, count) = ctx.kb.record_control(4).map_err(|e| e.to_string())?;
+    Ok((active != 0, count))
+}
+
+/// Start (0), stop (1) or clear (2) on-device recording.
+pub fn record_action(ctx: &BoardContext, action: u8) -> Result<(bool, u16), String> {
+    let (active, count) = ctx
+        .kb
+        .record_control(action)
+        .map_err(|e| e.to_string())?;
+    Ok((active != 0, count))
+}
+
+/// Read the recorded event buffer and resolve each matrix key to its base
+/// HID usage.
+pub fn recorded_events(ctx: &BoardContext) -> Result<Vec<RecordedEventView>, String> {
+    let (_, count) = ctx.kb.record_control(4).map_err(|e| e.to_string())?;
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let pages = (count as usize * 4).div_ceil(64);
+    let mut raw = Vec::with_capacity(pages * 64);
+    for page in 0..pages {
+        raw.extend(
+            ctx.kb
+                .record_read_page(page as u8)
+                .map_err(|e| e.to_string())?,
+        );
+    }
+    let base = ctx
+        .kb
+        .get_keymatrix(ctx.kb.active_profile(), KeymatrixLayer::BASE, LAYER_PAGES)
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::with_capacity(count as usize);
+    for i in 0..count as usize {
+        let off = i * 4;
+        if off + 3 >= raw.len() {
+            break;
+        }
+        let key = raw[off];
+        let flags = raw[off + 1];
+        let delay_ms = u16::from_le_bytes([raw[off + 2], raw[off + 3]]);
+        out.push(RecordedEventView {
+            key,
+            name: ctx.kb.matrix_key_name(key as usize).to_string(),
+            usage: base.get(key as usize * 4 + 2).copied().unwrap_or(0),
+            is_down: flags & 1 != 0,
+            delay_ms,
+        });
+    }
+    Ok(out)
+}
+
+/// Lowercase hex for a byte slice.
+pub fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Read the full 128-position switch-type table.
+pub fn read_axis_table(ctx: &BoardContext) -> Result<Vec<u8>, String> {
+    ctx.kb.get_axis_types().map_err(|e| e.to_string())
+}
+
+/// Write a full switch-type table (validated by the keyboard layer).
+pub fn write_axis_table(ctx: &BoardContext, values: &[u8]) -> Result<(), String> {
+    ctx.kb.set_axis_types(values).map_err(|e| e.to_string())?;
+    ctx.invalidate_axis_types();
+    Ok(())
+}
+
+/// Macro slots read back for a backup.
+#[derive(Default)]
+pub struct MacroSlotsDump {
+    pub macros: Vec<(u8, String)>,
+    /// Slots that cannot be read on firmware with the GET_MACRO stride bug.
+    pub unreadable: Vec<u8>,
+}
+
+/// Which GET_MACRO index to use for a stored slot.
+///
+/// The firmware reads macro `N` at `N * 512` while SET/playback use `N * 256`,
+/// so GET `k` returns stored slot `2k`. With the workaround, even stored slots
+/// are read through `k / 2`; odd stored slots have no readable index.
+pub fn macro_read_index(stored_slot: u8, stride_workaround: bool) -> Option<u8> {
+    if !stride_workaround {
+        Some(stored_slot)
+    } else if stored_slot.is_multiple_of(2) {
+        Some(stored_slot / 2)
+    } else {
+        None
+    }
+}
+
+/// Dump every safe macro slot as `(slot, hex)`.
+pub fn read_macro_slots(
+    ctx: &BoardContext,
+    stride_workaround: bool,
+) -> Result<MacroSlotsDump, String> {
+    let mut dump = MacroSlotsDump::default();
+    for slot in 0..MacroSlot::COUNT {
+        match macro_read_index(slot, stride_workaround) {
+            Some(read_slot) => {
+                let index = MacroSlot::try_from(read_slot)?;
+                let raw = ctx.kb.get_macro(index).map_err(|e| e.to_string())?;
+                dump.macros.push((slot, to_hex(&raw)));
+            }
+            None => dump.unreadable.push(slot),
+        }
+    }
+    Ok(dump)
+}
+
+/// Restore macro slots from `(slot, raw bytes)` pairs.
+pub fn write_macro_slots(ctx: &BoardContext, entries: &[(u8, Vec<u8>)]) -> Result<(), String> {
+    for (slot, data) in entries {
+        let index = MacroSlot::try_from(*slot)?;
+        ctx.kb
+            .set_macro_raw(index, data)
+            .map_err(|e| format!("macro slot {slot}: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Write the host system-info fields an OLED screen can display.
+#[allow(clippy::too_many_arguments)]
+pub fn write_screen_sysinfo(
+    ctx: &BoardContext,
+    disk_available_gb: u16,
+    disk_total_gb: u16,
+    mem_used_gb: u16,
+    mem_total_gb: u16,
+    cpu_usage: u8,
+    cpu_temp: u8,
+    net_up_gb: u16,
+    net_down_gb: u16,
+) -> Result<(), String> {
+    let screen = ctx
+        .screen
+        .as_ref()
+        .ok_or_else(|| "this board has no screen".to_string())?;
+    if !screen.can_sync_system_info {
+        return Err("this screen does not support system info".to_string());
+    }
+    let info = monsgeek_keyboard::screen::OledSysInfo {
+        disk_available_gb,
+        disk_total_gb,
+        mem_used_gb,
+        mem_total_gb,
+        cpu_usage,
+        cpu_temp,
+        net_up_gb,
+        net_down_gb,
+    };
+    ctx.kb.set_oled_sysinfo(&info).map_err(|e| e.to_string())
+}
+
+/// Parse an even-length hex string (optional `0x` prefix) into bytes.
+pub fn parse_hex_bytes(hex: &str) -> Result<Vec<u8>, String> {
+    let s = hex.trim();
+    let s = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    if s.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !s.is_ascii() || !s.len().is_multiple_of(2) {
+        return Err("expected an even number of hex digits".to_string());
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| {
+            u8::from_str_radix(&s[i..i + 2], 16)
+                .map_err(|_| format!("invalid hex byte '{}'", &s[i..i + 2]))
+        })
+        .collect()
+}
+
+/// Upload one full-screen frame: handshake with the read command (which sets
+/// the rectangle), then write the image pages.
+pub fn write_screen(
+    ctx: &BoardContext,
+    data: &[u8],
+    frame: u8,
+    frame_num: u8,
+    frame_delay: u8,
+) -> Result<usize, String> {
+    let screen = ctx
+        .screen
+        .as_ref()
+        .ok_or_else(|| "this board has no screen".to_string())?;
+    let mode = monsgeek_keyboard::screen::ScreenColorMode::from_vendor_mode(&screen.mode);
+    let expected = mode.frame_bytes(screen.width, screen.height);
+    if data.len() != expected {
+        return Err(format!(
+            "expected {expected} bytes for a {}x{} {:?} frame, got {}",
+            screen.width,
+            screen.height,
+            mode,
+            data.len()
+        ));
+    }
+    let rect = (0u16, 0u16, screen.width, screen.height);
+    let ready = ctx
+        .kb
+        .prepare_screen_frame(mode, frame, frame_num, frame_delay, data.len(), rect)
+        .map_err(|e| e.to_string())?;
+    if !ready {
+        return Err("screen did not accept the frame header".to_string());
+    }
+    ctx.kb
+        .write_screen_frame(mode, data, frame, frame_num, frame_delay)
+        .map_err(|e| e.to_string())
+}
+
+/// Read-modify-write the wireless sleep timeouts (seconds; 0 = never).
+pub fn apply_sleep(
+    ctx: &BoardContext,
+    idle_bt: Option<u16>,
+    idle_24g: Option<u16>,
+    deep_bt: Option<u16>,
+    deep_24g: Option<u16>,
+) -> Result<monsgeek_keyboard::SleepTimeSettings, String> {
+    let mut s = ctx.kb.get_sleep_time().map_err(|e| e.to_string())?;
+    if let Some(v) = idle_bt {
+        s.idle_bt = v;
+    }
+    if let Some(v) = idle_24g {
+        s.idle_24g = v;
+    }
+    if let Some(v) = deep_bt {
+        s.deep_bt = v;
+    }
+    if let Some(v) = deep_24g {
+        s.deep_24g = v;
+    }
+    ctx.kb.set_sleep_time(&s).map_err(|e| e.to_string())?;
+    Ok(s)
+}
+
 pub fn apply_rate(ctx: &BoardContext, hz: u16) -> Result<(), String> {
     let rate = PollingRate::from_hz(hz).ok_or_else(|| format!("unsupported polling rate: {hz} Hz"))?;
     ctx.kb.set_polling_rate(rate).map_err(|e| e.to_string())
@@ -1380,19 +2571,69 @@ pub fn apply_options(
     anti_mistouch: Option<bool>,
     rt_stability: Option<u8>,
     wasd_swap: Option<bool>,
+    os_mode: Option<u8>,
+    fn_layer: Option<u8>,
 ) -> Result<KeyboardOptions, String> {
     let mut opts = ctx.kb.get_kb_options().map_err(|e| e.to_string())?;
     if let Some(v) = anti_mistouch {
         opts.anti_mistouch = v;
     }
     if let Some(v) = rt_stability {
-        opts.rt_stability = v.min(3);
+        // The firmware accepts levels 0..=5 (see RT_STABILITY_MAX); the old
+        // clamp to 3 silently ignored levels 4 and 5.
+        opts.rt_stability = v.min(monsgeek_keyboard::RT_STABILITY_MAX);
     }
     if let Some(v) = wasd_swap {
         opts.wasd_swap = v;
     }
+    if let Some(v) = os_mode {
+        opts.os_mode = v.min(3);
+    }
+    if let Some(v) = fn_layer {
+        opts.fn_layer = v.min(1);
+    }
     ctx.kb.set_kb_options(&opts).map_err(|e| e.to_string())?;
     Ok(opts)
+}
+
+/// Set the switch ("axis") type for the given positions in one read-modify-write
+/// of the whole `0xFC` table, preserving every other key.
+/// Read + validate the switch-type table and apply the requested value in
+/// memory. Split from [`commit_axis_types`] so a request that also writes
+/// trigger tables can do this read *before* those writes (a read after a
+/// magnetism commit has to wait out the 2 s gate).
+pub fn plan_axis_types(
+    ctx: &BoardContext,
+    keys: &[u8],
+    switch_type: u8,
+) -> Result<Vec<u8>, String> {
+    if !ctx.axis_type_supported {
+        return Err("Axis Type is not supported on this board".to_string());
+    }
+    if monsgeek_keyboard::magnetism::switch_type_name(switch_type).is_none() {
+        return Err(format!("unknown switch type index {switch_type}"));
+    }
+    if !ctx.switch_types.is_empty()
+        && !ctx.switch_types.iter().any(|t| t.index == switch_type)
+    {
+        return Err(format!(
+            "switch type {switch_type} is not supported by this keyboard"
+        ));
+    }
+    let mut values = ctx.kb.get_axis_types().map_err(|e| e.to_string())?;
+    for &key in keys {
+        if let Some(slot) = values.get_mut(key as usize) {
+            *slot = switch_type;
+        }
+    }
+    Ok(values)
+}
+
+/// Commit a table produced by [`plan_axis_types`].
+pub fn commit_axis_types(ctx: &BoardContext, values: &[u8]) -> Result<(), String> {
+    ctx.kb.set_axis_types(values).map_err(|e| e.to_string())?;
+    ctx.invalidate_axis_types();
+    Ok(())
 }
 
 pub const PRIORITY_MAX_KEYS: usize = 5;
@@ -1412,6 +2653,11 @@ pub fn keys_columns(keys: &[u8]) -> Vec<u8> {
     cols.sort_unstable();
     cols.dedup();
     cols
+}
+
+/// Whether any key uses the SnapTap base mode (with or without the RT flag).
+pub fn needs_snaptap_binds(modes: &[u8]) -> bool {
+    modes.iter().any(|&m| (m & 0x7F) == 7)
 }
 
 /// Validate one key's raw `SNAPTAP_ENABLE` partner byte.
@@ -1539,6 +2785,7 @@ pub fn apply_priority_preset(
         other => return Err(format!("unknown priority preset '{other}'")),
     };
     ctx.kb.set_priority_mask(mode, mask).map_err(|e| e.to_string())?;
+    ctx.invalidate_scalars();
     Ok((mode, mask, active_keys))
 }
 
@@ -1549,8 +2796,28 @@ pub fn apply_led_settings(
     speed: Option<u8>,
     rainbow: Option<bool>,
     rgb: Option<(u8, u8, u8)>,
+    option: Option<u8>,
 ) -> Result<LedSnapshot, String> {
     let mut params = ctx.kb.get_led_params().map_err(|e| e.to_string())?;
+    if mode_u8 == Some(PERKEY_LIVE_LED_MODE) {
+        // Mode 25 is the live per-key frame, not a LedMode enum member: it is
+        // set through the raw mode byte. The UI offers it so a stored picture
+        // can be re-displayed after another effect was active.
+        let brightness = brightness.unwrap_or(params.brightness).min(4);
+        ctx.kb
+            .set_led(PERKEY_LIVE_LED_MODE, brightness, 0, 0, 0, 0, false)
+            .map_err(|e| e.to_string())?;
+        return Ok(LedSnapshot {
+            mode: PERKEY_LIVE_LED_MODE,
+            brightness,
+            speed: 0,
+            rainbow: false,
+            option: params.direction >> 4,
+            r: params.color.r,
+            g: params.color.g,
+            b: params.color.b,
+        });
+    }
     if let Some(m) = mode_u8 {
         params.mode = LedMode::from_u8(m)
             .ok_or_else(|| format!("unsupported LED mode {m}"))?;
@@ -1561,8 +2828,10 @@ pub fn apply_led_settings(
     if let Some(s) = speed {
         params.speed = s.min(monsgeek_keyboard::led::SPEED_MAX);
     }
+    // Option byte = effect option (high nibble) | dazzle (low nibble).
+    let mut low = params.direction & 0x0F;
     if let Some(rb) = rainbow {
-        params.direction = if rb {
+        low = if rb {
             monsgeek_keyboard::led::DAZZLE_ON
         } else {
             monsgeek_keyboard::led::DAZZLE_OFF
@@ -1570,8 +2839,10 @@ pub fn apply_led_settings(
     } else if rgb.is_some() {
         // Switching to an explicit hex color must disable Dazzle/rainbow cycling,
         // otherwise firmware ignores the RGB bytes and keeps rainbow/white.
-        params.direction = monsgeek_keyboard::led::DAZZLE_OFF;
+        low = monsgeek_keyboard::led::DAZZLE_OFF;
     }
+    let high = option.map(|o| o & 0x0F).unwrap_or(params.direction >> 4);
+    params.direction = (high << 4) | low;
     if let Some((r, g, b)) = rgb {
         params.color = RgbColor::new(r, g, b);
     }
@@ -1581,10 +2852,143 @@ pub fn apply_led_settings(
         brightness: params.brightness,
         speed: params.speed,
         rainbow: (params.direction & 0x0F) == monsgeek_keyboard::led::DAZZLE_ON,
+        option: params.direction >> 4,
         r: params.color.r,
         g: params.color.g,
         b: params.color.b,
     })
+}
+
+/// One selectable side-strip effect, joined with the vendor's capability data.
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct SideLedModeView {
+    pub mode: u8,
+    pub label: String,
+    pub max_value: Option<u8>,
+    pub max_speed: Option<u8>,
+    pub options: Vec<Option<String>>,
+    pub rgb: Option<bool>,
+    pub dazzle: Option<bool>,
+}
+
+/// The side strip's compact enum mapped to the global `LightList` ids.
+pub fn side_mode_global_id(mode: monsgeek_keyboard::SideLedMode) -> u8 {
+    use monsgeek_keyboard::SideLedMode as S;
+    match mode {
+        S::Off => 0,
+        S::AlwaysOn => 1,
+        S::Breath => 2,
+        S::Neon => 3,
+        S::Wave => 4,
+        S::Snake => 7,
+        S::MusicFollow2 => 22,
+    }
+}
+
+/// Side-strip state. The mode is the side strip's own compact enum.
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct SideLedSnapshot {
+    pub mode: u8,
+    pub label: String,
+    pub brightness: u8,
+    pub speed: u8,
+    pub option: u8,
+    pub rainbow: bool,
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+pub fn side_led_modes(effects: &[LightEffectOption]) -> Vec<SideLedModeView> {
+    monsgeek_keyboard::SideLedMode::ALL
+        .iter()
+        .map(|m| {
+            let effect = effects
+                .iter()
+                .find(|e| e.mode == side_mode_global_id(*m));
+            SideLedModeView {
+                mode: m.to_u8(),
+                label: m.label().to_string(),
+                max_value: effect.and_then(|e| e.max_value),
+                max_speed: effect.and_then(|e| e.max_speed),
+                options: effect.map(|e| e.options.clone()).unwrap_or_default(),
+                rgb: effect.and_then(|e| e.rgb),
+                dazzle: effect.and_then(|e| e.dazzle),
+            }
+        })
+        .collect()
+}
+
+fn side_led_snapshot(
+    mode: monsgeek_keyboard::SideLedMode,
+    brightness: u8,
+    speed: u8,
+    option: u8,
+    color: RgbColor,
+) -> SideLedSnapshot {
+    SideLedSnapshot {
+        mode: mode.to_u8(),
+        label: mode.label().to_string(),
+        brightness,
+        speed,
+        option,
+        rainbow: (option & 0x0F) == monsgeek_keyboard::led::DAZZLE_ON,
+        r: color.r,
+        g: color.g,
+        b: color.b,
+    }
+}
+
+pub fn read_side_led(ctx: &BoardContext) -> Result<SideLedSnapshot, String> {
+    let (mode, brightness, speed, option, color) =
+        ctx.kb.get_side_led_raw().map_err(|e| e.to_string())?;
+    Ok(side_led_snapshot(mode, brightness, speed, option, color))
+}
+
+/// Read-modify-write the side-light strip. Side-light speed is *not* inverted
+/// (unlike the main LED parameters).
+pub fn apply_side_led_settings(
+    ctx: &BoardContext,
+    mode_u8: Option<u8>,
+    brightness: Option<u8>,
+    speed: Option<u8>,
+    rgb: Option<(u8, u8, u8)>,
+    option: Option<u8>,
+    rainbow: Option<bool>,
+) -> Result<SideLedSnapshot, String> {
+    let (cur_mode, cur_brightness, cur_speed, cur_option, cur_color) =
+        ctx.kb.get_side_led_raw().map_err(|e| e.to_string())?;
+    let mode = match mode_u8 {
+        Some(v) => monsgeek_keyboard::SideLedMode::from_u8(v)
+            .ok_or_else(|| format!("unsupported side LED mode {v}"))?,
+        None => cur_mode,
+    };
+    let brightness = brightness
+        .unwrap_or(cur_brightness)
+        .min(monsgeek_keyboard::led::BRIGHTNESS_MAX);
+    let speed = speed
+        .unwrap_or(cur_speed)
+        .min(monsgeek_keyboard::led::SPEED_MAX);
+    let mut opt = option
+        .map(|o| ((o & 0x0F) << 4) | (cur_option & 0x0F))
+        .unwrap_or(cur_option);
+    if let Some(rb) = rainbow {
+        opt = (opt & 0xF0)
+            | if rb {
+                monsgeek_keyboard::led::DAZZLE_ON
+            } else {
+                monsgeek_keyboard::led::DAZZLE_OFF
+            };
+    }
+    let color = rgb
+        .map(|(r, g, b)| RgbColor::new(r, g, b))
+        .unwrap_or(cur_color);
+    ctx.kb
+        .set_side_led_raw(mode, brightness, speed, opt, color)
+        .map_err(|e| e.to_string())?;
+    Ok(side_led_snapshot(mode, brightness, speed, opt, color))
 }
 
 /// Try the live per-key LED buffer: SET_USERPIC pages into LED bank 0, then
@@ -1634,7 +3038,9 @@ pub const PERKEY_LIVE_LED_MODE: u8 = 25;
 pub fn read_key_colors(ctx: &BoardContext, slot: u8) -> Result<Vec<(u8, u8, u8)>, String> {
     let data = ctx.kb.download_userpic(slot).map_err(|e| e.to_string())?;
     Ok(data
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .map(|c| (c[0], c[1], c[2]))
         .collect())
 }
@@ -1708,6 +3114,71 @@ pub fn update_key_colors(
     Ok(applied)
 }
 
+/// Export the current profile in a Wooting-shaped JSON document.
+///
+/// Reads one full status snapshot plus the base keymatrix layer (one 8-page
+/// read), and maps our 60% positions onto the 60HE layout the importer knows.
+pub fn export_wooting(ctx: &BoardContext) -> Result<serde_json::Value, String> {
+    let snap = read_snapshot(ctx).map_err(|e| e.to_string())?;
+    let base = ctx
+        .kb
+        .get_keymatrix(ctx.kb.active_profile(), KeymatrixLayer::BASE, LAYER_PAGES)
+        .map_err(|e| e.to_string())?;
+    let layer1 = ctx
+        .kb
+        .get_keymatrix(
+            ctx.kb.active_profile(),
+            KeymatrixLayer::try_from(1).map_err(|e| e.to_string())?,
+            LAYER_PAGES,
+        )
+        .map_err(|e| e.to_string())?;
+    let by_idx: BTreeMap<u8, &KeySnapshot> = snap.keys.iter().map(|k| (k.index, k)).collect();
+
+    let mut keys = Vec::new();
+    for &(row, col, name) in crate::wooting::wooting_positions() {
+        let Some(idx) = ctx.kb.matrix_key_index(name) else {
+            continue;
+        };
+        let Some(key) = by_idx.get(&idx) else {
+            continue;
+        };
+        let usage = base.get(idx as usize * 4 + 2).copied().unwrap_or(0);
+        let hold_usage = layer1.get(idx as usize * 4 + 2).copied().unwrap_or(usage);
+        let mode = match key.mode.as_str() {
+            "modtap" => crate::wooting::ExportMode::ModTap,
+            "toggle_hold" | "toggle_dots" => crate::wooting::ExportMode::Toggle,
+            _ => crate::wooting::ExportMode::Other,
+        };
+        keys.push(crate::wooting::ExportKey {
+            row,
+            col,
+            usage,
+            hold_usage,
+            mode,
+            actuation_mm: key.actuation_mm,
+            rapid_trigger: key.rapid_trigger,
+            rt_lift_mm: key.rt_lift_mm,
+        });
+    }
+
+    let mut socd = Vec::new();
+    for key in &snap.keys {
+        if let Some(partner) = key.snaptap_partner
+            && partner > key.index
+            && let Some(other) = by_idx.get(&partner)
+        {
+            socd.push(((key.row, key.col), (other.row, other.col)));
+        }
+    }
+
+    Ok(crate::wooting::build_export(
+        &format!("MonsGeek {} export", snap.display_name),
+        &keys,
+        &socd,
+        snap.turbo_mode,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1753,11 +3224,66 @@ mod tests {
             magnetism: Some(true),
             no_magnetic_switch: None,
             report_rate: Some(8000),
+            travel_setting: None,
+            hot_swap: Some(true),
+            supported_switch_types: vec!["高特".into(), "磁玉".into()],
+            special_switch_display_name: BTreeMap::new(),
+            screen: None,
+            light_effects: vec![DeviceLightEffect {
+                mode: 4,
+                kind: "LightWave".into(),
+                max_speed: Some(4),
+                rgb: Some(true),
+                ..Default::default()
+            }],
+            has_side_light: Some(true),
+            side_light_effects: vec![],
         }];
         let found = find_device_in_list(&list, 0x3151, 0x502D, 2304).unwrap();
         assert_eq!(found.display_name, "FUN60 PRO");
         assert!(found.has_magnetism());
         assert_eq!(found.supported_rates(), vec![8000, 4000, 2000, 1000, 500, 250, 125]);
+        assert_eq!(found.light_effects[0].mode, 4);
+        assert_eq!(found.light_effects[0].kind, "LightWave");
+        assert_eq!(found.light_effects[0].max_speed, Some(4));
+        assert_eq!(found.light_effects[0].rgb, Some(true));
+    }
+
+    #[test]
+    fn fn_actions_are_unique_type_10_entries() {
+        let list = fn_action_list();
+        assert!(!list.is_empty());
+        let mut seen = std::collections::BTreeSet::new();
+        for action in &list {
+            assert_eq!(action.raw[0], 10, "SPECIAL_FN config type");
+            assert_eq!(action.raw[1], action.sub);
+            assert!(seen.insert(action.raw), "duplicate Fn action {:?}", action.raw);
+        }
+        // The requested families: Fn hold (layer switch), Fn toggle, Fn lock.
+        for sub in [1u8, 9, 12] {
+            assert!(list.iter().any(|a| a.sub == sub), "missing sub {sub}");
+        }
+    }
+
+    #[test]
+    fn device_travel_setting_reads_the_vendor_travel_max() {
+        let entry: DeviceJsonEntry = serde_json::from_value(serde_json::json!({
+            "id": 2311,
+            "vid": 0x3151,
+            "pid": 0x5030,
+            "displayName": "MK-BOX",
+            "travelSetting": {
+                "travel": { "min": 0.1, "max": 3.3, "step": 0.05 },
+                "deadzone": { "min": 0, "max": 1, "default": 0.3 }
+            }
+        }))
+        .unwrap();
+        let travel = entry
+            .travel_setting
+            .as_ref()
+            .and_then(|t| t.travel.as_ref())
+            .and_then(|r| r.max);
+        assert_eq!(travel, Some(3.3));
     }
 
     #[test]
@@ -1772,12 +3298,23 @@ mod tests {
         let (clean, payload) = encode_priority_key_list(&[9, 14, 15, 21, 81, 9]).unwrap();
         assert_eq!(clean, vec![9, 14, 15, 21, 81]);
         assert_eq!(decode_priority_keys(3, payload), vec![9, 14, 15, 21, 81]);
-        assert_eq!(decode_priority_keys(4, payload), vec![9, 14, 15, 21, 81]);
-        assert!(decode_priority_keys(4, u64::MAX).is_empty());
+        // Only mode 3 is a key list. Every other non-zero mode is a 64-bit
+        // mask (the firmware canonicalises unknown mask modes to 0xFF on
+        // read), so a list payload must not decode as one.
+        assert_eq!(decode_priority_keys(4, payload), vec![0, 3, 9, 10, 11]);
+        assert_eq!(decode_priority_keys(4, u64::MAX), vec![0, 1, 2, 3, 4]);
         assert_eq!(keys_columns(&clean), vec![1, 2, 3, 13]);
 
         // Rejects >5 distinct keys
         assert!(encode_priority_key_list(&[1, 2, 3, 4, 5, 7]).is_err());
+    }
+
+    #[test]
+    fn snaptap_binds_only_needed_for_snaptap_modes() {
+        assert!(needs_snaptap_binds(&[0, 7, 0]));
+        assert!(needs_snaptap_binds(&[0x87]));
+        assert!(!needs_snaptap_binds(&[0, 2, 0x80]));
+        assert!(!needs_snaptap_binds(&[]));
     }
 
     #[test]
@@ -1813,5 +3350,161 @@ mod tests {
     fn parse_hex_rgb_parses_standard_colors_and_rejects_bad_lengths() {        assert_eq!(parse_hex_rgb("#ff8040").unwrap(), (255, 128, 64));
         assert_eq!(parse_hex_rgb("00AEEF").unwrap(), (0, 174, 239));
         assert!(parse_hex_rgb("#fff").is_err());
+    }
+
+    #[test]
+    fn light_type_labels_use_vendor_display_names() {
+        assert_eq!(light_type_label("LightWave"), "Flowing Light");
+        assert_eq!(light_type_label("LightPressAction"), "Shadow");
+        assert_eq!(light_type_label("LightUserPicture"), "Custom");
+        // Unknown types fall back to the name without the Light prefix.
+        assert_eq!(light_type_label("LightFutureThing"), "FutureThing");
+        let mut seen = std::collections::BTreeSet::new();
+        for (kind, label) in LIGHT_TYPE_LABELS {
+            assert!(seen.insert(*kind), "duplicate type {kind}");
+            assert!(!label.is_empty());
+            assert_eq!(light_type_label(kind), *label);
+        }
+    }
+
+    #[test]
+    fn macro_stride_workaround_only_reads_even_stored_slots() {
+        // Without the workaround, ask for the stored slot directly.
+        assert_eq!(macro_read_index(0, false), Some(0));
+        assert_eq!(macro_read_index(5, false), Some(5));
+        // GET k returns stored slot 2k, so even slots use half index.
+        assert_eq!(macro_read_index(0, true), Some(0));
+        assert_eq!(macro_read_index(2, true), Some(1));
+        assert_eq!(macro_read_index(4, true), Some(2));
+        // Odd stored slots are never returned by GET.
+        assert_eq!(macro_read_index(1, true), None);
+        assert_eq!(macro_read_index(15, true), None);
+    }
+
+    #[test]
+    fn switch_type_options_apply_vendor_display_names() {
+        let supported = vec!["高特".to_string(), "磁玉".to_string(), "nope".to_string()];
+        let mut special = BTreeMap::new();
+        special.insert("高特".to_string(), "炫光".to_string());
+        let options = switch_type_options(&supported, &special);
+        assert_eq!(options.len(), 2, "unknown switch names are dropped");
+        assert_eq!(options[0].index, 0);
+        assert_eq!(options[0].name, "炫光");
+        assert_eq!(options[1].index, 1);
+        assert_eq!(options[1].name, "磁玉");
+    }
+
+    #[test]
+    fn magnetic_mode_readback_is_unsupported_on_the_fun60() {
+        // Verified on hardware: raw 0x9D is an echo with a zero payload.
+        assert!(!magnetic_mode_readback_supported(2304));
+        assert!(magnetic_mode_readback_supported(2949));
+    }
+
+    #[test]
+    fn device_choice_prefers_wired_and_honours_an_explicit_path() {
+        use monsgeek_transport::{DiscoveredDevice, TransportDeviceInfo, TransportType};
+        let discovered = |path: &str, transport: TransportType| DiscoveredDevice {
+            info: TransportDeviceInfo {
+                vid: 0x3151,
+                pid: 0x502D,
+                is_dongle: matches!(transport, TransportType::HidDongle),
+                transport_type: transport,
+                device_path: path.to_string(),
+                serial: None,
+                product_name: None,
+            },
+        };
+        let list = vec![
+            discovered("bt", TransportType::Bluetooth),
+            discovered("wire", TransportType::HidWired),
+            discovered("dongle", TransportType::HidDongle),
+        ];
+        assert_eq!(choose_device(&list, None).unwrap().info.device_path, "wire");
+        assert_eq!(
+            choose_device(&list, Some("bt")).unwrap().info.device_path,
+            "bt"
+        );
+        // An unknown path falls back to the normal preference.
+        assert_eq!(
+            choose_device(&list, Some("missing")).unwrap().info.device_path,
+            "wire"
+        );
+        assert!(choose_device(&[], None).is_none());
+    }
+
+    #[test]
+    fn side_mode_view_joins_vendor_capabilities() {
+        let effects = vec![LightEffectOption {
+            mode: 7, // LightSnake
+            name: "Flow".into(),
+            max_value: Some(4),
+            max_speed: Some(0),
+            options: vec![None, Some("Z shape".into())],
+            rgb: Some(true),
+            dazzle: Some(false),
+        }];
+        let views = side_led_modes(&effects);
+        assert_eq!(views.len(), 7);
+        let snake = views
+            .iter()
+            .find(|v| v.mode == monsgeek_keyboard::SideLedMode::Snake.to_u8())
+            .unwrap();
+        assert_eq!(snake.max_speed, Some(0));
+        assert_eq!(snake.options.len(), 2);
+        assert_eq!(snake.dazzle, Some(false));
+        let off = views.iter().find(|v| v.mode == 0).unwrap();
+        assert!(off.max_speed.is_none());
+        assert!(off.options.is_empty());
+    }
+
+    #[test]
+    fn old_128_entry_backups_are_trimmed_to_the_writable_matrix() {
+        let entries: Vec<(u8, [u8; 4])> =
+            (0..128u16).map(|i| (i as u8, [i as u8, 0, 0, 0])).collect();
+        let valid = valid_layer_entries(&entries);
+        assert_eq!(valid.len(), LAYER_POSITIONS);
+        assert_eq!(valid.last().unwrap().0, 125);
+    }
+
+    #[test]
+    fn parse_hex_bytes_accepts_prefix_and_rejects_odd_length() {
+        assert_eq!(parse_hex_bytes("0x00ffA5").unwrap(), vec![0, 255, 165]);
+        assert_eq!(parse_hex_bytes("").unwrap(), Vec::<u8>::new());
+        assert!(parse_hex_bytes("abc").is_err());
+        assert!(parse_hex_bytes("zz").is_err());
+    }
+
+    #[test]
+    fn screen_metadata_resolves_color_mode_and_geometry() {
+        let rgb16: DeviceScreen = serde_json::from_value(serde_json::json!({
+            "mode": "16",
+            "size": { "w": 240, "h": 135 },
+            "layer": ["1", "2", "3"],
+            "date": true,
+            "canSwitchLanguage": true,
+            "canSyncSystemInfo": false,
+        }))
+        .unwrap();
+        let s = screen_snapshot(&rgb16).unwrap();
+        assert_eq!((s.width, s.height), (240, 135));
+        assert_eq!(s.bytes_per_pixel, 2);
+        assert_eq!(s.layers.len(), 3);
+        assert!(s.can_set_clock);
+        assert!(s.can_switch_language);
+        assert!(!s.can_sync_system_info);
+
+        let rgb24: DeviceScreen =
+            serde_json::from_value(serde_json::json!({ "mode": "24", "size": { "w": 128, "h": 64 } }))
+                .unwrap();
+        let s24 = screen_snapshot(&rgb24).unwrap();
+        assert_eq!(s24.bytes_per_pixel, 3);
+        // Capabilities are opt-in: absent metadata must not offer the control.
+        assert!(!s24.can_set_clock && !s24.can_switch_language);
+
+        // A zero geometry entry is not a usable screen.
+        let empty: DeviceScreen =
+            serde_json::from_value(serde_json::json!({ "size": { "w": 0, "h": 0 } })).unwrap();
+        assert!(screen_snapshot(&empty).is_none());
     }
 }

@@ -85,9 +85,7 @@ pub fn page_align(addr: u32) -> u32 {
 /// address space (and `len == 0` underflowed).
 pub fn pages_to_erase(addr: u32, len: u32) -> impl Iterator<Item = u32> {
     let start = page_align(addr);
-    let last = addr
-        .checked_add(len.saturating_sub(1))
-        .unwrap_or(u32::MAX);
+    let last = addr.saturating_add(len.saturating_sub(1));
     let end = page_align(last);
     let count = if len == 0 {
         0

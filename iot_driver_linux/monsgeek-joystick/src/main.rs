@@ -362,10 +362,10 @@ async fn run_tui(config: JoystickConfig, config_path: PathBuf) -> Result<()> {
                 if !pending_depths.is_empty() {
                     // A pending "press a key to map" captures the first real
                     // press instead of letting it fall through to live mode.
-                    if app.awaiting_key_press {
-                        if let Some((&k, _)) = pending_depths.iter().find(|&(_, &d)| d > 0) {
-                            app.capture_key(k);
-                        }
+                    if app.awaiting_key_press
+                        && let Some((&k, _)) = pending_depths.iter().find(|&(_, &d)| d > 0)
+                    {
+                        app.capture_key(k);
                     }
                     apply_depths(&pending_depths, app.precision_factor, &mut app.mapper);
 

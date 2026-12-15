@@ -212,6 +212,11 @@ pub fn open_keyboard(
     let mut kb =
         monsgeek_keyboard::KeyboardInterface::new(flow, key_count, has_magnetism, protocol);
 
+    // Use the model's real travel span when the vendor database records one.
+    if let Some(max) = device_info.as_ref().and_then(|d| d.max_travel_mm()) {
+        kb.set_max_travel_mm(max);
+    }
+
     // Cap settable polling rates at what this model supports.
     if let Some(def) = device_id.and_then(|id| registry.get_device_info_by_id_and_usb(id, vid, pid))
     {

@@ -119,7 +119,7 @@ pub fn parse_code(input: &str) -> Result<String, String> {
         return Err("enter a Wooting profile code or link".into());
     }
     let code = if let Some(rest) = text.split("code=").nth(1) {
-        rest.split(|c| c == '&' || c == '#').next().unwrap_or(rest)
+        rest.split(['&', '#']).next().unwrap_or(rest)
     } else if text.contains('/') {
         text.trim_end_matches('/')
             .rsplit('/')
@@ -171,8 +171,152 @@ fn usage_from_byte(byte: u8) -> Option<u8> {
     }
 }
 
+/// Inverse of [`usage_from_byte`], for exporting a profile Wootility/our
+/// importer can read back.
+fn byte_from_usage(usage: u8) -> Option<u8> {
+    match usage {
+        4..=100 => Some(usage - 3),
+        224..=231 => Some(99 + (usage - 224)),
+        101 => Some(119), // Application / Menu
+        _ => None,
+    }
+}
+
 fn round2(value: f32) -> f32 {
     (value * 100.0).round() / 100.0
+}
+
+fn median(values: &[f32]) -> Option<f32> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut v = values.to_vec();
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mid = v.len() / 2;
+    Some(if v.len().is_multiple_of(2) {
+        round2((v[mid - 1] + v[mid]) / 2.0)
+    } else {
+        round2(v[mid])
+    })
+}
+
+/// Base mode of an exported key, for the `akc` section.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ExportMode {
+    Other,
+    ModTap,
+    Toggle,
+}
+
+/// One key as needed by the exporter.
+#[derive(Clone)]
+pub struct ExportKey {
+    pub row: u8,
+    pub col: u8,
+    pub usage: u8,
+    /// Layer-1 output (the hold key for Mod-Tap).
+    pub hold_usage: u8,
+    pub mode: ExportMode,
+    pub actuation_mm: f32,
+    pub rapid_trigger: bool,
+    pub rt_lift_mm: f32,
+}
+
+/// Build a Wooting-shaped profile JSON from our settings.
+///
+/// Re-importable by this driver's importer: `target.device = 9` (60HE
+/// positions), `remap[0]`, `analog`, `customActuations` and SOCD entries in
+/// `akc`. DKS/Mod-Tap/Toggle are not exported yet.
+/// One SOCD pair: (positive position, negative position), each (key, ?).
+type SocdPair = ((u8, u8), (u8, u8));
+
+pub fn build_export(
+    name: &str,
+    keys: &[ExportKey],
+    socd: &[SocdPair],
+    turbo: Option<u8>,
+) -> Value {
+    let mut remap = Vec::new();
+    let mut custom = Vec::new();
+    let mut per_rt = Vec::new();
+    for k in keys {
+        let index = serde_json::json!({ "rowNr": k.row, "colNr": k.col });
+        if k.usage != 0
+            && let Some(byte) = byte_from_usage(k.usage)
+        {
+            remap.push(serde_json::json!({ "index": index, "value": byte }));
+        }
+        custom.push(serde_json::json!({
+            "index": index,
+            "value": round2(k.actuation_mm),
+        }));
+        if k.rapid_trigger {
+            per_rt.push(serde_json::json!({ "index": index, "value": true }));
+        }
+    }
+    let rt_bands: Vec<f32> = keys
+        .iter()
+        .filter(|k| k.rapid_trigger)
+        .map(|k| k.rt_lift_mm)
+        .collect();
+    let actuations: Vec<f32> = keys
+        .iter()
+        .map(|k| k.actuation_mm)
+        .filter(|v| *v > 0.0)
+        .collect();
+    let mut akc: Vec<Value> = socd
+        .iter()
+        .map(|((ar, ac), (br, bc))| {
+            serde_json::json!({
+                "keyIndex": { "rowNr": ar, "colNr": ac },
+                "socd": {
+                    "secondaryKey": { "rowNr": br, "colNr": bc },
+                },
+            })
+        })
+        .collect();
+    for k in keys {
+        let index = serde_json::json!({ "rowNr": k.row, "colNr": k.col });
+        match k.mode {
+            ExportMode::ModTap => {
+                if let (Some(tap), Some(hold)) =
+                    (byte_from_usage(k.usage), byte_from_usage(k.hold_usage))
+                {
+                    akc.push(serde_json::json!({
+                        "keyIndex": index,
+                        "modTap": {
+                            "tapKey": { "byte": tap },
+                            "holdKey": { "byte": hold },
+                        },
+                    }));
+                }
+            }
+            ExportMode::Toggle => {
+                if let Some(toggle) = byte_from_usage(k.usage) {
+                    akc.push(serde_json::json!({
+                        "keyIndex": index,
+                        "toggleKey": { "keybind": { "byte": toggle } },
+                    }));
+                }
+            }
+            ExportMode::Other => {}
+        }
+    }
+
+    serde_json::json!({
+        "name": name,
+        "target": { "device": 9 },
+        "remap": [remap],
+        "customActuations": custom,
+        "analog": {
+            "rapidTrigger": !rt_bands.is_empty(),
+            "rapidTriggerSensitivity": median(&rt_bands).unwrap_or(0.15),
+            "actPoint": median(&actuations).unwrap_or(2.0),
+            "perKeyRapidTrigger": per_rt,
+            "tachyonMode": turbo.unwrap_or(0) != 0,
+        },
+        "akc": akc,
+    })
 }
 
 /// Release point that gives Rapid Trigger the same band Wooting uses: it
@@ -214,6 +358,10 @@ const WOOTING_POSITIONS: &[(u8, u8, &str)] = &[
     (5, 0, "LCtrl"), (5, 1, "LMeta"), (5, 2, "LAlt"), (5, 6, "Space"),
     (5, 10, "RAlt"), (5, 11, "Application"), (5, 12, "RCtrl"),
 ];
+
+pub fn wooting_positions() -> &'static [(u8, u8, &'static str)] {
+    WOOTING_POSITIONS
+}
 
 fn wooting_position_name(row: u8, col: u8) -> Option<&'static str> {
     WOOTING_POSITIONS
@@ -580,15 +728,15 @@ pub fn build_plan(
                 }
                 continue;
             }
-            if let Some(toggle) = entry.get("toggleKey") {
-                if let Some(usage) = toggle.get("keybind").and_then(keycode_usage) {
-                    toggle_out.push(ToggleEntry {
-                        index,
-                        name: kb.matrix_key_name(index as usize).to_string(),
-                        usage,
-                        usage_name: our_key_name(usage).to_string(),
-                    });
-                }
+            if let Some(toggle) = entry.get("toggleKey")
+                && let Some(usage) = toggle.get("keybind").and_then(keycode_usage)
+            {
+                toggle_out.push(ToggleEntry {
+                    index,
+                    name: kb.matrix_key_name(index as usize).to_string(),
+                    usage,
+                    usage_name: our_key_name(usage).to_string(),
+                });
             }
         }
     }
@@ -745,5 +893,61 @@ mod tests {
         assert_eq!(usage_for_key_name("Space"), Some(44));
         assert_eq!(usage_for_key_name("LMeta"), Some(227));
         assert_eq!(usage_for_key_name(""), None);
+    }
+
+    #[test]
+    fn keycode_byte_inverse_roundtrips() {
+        for b in (1..=97).chain(99..=106).chain(std::iter::once(119)) {
+            let usage = usage_from_byte(b).unwrap();
+            assert_eq!(byte_from_usage(usage), Some(b), "byte {b}");
+        }
+        assert_eq!(byte_from_usage(0), None);
+        assert_eq!(byte_from_usage(255), None);
+    }
+
+    #[test]
+    fn export_builds_the_wooting_shape() {
+        let keys = vec![
+            ExportKey {
+                row: 3, col: 1, usage: 4, hold_usage: 0,
+                mode: ExportMode::Other, actuation_mm: 1.234,
+                rapid_trigger: true, rt_lift_mm: 0.2,
+            },
+            ExportKey {
+                row: 4, col: 3, usage: 7, hold_usage: 0,
+                mode: ExportMode::Other, actuation_mm: 0.6,
+                rapid_trigger: false, rt_lift_mm: 0.5,
+            },
+            ExportKey {
+                row: 5, col: 5, usage: 5, hold_usage: 0xE1,
+                mode: ExportMode::ModTap, actuation_mm: 1.0,
+                rapid_trigger: false, rt_lift_mm: 0.2,
+            },
+            ExportKey {
+                row: 5, col: 6, usage: 6, hold_usage: 0,
+                mode: ExportMode::Toggle, actuation_mm: 0.8,
+                rapid_trigger: false, rt_lift_mm: 0.2,
+            },
+        ];
+        let doc = build_export("test", &keys, &[((3, 1), (3, 3))], Some(2));
+        assert_eq!(doc["target"]["device"].as_u64(), Some(9));
+        assert_eq!(doc["remap"][0].as_array().unwrap().len(), 4);
+        assert_eq!(doc["remap"][0][0]["value"].as_u64(), Some(1)); // usage 4
+        assert_eq!(doc["remap"][0][1]["value"].as_u64(), Some(4)); // usage 7
+        // SOCD + Mod-Tap + Toggle entries.
+        assert_eq!(doc["akc"].as_array().unwrap().len(), 3);
+        assert_eq!(doc["akc"][1]["modTap"]["holdKey"]["byte"].as_u64(), Some(100));
+        assert_eq!(doc["akc"][2]["toggleKey"]["keybind"]["byte"].as_u64(), Some(3));
+        assert_eq!(doc["analog"]["rapidTrigger"], true);
+        let sens = doc["analog"]["rapidTriggerSensitivity"].as_f64().unwrap();
+        assert!((sens - 0.2).abs() < 1e-6, "{sens}");
+        assert_eq!(doc["analog"]["perKeyRapidTrigger"].as_array().unwrap().len(), 1);
+        assert_eq!(doc["analog"]["tachyonMode"], true);
+        let act = doc["customActuations"][0]["value"].as_f64().unwrap();
+        assert!((act - 1.23).abs() < 1e-6, "{act}");
+        assert_eq!(
+            doc["akc"][0]["socd"]["secondaryKey"]["colNr"].as_u64(),
+            Some(3)
+        );
     }
 }

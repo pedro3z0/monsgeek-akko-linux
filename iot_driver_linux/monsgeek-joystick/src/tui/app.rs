@@ -135,22 +135,20 @@ impl App {
         if !self.awaiting_key_press {
             return false;
         }
-        if let SelectedElement::AxisProperty(axis_idx, prop) = self.selected {
-            if let Some(axis) = self.config.axes.get_mut(axis_idx) {
-                if let AxisMappingMode::TwoKey {
-                    positive_key,
-                    negative_key,
-                } = &mut axis.mapping
-                {
-                    let new_ref = KeyRef::new(MatrixPos::new(key_index), Layer::Base);
-                    match prop {
-                        AxisProperty::PositiveKey => *positive_key = new_ref,
-                        AxisProperty::NegativeKey => *negative_key = new_ref,
-                        _ => {}
-                    }
-                    self.config_dirty = true;
-                }
+        if let SelectedElement::AxisProperty(axis_idx, prop) = self.selected
+            && let Some(axis) = self.config.axes.get_mut(axis_idx)
+            && let AxisMappingMode::TwoKey {
+                positive_key,
+                negative_key,
+            } = &mut axis.mapping
+        {
+            let new_ref = KeyRef::new(MatrixPos::new(key_index), Layer::Base);
+            match prop {
+                AxisProperty::PositiveKey => *positive_key = new_ref,
+                AxisProperty::NegativeKey => *negative_key = new_ref,
+                _ => {}
             }
+            self.config_dirty = true;
         }
         self.awaiting_key_press = false;
         self.selected = SelectedElement::AxisList(0);

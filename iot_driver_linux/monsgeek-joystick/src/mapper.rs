@@ -184,14 +184,14 @@ impl AxisMapper {
         let mut results = Vec::new();
         for (id, raw_value) in values {
             let mut value = raw_value as f32;
-            if let Some(cal) = cals.get(&id) {
-                if cal.smoothing_hz > 0.0 {
-                    value = self
-                        .filters
-                        .entry(id)
-                        .or_insert_with(|| OneEuro::new(cal.smoothing_hz, cal.smoothing_beta, 1.0))
-                        .filter(value, dt);
-                }
+            if let Some(cal) = cals.get(&id)
+                && cal.smoothing_hz > 0.0
+            {
+                value = self
+                    .filters
+                    .entry(id)
+                    .or_insert_with(|| OneEuro::new(cal.smoothing_hz, cal.smoothing_beta, 1.0))
+                    .filter(value, dt);
             }
             let value = value.round() as i32;
             self.axis_values.insert(id, value);

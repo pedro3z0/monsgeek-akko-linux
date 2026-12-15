@@ -29,6 +29,8 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Show battery level (wireless; wired connections report full)
+    Battery,
     /// Get or set persistent Turbo mode (off | on | dim)
     Turbo {
         #[arg(value_enum)]
@@ -53,6 +55,12 @@ enum Cmd {
         rt_stability: Option<u8>,
         #[arg(long)]
         wasd_swap: Option<bool>,
+        /// OS mode: 0 Windows, 1 macOS, 2 iOS, 3 Android
+        #[arg(long)]
+        os_mode: Option<u8>,
+        /// Active Fn table: 0 Windows, 1 Mac
+        #[arg(long)]
+        fn_layer: Option<u8>,
     },
     /// Get or set active profile (0-3)
     Profile { profile: Option<u8> },
@@ -64,7 +72,7 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Configure specific key(s) only (per-key trigger + bottom deadzone)
+    /// Configure specific key(s) only (per-key trigger + bottom/top deadzone)
     SetKey {
         /// Key names or #indices, comma-separated or repeated (e.g. A,D or #9 #21)
         #[arg(required = true, value_delimiter = ',')]
@@ -79,6 +87,11 @@ enum Cmd {
         rt_lift: Option<f32>,
         #[arg(long)]
         bottom_deadzone: Option<f32>,
+        #[arg(long)]
+        top_deadzone: Option<f32>,
+        /// Axis/switch type index (see the info command's switch list)
+        #[arg(long)]
+        axis_type: Option<u8>,
         #[arg(long)]
         mode: Option<String>,
         #[arg(long)]
@@ -101,11 +114,23 @@ enum Cmd {
     Depth {
         #[arg(long, default_value_t = 300)]
         ms: u64,
+        /// Only show this key (name or #index)
+        #[arg(long)]
+        key: Option<String>,
+        /// Target depth in mm for a shallow-hold test (marks each reading)
+        #[arg(long)]
+        target: Option<f32>,
+        /// Tolerance around --target
+        #[arg(long, default_value_t = 0.02)]
+        band: f32,
     },
     /// Run firmware DWT main-loop timing benchmark
     Bench {
         #[arg(long, default_value_t = 1000)]
         ms: u64,
+        /// Override the assumed CPU clock used to convert DWT cycles
+        #[arg(long)]
+        clock_mhz: Option<f64>,
     },
     /// Log per-key depth events while idle to measure sensor drift (read-only)
     Drift {
@@ -136,6 +161,23 @@ enum Cmd {
         hex: String,
         #[arg(long, default_value_t = 4)]
         brightness: u8,
+    },
+    /// Send a raw vendor command and print the full response (diagnostics)
+    Raw {
+        /// Command byte, decimal or 0x-prefixed hex
+        cmd: String,
+        /// Optional payload bytes, comma-separated
+        #[arg(long, value_delimiter = ',')]
+        data: Vec<u8>,
+    },
+    /// Dump the calibration flash region (patch command 0xE9, read-only)
+    CalDump {
+        /// Pages of 64 bytes (the region is 256 pages / 16 KB)
+        #[arg(long, default_value_t = 256)]
+        pages: usize,
+        /// Optional raw binary output path
+        #[arg(long)]
+        out: Option<String>,
     },
     /// Dump raw GET_MULTI_MAGNETISM pages for one sub-command (diagnostics)
     MagRaw {
@@ -263,6 +305,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(p) = &snap.patch {
                     println!("Patch: {} v{} (caps=0x{:04x})", p.name, p.version, p.capabilities);
                 }
+                if !snap.switch_types.is_empty() {
+                    let list = snap
+                        .switch_types
+                        .iter()
+                        .map(|t| format!("{}={}", t.index, t.name))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    println!("Switch types: {list}");
+                }
                 println!(
                     "Profile: {} | Polling: {} Hz | Keys: {}",
                     snap.profile,
@@ -302,6 +353,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     snap.options.anti_mistouch, snap.options.rt_stability, snap.options.wasd_swap
                 );
             }
+            Ok(())
+        }
+        Cmd::Battery => {
+            let ctx = board::connect_board()?;
+            let b = ctx.kb.get_battery()?;
+            println!(
+                "Battery: {}%{} (online={} idle={})",
+                b.level,
+                if b.charging { " charging" } else { "" },
+                b.online,
+                b.idle
+            );
             Ok(())
         }
         Cmd::Turbo { mode } => {
@@ -385,20 +448,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             anti_mistouch,
             rt_stability,
             wasd_swap,
+            os_mode,
+            fn_layer,
         } => {
             let ctx = board::connect_board()?;
-            if anti_mistouch.is_none() && rt_stability.is_none() && wasd_swap.is_none() {
+            if anti_mistouch.is_none()
+                && rt_stability.is_none()
+                && wasd_swap.is_none()
+                && os_mode.is_none()
+                && fn_layer.is_none()
+            {
                 let opts = ctx.kb.get_kb_options()?;
                 println!(
-                    "anti_mistouch={} rt_stability={} wasd_swap={}",
-                    opts.anti_mistouch, opts.rt_stability, opts.wasd_swap
+                    "anti_mistouch={} rt_stability={} wasd_swap={} os_mode={} fn_layer={}",
+                    opts.anti_mistouch, opts.rt_stability, opts.wasd_swap, opts.os_mode, opts.fn_layer
                 );
             } else {
-                let opts = board::apply_options(&ctx, anti_mistouch, rt_stability, wasd_swap)
-                    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                let opts = board::apply_options(
+                    &ctx,
+                    anti_mistouch,
+                    rt_stability,
+                    wasd_swap,
+                    os_mode,
+                    fn_layer,
+                )
+                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
                 println!(
-                    "Saved options: anti_mistouch={} rt_stability={} wasd_swap={}",
-                    opts.anti_mistouch, opts.rt_stability, opts.wasd_swap
+                    "Saved options: anti_mistouch={} rt_stability={} wasd_swap={} os_mode={} fn_layer={}",
+                    opts.anti_mistouch, opts.rt_stability, opts.wasd_swap, opts.os_mode, opts.fn_layer
                 );
             }
             Ok(())
@@ -445,7 +522,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 for k in selected {
                     println!(
-                        "#{:<2} {:<11} act={:.2}mm rel={:.2}mm rtp={:.2}mm rtl={:.2}mm bdz={:.2}mm mode={} rt={}",
+                        "#{:<2} {:<11} act={:.2}mm rel={:.2}mm rtp={:.2}mm rtl={:.2}mm bdz={:.2}mm tdz={:.2}mm mode={} rt={}",
                         k.index,
                         k.name,
                         k.actuation_mm,
@@ -453,6 +530,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         k.rt_press_mm,
                         k.rt_lift_mm,
                         k.bottom_deadzone_mm,
+                        k.top_deadzone_mm,
                         k.mode,
                         k.rapid_trigger
                     );
@@ -467,6 +545,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             rt_press,
             rt_lift,
             bottom_deadzone,
+            top_deadzone,
+            axis_type,
             mode,
             rt,
         } => {
@@ -474,6 +554,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let indices = resolve_key_list(&ctx, &keys)?;
             let parsed_mode = match mode.as_deref() {
                 Some(m) => Some(board::parse_mode(m)?),
+                None => None,
+            };
+            // Read the switch table before the trigger writes (2 s read gate).
+            let axis_values = match axis_type {
+                Some(t) => Some(board::plan_axis_types(&ctx, &indices, t)?),
                 None => None,
             };
             board::apply_key_settings(
@@ -484,10 +569,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 rt_press,
                 rt_lift,
                 bottom_deadzone,
-                None,
+                top_deadzone,
                 parsed_mode,
                 rt,
             )?;
+            if let Some(values) = axis_values {
+                board::commit_axis_types(&ctx, &values)?;
+            }
             println!("Updated {} key(s): {:?}", indices.len(), indices);
             Ok(())
         }
@@ -530,7 +618,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 k.index,
                                 k.name,
                                 k.value,
-                                k.value as f32 / 100.0,
+                                ctx.precision.raw_to_mm(k.value),
                                 k.done
                             );
                         }
@@ -543,11 +631,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Ok(())
         }
-        Cmd::Depth { ms } => {
+        Cmd::Depth { ms, key, target, band } => {
             let ctx = board::connect_board()?;
+            let filter = match key {
+                Some(k) => Some(board::resolve_key(&ctx.kb, &k)?),
+                None => None,
+            };
             let samples = board::sample_depth_burst(&ctx, ms)?;
+            let mut shown = 0usize;
             for s in samples {
-                println!("#{:<2} {:<10} raw={:<3} ({:.2} mm)", s.index, s.name, s.depth_raw, s.depth_mm);
+                if let Some(want) = filter
+                    && s.index != want
+                {
+                    continue;
+                }
+                shown += 1;
+                let mark = match target {
+                    Some(t) if (s.depth_mm - t).abs() <= band => "  IN",
+                    Some(t) if s.depth_mm < t => "  (low)",
+                    Some(_) => "  (high)",
+                    None => "",
+                };
+                println!(
+                    "#{:<2} {:<10} raw={:<3} ({:.2} mm){}",
+                    s.index, s.name, s.depth_raw, s.depth_mm, mark
+                );
+            }
+            if shown == 0 {
+                println!("No depth changes in the window.");
             }
             Ok(())
         }
@@ -566,11 +677,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         r.index,
                         r.name,
                         r.events,
-                        r.first_raw as f32 / 100.0,
-                        r.last_raw as f32 / 100.0,
-                        r.min_raw as f32 / 100.0,
-                        r.max_raw as f32 / 100.0,
-                        r.span_raw as f32 / 100.0
+                        ctx.precision.raw_to_mm(r.first_raw),
+                        ctx.precision.raw_to_mm(r.last_raw),
+                        ctx.precision.raw_to_mm(r.min_raw),
+                        ctx.precision.raw_to_mm(r.max_raw),
+                        ctx.precision.raw_to_mm(r.span_raw)
                     );
                 }
                 println!(
@@ -651,13 +762,67 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("Live per-key buffer set to {hex} at brightness {brightness} (mode 25).");
             Ok(())
         }
-        Cmd::Bench { ms } => {
+        Cmd::Bench { ms, clock_mhz } => {
             let ctx = board::connect_board()?;
-            let b = board::run_bench(&ctx, ms)?;
+            let b = board::run_bench(&ctx, ms, clock_mhz)?;
             println!(
                 "freq={:.0} Hz avg={:.2}us min={:.2}us max={:.2}us jitter={:.2}us ({} samples)",
                 b.freq_hz, b.avg_us, b.min_us, b.max_us, b.jitter_us, b.samples
             );
+            println!(
+                "raw cycles: avg={} min={} max={} last={} (clock assumed {:.0} MHz)",
+                b.avg_cycles,
+                b.min_cycles,
+                b.max_cycles,
+                b.last_cycles,
+                b.assumed_clock_hz / 1e6
+            );
+            Ok(())
+        }
+        Cmd::Raw { cmd, data } => {
+            let byte = parse_u8(&cmd)?;
+            let ctx = board::connect_board()?;
+            let resp = ctx.kb.query_raw_cmd_data(byte, &data)?;
+            let hex: Vec<String> = resp.iter().map(|b| format!("{b:02x}")).collect();
+            println!(
+                "0x{byte:02x} -> {} bytes: {}",
+                resp.len(),
+                hex.join(" ")
+            );
+            Ok(())
+        }
+        Cmd::CalDump { pages, out } => {
+            let ctx = board::connect_board()?;
+            let pages = pages.min(256);
+            let mut data = Vec::with_capacity(pages * 64);
+            for page in 0..pages {
+                let resp = ctx.kb.query_raw_data(0xE9, &[page as u8])?;
+                if resp.len() < 64 {
+                    return Err(format!(
+                        "cal page {page}: got {} bytes, expected 64",
+                        resp.len()
+                    )
+                    .into());
+                }
+                data.extend_from_slice(&resp[..64]);
+            }
+            if let Some(path) = &out {
+                std::fs::write(path, &data)?;
+                println!("wrote {} bytes to {path}", data.len());
+            }
+            let mut nonzero = 0usize;
+            let mut shown = 0usize;
+            for (i, pair) in data.as_chunks::<2>().0.iter().enumerate() {
+                let value = u16::from_le_bytes(*pair);
+                if value != 0 {
+                    nonzero += 1;
+                    if shown < 24 {
+                        println!("  +0x{:04x}: {value}", i * 2);
+                        shown += 1;
+                    }
+                }
+            }
+            println!("{nonzero} nonzero u16 values in {} bytes", data.len());
             Ok(())
         }
         Cmd::MagRaw {
@@ -705,6 +870,8 @@ mod tests {
             "0.20",
             "--bottom-deadzone",
             "0.10",
+            "--top-deadzone",
+            "0.05",
             "--rt",
             "true",
         ])
@@ -716,6 +883,7 @@ mod tests {
                 rt_press,
                 rt_lift,
                 bottom_deadzone,
+                top_deadzone,
                 rt,
                 ..
             }) => {
@@ -724,9 +892,30 @@ mod tests {
                 assert_eq!(rt_press, Some(0.15));
                 assert_eq!(rt_lift, Some(0.20));
                 assert_eq!(bottom_deadzone, Some(0.10));
+                assert_eq!(top_deadzone, Some(0.05));
                 assert_eq!(rt, Some(true));
             }
             _ => panic!("expected SetKey"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_raw_command_with_optional_payload() {
+        let read = Cli::try_parse_from(["monsgeek-web", "raw", "0x9d"]).unwrap();
+        match read.cmd {
+            Some(Cmd::Raw { cmd, data }) => {
+                assert_eq!(cmd, "0x9d");
+                assert!(data.is_empty());
+            }
+            _ => panic!("expected Raw"),
+        }
+        let write = Cli::try_parse_from(["monsgeek-web", "raw", "0x1d", "--data", "1,2"]).unwrap();
+        match write.cmd {
+            Some(Cmd::Raw { cmd, data }) => {
+                assert_eq!(cmd, "0x1d");
+                assert_eq!(data, vec![1, 2]);
+            }
+            _ => panic!("expected Raw"),
         }
     }
 

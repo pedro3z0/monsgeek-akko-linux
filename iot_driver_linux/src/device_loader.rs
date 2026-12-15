@@ -118,6 +118,19 @@ impl JsonDeviceDefinition {
         matrix.iter().position(|&hid| hid == target_hid.get())
     }
 
+    /// Full switch travel from the vendor database (`travelSetting.travel.max`).
+    ///
+    /// The database records this per model, so it beats assuming 4.0 mm for
+    /// every board. `None` when the model has no travel entry.
+    pub fn max_travel_mm(&self) -> Option<f32> {
+        self.travel_setting
+            .as_ref()?
+            .travel
+            .as_ref()
+            .map(|t| t.max)
+            .filter(|mm| mm.is_finite() && *mm > 0.0)
+    }
+
     /// Polling rates this model accepts, fastest first.
     ///
     /// The vendor caps the offered rates at the model's maximum, so the list is always a

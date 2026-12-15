@@ -482,19 +482,6 @@ pub fn is_running() -> bool {
 ///
 /// The caller must not hold the board request lock across this call: the
 /// background thread uses the same transport.
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn deadzone_percent_is_scaled_to_a_fraction() {
-        assert!((deadzone_fraction(5.0) - 0.05).abs() < 1e-6);
-        assert_eq!(deadzone_fraction(0.0), 0.0);
-        // Never reaches 1.0 (that would divide by zero when rescaling).
-        assert_eq!(deadzone_fraction(200.0), 0.99);
-    }
-}
-
 pub fn apply(
     settings: GamepadSettings,
     kb: Arc<KeyboardInterface>,
@@ -558,4 +545,17 @@ pub fn apply(
     *lock(&SETTINGS) = settings.clone();
     settings.save()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deadzone_percent_is_scaled_to_a_fraction() {
+        assert!((deadzone_fraction(5.0) - 0.05).abs() < 1e-6);
+        assert_eq!(deadzone_fraction(0.0), 0.0);
+        // Never reaches 1.0 (that would divide by zero when rescaling).
+        assert_eq!(deadzone_fraction(200.0), 0.99);
+    }
 }

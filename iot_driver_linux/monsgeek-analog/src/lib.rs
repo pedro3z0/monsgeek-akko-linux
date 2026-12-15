@@ -56,7 +56,26 @@ pub fn keymatrix_to_usages(data: &[u8], positions: usize) -> Vec<u16> {
 /// Seqlock-protected table of analog values indexed by HID usage.
 pub struct AnalogState {
     seq: AtomicU32,
+    /// Serialises writers. The seqlock protocol only works with one writer at a
+    /// time, and both the device reader and the C ABI can publish.
+    writer: AtomicBool,
     values: [AtomicU32; USAGE_COUNT],
+}
+
+/// Releases the writer lock, repairing an odd sequence if the writer unwound
+/// mid-frame (otherwise every reader would spin forever).
+struct WriteGuard<'a> {
+    state: &'a AnalogState,
+}
+
+impl Drop for WriteGuard<'_> {
+    fn drop(&mut self) {
+        let seq = self.state.seq.load(Ordering::Relaxed);
+        if seq & 1 != 0 {
+            self.state.seq.store(seq.wrapping_add(1), Ordering::Release);
+        }
+        self.state.writer.store(false, Ordering::Release);
+    }
 }
 
 impl Default for AnalogState {
@@ -69,13 +88,27 @@ impl AnalogState {
     pub const fn new() -> Self {
         Self {
             seq: AtomicU32::new(0),
+            writer: AtomicBool::new(false),
             values: [const { AtomicU32::new(0) }; USAGE_COUNT],
         }
+    }
+
+    /// Take the writer lock, serialising concurrent publishers.
+    fn begin_write(&self) -> WriteGuard<'_> {
+        while self
+            .writer
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        WriteGuard { state: self }
     }
 
     /// Publish one frame. Entries not present in `samples` are cleared, so a
     /// released key reads 0.0 on the very next frame.
     pub fn publish(&self, samples: &[(u16, f32)]) {
+        let _writer = self.begin_write();
         let start = self.seq.load(Ordering::Relaxed);
         // Odd sequence = writer active. A release fence keeps the data stores
         // below from being reordered before this marker.
@@ -101,6 +134,7 @@ impl AnalogState {
     /// `publish` would momentarily clear all the other held keys. A released
     /// key arrives with value 0.0, so it is cleared explicitly.
     pub fn update(&self, samples: &[(u16, f32)]) {
+        let _writer = self.begin_write();
         let start = self.seq.load(Ordering::Relaxed);
         self.seq.store(start.wrapping_add(1), Ordering::Relaxed);
         fence(Ordering::Release);
@@ -140,11 +174,11 @@ impl AnalogState {
                 continue;
             }
             let mut n = 0usize;
-            for usage in 0..USAGE_COUNT {
+            for (usage, slot) in self.values.iter().enumerate() {
                 if n >= limit {
                     break;
                 }
-                let v = f32::from_bits(self.values[usage].load(Ordering::Relaxed));
+                let v = f32::from_bits(slot.load(Ordering::Relaxed));
                 if v > 0.0 {
                     codes[n] = usage as u16;
                     values[n] = v;
@@ -409,7 +443,9 @@ pub unsafe extern "C" fn monsgeek_analog_read_full_buffer(
 /// Publish one key/value from a reader running in another thread or language.
 #[unsafe(no_mangle)]
 pub extern "C" fn monsgeek_analog_publish(code: u16, value: f32) {
-    publish_global(&[(code, value)]);
+    // One key, not a whole frame: `publish_global` would clear every other key
+    // that is currently held.
+    update_global(&[(code, value)]);
 }
 
 #[cfg(test)]
@@ -501,5 +537,66 @@ mod tests {
         ];
         let usages = keymatrix_to_usages(&data, 4);
         assert_eq!(usages, vec![0x04, 0x05, 0, 0]);
+    }
+
+    /// The C ABI publishes one key at a time. A full-frame publish would clear
+    /// every other held key on each call, so two calls must leave both set.
+    /// Only this test touches the process-wide table, so it cannot race the
+    /// others (which all use a local `AnalogState`).
+    #[test]
+    fn c_abi_publish_keeps_other_held_keys() {
+        publish_global(&[]);
+        monsgeek_analog_publish(0x04, 0.5);
+        monsgeek_analog_publish(0x05, 0.75);
+        assert_eq!(read_global(0x04), 0.5);
+        assert_eq!(read_global(0x05), 0.75);
+        publish_global(&[]);
+    }
+
+    /// Two writers must never let a reader accept a half-written frame. Each
+    /// writer publishes a complete, disjoint frame; any snapshot that is not
+    /// one of them (or empty) came from interleaved writers.
+    #[test]
+    fn concurrent_writers_never_expose_a_torn_frame() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let state = Arc::new(AnalogState::new());
+        let a = [(0x01u16, 1.0f32), (0x02, 1.0)];
+        let b = [(0x03u16, 1.0f32), (0x04, 1.0)];
+
+        let wa = {
+            let state = Arc::clone(&state);
+            thread::spawn(move || {
+                for _ in 0..20_000 {
+                    state.publish(&a);
+                }
+            })
+        };
+        let wb = {
+            let state = Arc::clone(&state);
+            thread::spawn(move || {
+                for _ in 0..20_000 {
+                    state.publish(&b);
+                }
+            })
+        };
+
+        let mut torn: Vec<Vec<u16>> = Vec::new();
+        while !wa.is_finished() || !wb.is_finished() {
+            let mut codes = [0u16; 8];
+            let mut values = [0f32; 8];
+            let n = state.snapshot_pressed(&mut codes, &mut values);
+            let got = &codes[..n];
+            if !(got.is_empty() || got == [0x01, 0x02] || got == [0x03, 0x04]) {
+                torn.push(got.to_vec());
+            }
+        }
+        wa.join().unwrap();
+        wb.join().unwrap();
+        assert!(
+            torn.is_empty(),
+            "reader accepted interleaved frames: {torn:?}"
+        );
     }
 }

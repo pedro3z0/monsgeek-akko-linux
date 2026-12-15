@@ -9,6 +9,8 @@ pub mod cmd {
     // SET commands (0x01 - 0x65)
     pub const SET_RESET: u8 = 0x01;
     pub const SET_REPORT: u8 = 0x03;
+    /// LED master on/off (0 = on, 1 = off on the FUN60 read path)
+    pub const SET_LEDONOFF: u8 = 0x05;
     pub const SET_PROFILE: u8 = 0x04;
     pub const SET_DEBOUNCE: u8 = 0x06;
     pub const SET_LEDPARAM: u8 = 0x07;
@@ -22,6 +24,16 @@ pub mod cmd {
     pub const SET_USERGIF: u8 = 0x12;
     pub const SET_FN: u8 = 0x10;
     pub const SET_SLEEPTIME: u8 = 0x11;
+    /// TFT/OLED image data (16-bit color screens)
+    pub const SET_TFT_LCD_DATA: u8 = 0x25;
+    /// OLED options (system info fields, menu)
+    pub const SET_OLED_OPTION: u8 = 0x22;
+    /// OLED language switch (`[cmd, enabled]`)
+    pub const SET_OLED_LANGUAGE: u8 = 0x27;
+    /// OLED clock fields
+    pub const SET_OLED_CLOCK: u8 = 0x28;
+    /// Screen image data (24-bit color screens)
+    pub const SET_SCREEN_24BIT_DATA: u8 = 0x29;
     pub const SET_AUTOOS_EN: u8 = 0x17;
     pub const SET_MAGNETISM_REPORT: u8 = 0x1B;
     pub const SET_MAGNETISM_CAL: u8 = 0x1C;
@@ -46,7 +58,12 @@ pub mod cmd {
     pub const GET_SLEEPTIME: u8 = 0x91;
     pub const GET_AUTOOS_EN: u8 = 0x97;
     pub const GET_KEY_MAGNETISM_MODE: u8 = 0x9D;
+    pub const GET_OLED_OPTION: u8 = 0xA2;
     pub const GET_OLED_VERSION: u8 = 0xAD;
+    /// Read back TFT/OLED image data (16-bit color)
+    pub const GET_TFT_LCD_DATA: u8 = 0xA5;
+    /// Read back screen image data (24-bit color)
+    pub const GET_SCREEN_24BIT_DATA: u8 = 0xA9;
     pub const GET_MLED_VERSION: u8 = 0xAE;
     pub const GET_MULTI_MAGNETISM: u8 = 0xE5;
     pub const GET_FEATURE_LIST: u8 = 0xE6;
@@ -103,6 +120,7 @@ pub mod cmd {
             SET_RESET => "SET_RESET",
             SET_REPORT => "SET_REPORT",
             SET_PROFILE => "SET_PROFILE",
+            SET_LEDONOFF => "SET_LEDONOFF",
             SET_DEBOUNCE => "SET_DEBOUNCE",
             SET_LEDPARAM => "SET_LEDPARAM",
             SET_SLEDPARAM => "SET_SLEDPARAM",

@@ -1380,6 +1380,7 @@ pub(in crate::tui) fn render_device_info(f: &mut Frame, app: &mut App, area: Rec
                 ),
                 Some(0) => ("< Traditional (Standard RT) >".to_string(), Color::Cyan),
                 Some(1) => ("< Continuous (Stock CRT) >".to_string(), Color::Yellow),
+                Some(2) => ("< Relative (Stock engine) >".to_string(), Color::Magenta),
                 Some(n) => (format!("< {n} >"), Color::DarkGray),
             };
             items.push((

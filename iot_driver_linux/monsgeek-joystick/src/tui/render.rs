@@ -405,20 +405,33 @@ fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
 
 /// Render help overlay
 fn render_help_overlay(frame: &mut Frame, _app: &App) {
-    let area = centered_rect(60, 50, frame.area());
+    let area = centered_rect(70, 74, frame.area());
 
     let help_text = vec![
-        Line::from("Keyboard Shortcuts"),
+        Line::from("Joystick Mapper"),
         Line::from(""),
-        Line::from("Tab / 1-3    Switch modes"),
-        Line::from("Arrow keys   Navigate"),
-        Line::from("Enter        Select/Edit"),
-        Line::from("Escape       Go back"),
-        Line::from("Space        Toggle enabled"),
-        Line::from("+/-          Adjust value"),
-        Line::from("s            Save config"),
-        Line::from("q            Quit"),
-        Line::from("?            Toggle help"),
+        Line::from("Tabs"),
+        Line::from("  1 Axes       Live axis values and key depths"),
+        Line::from("  2 Configure  Map each virtual axis to keys"),
+        Line::from("  3 Calibrate  Set the stick centre and range"),
+        Line::from(""),
+        Line::from("Per-axis settings"),
+        Line::from("  Mapping      How the two keys combine into one axis"),
+        Line::from("  +Key / -Key  Keys that push the axis up / down"),
+        Line::from("  Deadzone     Ignore small movement near the centre"),
+        Line::from("  Curve        Above 1 = finer control near the centre"),
+        Line::from("  Min / Max    Travel range used for the full scale"),
+        Line::from(""),
+        Line::from("Keyboard"),
+        Line::from("  Tab / 1-3    Switch modes"),
+        Line::from("  Arrow keys   Navigate"),
+        Line::from("  Enter        Select / edit (then press a key to bind)"),
+        Line::from("  Escape       Go back"),
+        Line::from("  Space        Toggle enabled"),
+        Line::from("  +/-          Adjust value"),
+        Line::from("  s            Save config"),
+        Line::from("  q            Quit"),
+        Line::from("  ?            Toggle help"),
     ];
 
     let block = Block::default()

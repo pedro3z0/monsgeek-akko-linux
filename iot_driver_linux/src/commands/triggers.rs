@@ -901,8 +901,12 @@ pub fn rt_flavour(keyboard: &KeyboardInterface, mode: Option<&str>) -> CommandRe
         None => {
             if native {
                 match keyboard.get_rt_flavour() {
+                    Ok(0) => println!("Rapid Trigger flavour: bounded (standard)  [engine switch]"),
                     Ok(1) => println!("Rapid Trigger flavour: continuous (CRT)  [engine switch]"),
-                    Ok(_) => println!("Rapid Trigger flavour: traditional      [engine switch]"),
+                    Ok(2) => {
+                        println!("Rapid Trigger flavour: relative (stock engine)  [engine switch]")
+                    }
+                    Ok(other) => println!("Rapid Trigger flavour: unknown {other}"),
                     Err(e) => return Err(format!("Failed to read RT flavour: {e}").into()),
                 }
             } else {

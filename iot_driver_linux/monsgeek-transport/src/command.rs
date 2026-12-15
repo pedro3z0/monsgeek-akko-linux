@@ -278,10 +278,13 @@ impl Rgb {
     pub const BLUE: Self = Self::new(0, 0, 255);
 }
 
-/// LED dazzle (rainbow cycle) on - rainbow cycling (value 7 in protocol)
-pub const DAZZLE_ON: u8 = 7;
-/// LED dazzle (rainbow cycle) off - unicolor (value 8 in protocol)
-pub const DAZZLE_OFF: u8 = 8;
+/// LED dazzle (rainbow cycle) on.
+///
+/// The vendor's `setLightSetting` uses `DAZZLE = 8` and `NORMAL = 7` in the
+/// option low nibble (and reads it back the same way), so 8 is on and 7 is off.
+pub const DAZZLE_ON: u8 = 8;
+/// LED dazzle (rainbow cycle) off.
+pub const DAZZLE_OFF: u8 = 7;
 /// Maximum speed value (5 levels: 0-4)
 pub const SPEED_MAX: u8 = 4;
 /// Maximum brightness value (4 levels: 0-4)
@@ -308,6 +311,9 @@ pub struct SetLedParams {
     pub color: Rgb,
     pub dazzle: bool,
     pub layer: u8, // For UserPicture mode
+    /// Effect-specific option index (wave direction, music style, ...). Goes
+    /// in the option high nibble for non-UserPicture modes.
+    pub effect_option: u8,
 }
 
 impl Default for SetLedParams {
@@ -319,6 +325,7 @@ impl Default for SetLedParams {
             color: Rgb::WHITE,
             dazzle: false,
             layer: 0,
+            effect_option: 0,
         }
     }
 }
@@ -362,6 +369,11 @@ impl SetLedParams {
         self.layer = layer;
         self
     }
+
+    pub fn effect_option(mut self, option: u8) -> Self {
+        self.effect_option = option & 0x0F;
+        self
+    }
 }
 
 impl HidCommand for SetLedParams {
@@ -376,9 +388,17 @@ impl HidCommand for SetLedParams {
         let (option, r, g, b) = if self.mode == LedMode::UserPicture {
             // UserPicture: option = layer << 4, fixed color (0, 200, 200)
             (self.layer << 4, 0, 200, 200)
+        } else if self.mode == LedMode::ScreenSync {
+            // The vendor forces the option byte to 0 for screen-colour mode.
+            (0, self.color.r, self.color.g, self.color.b)
         } else {
             let opt = if self.dazzle { DAZZLE_ON } else { DAZZLE_OFF };
-            (opt, self.color.r, self.color.g, self.color.b)
+            (
+                (self.effect_option << 4) | opt,
+                self.color.r,
+                self.color.g,
+                self.color.b,
+            )
         };
 
         vec![
@@ -2556,6 +2576,31 @@ mod tests {
         assert_eq!(data[4], 255); // R
         assert_eq!(data[5], 0); // G
         assert_eq!(data[6], 128); // B
+    }
+
+    /// The vendor's option nibble is 8 = dazzle, 7 = normal. Getting this
+    /// backwards flips the web UI's rainbow switch.
+    #[test]
+    fn dazzle_wire_values_match_the_vendor() {
+        assert_eq!(DAZZLE_ON, 8);
+        assert_eq!(DAZZLE_OFF, 7);
+        let on = SetLedParams::new().dazzle(true).to_data();
+        let off = SetLedParams::new().dazzle(false).to_data();
+        assert_eq!(on[3] & 0x0F, 8);
+        assert_eq!(off[3] & 0x0F, 7);
+        // Effect option lives in the high nibble alongside dazzle.
+        let opted = SetLedParams::new().effect_option(2).dazzle(true).to_data();
+        assert_eq!(opted[3], 0x28);
+    }
+
+    #[test]
+    fn screen_color_mode_forces_option_zero() {
+        let data = SetLedParams::new()
+            .mode(LedMode::ScreenSync)
+            .dazzle(true)
+            .effect_option(3)
+            .to_data();
+        assert_eq!(data[3], 0);
     }
 
     #[test]

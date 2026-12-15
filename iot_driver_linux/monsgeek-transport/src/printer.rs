@@ -841,8 +841,10 @@ fn decode_utf16le(data: &[u8]) -> Option<String> {
     }
 
     let u16_iter = data
-        .chunks_exact(2)
-        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]));
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|chunk| u16::from_le_bytes(*chunk));
 
     let decoded: String = char::decode_utf16(u16_iter)
         .take_while(|r| r.as_ref().map(|&c| c != '\0').unwrap_or(false))

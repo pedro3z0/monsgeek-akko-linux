@@ -422,6 +422,9 @@ impl App {
         let display_key_count = crate::device_loader::display_key_count(db_key_count, matrix_db);
 
         let mut kb = KeyboardInterface::new(flow_transport, key_count, has_magnetism, protocol);
+        if let Some(max) = device_info.as_ref().and_then(|d| d.max_travel_mm()) {
+            kb.set_max_travel_mm(max);
+        }
         let (polling_rate_support, polling_rates) =
             resolve_polling_rate(device_id, vid, pid, transport_info.transport_type);
         kb.set_polling_rates(polling_rates.to_vec());
@@ -602,6 +605,9 @@ impl App {
 
                 let mut kb =
                     KeyboardInterface::new(flow_transport, key_count, has_magnetism, protocol);
+                if let Some(max) = device_info.as_ref().and_then(|d| d.max_travel_mm()) {
+                    kb.set_max_travel_mm(max);
+                }
                 let (polling_rate_support, polling_rates) =
                     resolve_polling_rate(device_id, vid, pid, transport_info.transport_type);
                 kb.set_polling_rates(polling_rates.to_vec());

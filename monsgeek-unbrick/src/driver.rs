@@ -486,7 +486,7 @@ unsafe fn create_catalog_inner(
 
     // Build SIP_INDIRECT_DATA for the INF file (non-PE type)
     let mut hash_buf = hash;
-    log(&format!("    Hash ({} bytes): {}", hash_buf.len(), &hash_hex));
+    log(&format!("    Hash ({} bytes): {}", hash_buf.len(), hash_hex));
 
     let mut sip_data = SIP_INDIRECT_DATA {
         Data: CRYPT_ATTRIBUTE_TYPE_VALUE {

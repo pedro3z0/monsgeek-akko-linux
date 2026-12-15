@@ -7,14 +7,15 @@ pub mod error;
 pub mod hid_codes;
 pub mod led;
 pub mod magnetism;
+pub mod screen;
 pub mod settings;
 pub mod sync;
 
 pub use error::KeyboardError;
-pub use led::{LedMode, LedParams, RgbColor};
+pub use led::{LedMode, LedParams, RgbColor, SideLedMode};
 pub use magnetism::{
     DksAction, DksBinding, DksConfig, DksPhase, KeyDepthEvent, KeyMode, KeyTriggerSettings,
-    KeyTriggerSettingsDetail, ModeByte, TravelDepth, TriggerSettings,
+    KeyTriggerSettingsDetail, MagnetismMode, ModeByte, TravelDepth, TriggerSettings,
 };
 pub use settings::{
     BatteryInfo, FeatureList, FirmwareVersion, KeyboardOptions, PollingRate, Precision,
@@ -171,25 +172,53 @@ pub struct BenchmarkTelemetry {
 }
 
 impl BenchmarkTelemetry {
-    /// Convert cycles @ 216 MHz (AT32F405 verified HCLK) to microseconds (µs)
+    /// Clock used to convert DWT cycles to time.
+    ///
+    /// The image has no clock constant; this value was measured on the FUN60
+    /// from DWT cycles over a host-timed window (216.36 MHz, see
+    /// `docs/STABILITY_REVIEW.md`). Raw cycle fields are exposed so the numbers
+    /// can be recomputed for another HCLK.
+    pub const ASSUMED_CLOCK_HZ: f64 = 216_000_000.0;
+
+    /// Convert cycles at [`Self::ASSUMED_CLOCK_HZ`] to microseconds (µs)
     pub fn min_us(&self) -> f64 {
-        self.min_cycles as f64 / 216.0
+        self.min_us_at(Self::ASSUMED_CLOCK_HZ)
     }
     pub fn max_us(&self) -> f64 {
-        self.max_cycles as f64 / 216.0
+        self.max_us_at(Self::ASSUMED_CLOCK_HZ)
     }
     pub fn last_us(&self) -> f64 {
-        self.last_cycles as f64 / 216.0
+        self.last_us_at(Self::ASSUMED_CLOCK_HZ)
     }
     pub fn avg_us(&self) -> f64 {
-        self.avg_cycles as f64 / 216.0
+        self.avg_us_at(Self::ASSUMED_CLOCK_HZ)
     }
     pub fn jitter_us(&self) -> f64 {
-        (self.max_cycles.saturating_sub(self.min_cycles)) as f64 / 216.0
+        self.jitter_us_at(Self::ASSUMED_CLOCK_HZ)
     }
     pub fn freq_hz(&self) -> f64 {
+        self.freq_hz_at(Self::ASSUMED_CLOCK_HZ)
+    }
+
+    // Same conversions for another HCLK, for the `--clock-mhz` override.
+    pub fn min_us_at(&self, clock_hz: f64) -> f64 {
+        self.min_cycles as f64 / (clock_hz / 1e6)
+    }
+    pub fn max_us_at(&self, clock_hz: f64) -> f64 {
+        self.max_cycles as f64 / (clock_hz / 1e6)
+    }
+    pub fn last_us_at(&self, clock_hz: f64) -> f64 {
+        self.last_cycles as f64 / (clock_hz / 1e6)
+    }
+    pub fn avg_us_at(&self, clock_hz: f64) -> f64 {
+        self.avg_cycles as f64 / (clock_hz / 1e6)
+    }
+    pub fn jitter_us_at(&self, clock_hz: f64) -> f64 {
+        (self.max_cycles.saturating_sub(self.min_cycles)) as f64 / (clock_hz / 1e6)
+    }
+    pub fn freq_hz_at(&self, clock_hz: f64) -> f64 {
         if self.avg_cycles > 0 {
-            216_000_000.0 / self.avg_cycles as f64
+            clock_hz / self.avg_cycles as f64
         } else {
             0.0
         }
@@ -221,6 +250,10 @@ pub struct KeyboardInterface {
     /// Polling rates this model accepts, from the device database.
     /// Empty means unknown, in which case no restriction is applied.
     polling_rates: Vec<u16>,
+    /// Full travel in millimetres from the device database (vendor
+    /// `travelSetting.travel.max`), when the model defines it. Overrides the
+    /// per-device-id fallback in [`Self::max_travel_mm`].
+    travel_max_mm: Option<f32>,
     /// Profile every keymatrix / Fn read and write operates on.
     ///
     /// Resolved at connect from the board's own active profile, or forced by the
@@ -240,6 +273,10 @@ pub struct KeyboardInterface {
     /// single on/off switch, so the last one off must not disable it while
     /// another (web monitor, gamepad, analog SDK) is still reading.
     depth_users: AtomicU32,
+    /// Serializes the refcount change and the enable/disable report, so a
+    /// concurrent start cannot enable the stream after the last stop disabled
+    /// it (or vice versa).
+    depth_lock: std::sync::Mutex<()>,
 }
 
 /// Userpic flash slots: the firmware keeps them in one 2 KB sector at 384 bytes each.
@@ -295,11 +332,13 @@ impl KeyboardInterface {
             matrix_defaults: Vec::new(),
             non_analog_positions: Vec::new(),
             polling_rates: Vec::new(),
+            travel_max_mm: None,
             active_profile: AtomicU8::new(0),
             commands: protocol.commands(),
             last_mag_commit: Mutex::new(None),
             last_rate_write: Mutex::new(None),
             depth_users: AtomicU32::new(0),
+            depth_lock: std::sync::Mutex::new(()),
         }
     }
 
@@ -314,10 +353,10 @@ impl KeyboardInterface {
             .lock()
             .ok()
             .and_then(|guard| guard.map(|t| t.elapsed()));
-        if let Some(el) = elapsed {
-            if el < min_wait {
-                std::thread::sleep(min_wait - el);
-            }
+        if let Some(el) = elapsed
+            && el < min_wait
+        {
+            std::thread::sleep(min_wait - el);
         }
     }
 
@@ -341,9 +380,21 @@ impl KeyboardInterface {
     /// configured beyond the point it can physically reach (it would never
     /// actuate). Other boards keep the protocol's 4.0 mm maximum.
     pub fn max_travel_mm(&self) -> f32 {
+        if let Some(mm) = self.travel_max_mm {
+            return mm;
+        }
         match self.get_device_id() {
             Ok(2304) => 3.4,
             _ => 4.0,
+        }
+    }
+
+    /// Set the full travel from the device database. The vendor records it as
+    /// `travelSetting.travel.max` per model, which is more reliable than the
+    /// per-device-id fallback (most boards are not 4.0 mm).
+    pub fn set_max_travel_mm(&mut self, mm: f32) {
+        if mm.is_finite() && mm > 0.0 {
+            self.travel_max_mm = Some(mm);
         }
     }
 
@@ -555,6 +606,33 @@ impl KeyboardInterface {
 
     // === LED Control ===
 
+    /// Read the master LED switch (`0x85`).
+    ///
+    /// The wire value is inverted: `0` means the LEDs are on (verified on the
+    /// FUN60 Pro, whose LEDs are lit while the reply is 0). Returns `true`
+    /// when the LEDs are on.
+    pub fn get_led_on(&self) -> Result<bool, KeyboardError> {
+        let resp = self
+            .transport
+            .query_command(cmd::GET_LEDONOFF, &[], ChecksumType::Bit7)?;
+        if resp.len() < 2 || resp[0] != cmd::GET_LEDONOFF {
+            return Err(KeyboardError::UnexpectedResponse(
+                "Invalid LED on/off response".into(),
+            ));
+        }
+        Ok(resp[1] == 0)
+    }
+
+    /// Set the master LED switch (`0x05`), using the same inverted encoding.
+    pub fn set_led_on(&self, on: bool) -> Result<(), KeyboardError> {
+        self.transport.send_command(
+            cmd::SET_LEDONOFF,
+            &[u8::from(!on)],
+            ChecksumType::Bit7,
+        )?;
+        Ok(())
+    }
+
     /// Get current LED parameters
     pub fn get_led_params(&self) -> Result<LedParams, KeyboardError> {
         let resp: TransportLedParamsResponse = self.transport.query(&QueryLedParams::default())?;
@@ -741,6 +819,57 @@ impl KeyboardInterface {
         Ok(())
     }
 
+    /// Read the "auto-detect operating system" setting (`0x97`).
+    pub fn get_auto_os(&self) -> Result<bool, KeyboardError> {
+        let resp = self
+            .transport
+            .query_command(cmd::GET_AUTOOS_EN, &[], ChecksumType::Bit7)?;
+        if resp.len() < 2 || resp[0] != cmd::GET_AUTOOS_EN {
+            return Err(KeyboardError::UnexpectedResponse(
+                "Invalid auto-OS response".into(),
+            ));
+        }
+        Ok(resp[1] == 1)
+    }
+
+    /// Enable or disable automatic OS detection (`0x17`).
+    pub fn set_auto_os(&self, enabled: bool) -> Result<(), KeyboardError> {
+        self.transport.send_command(
+            cmd::SET_AUTOOS_EN,
+            &[u8::from(enabled)],
+            ChecksumType::Bit7,
+        )?;
+        Ok(())
+    }
+
+    /// Read the global magnetic response preset (`0x9D`).
+    ///
+    /// Distinct from per-key trigger data: the vendor UI presents these as
+    /// Comfort / Sensitive / Gaming / Custom profiles for the Hall curve.
+    pub fn get_magnetism_mode(&self) -> Result<MagnetismMode, KeyboardError> {
+        let resp = self
+            .transport
+            .query_command(cmd::GET_KEY_MAGNETISM_MODE, &[], ChecksumType::Bit7)?;
+        if resp.len() < 2 || resp[0] != cmd::GET_KEY_MAGNETISM_MODE {
+            return Err(KeyboardError::UnexpectedResponse(
+                "Invalid magnetism mode response".into(),
+            ));
+        }
+        MagnetismMode::from_u8(resp[1]).ok_or_else(|| {
+            KeyboardError::UnexpectedResponse(format!("Unknown magnetism mode {}", resp[1]))
+        })
+    }
+
+    /// Select the global magnetic response preset (`0x1D`).
+    pub fn set_magnetism_mode(&self, mode: MagnetismMode) -> Result<(), KeyboardError> {
+        self.transport.send_command(
+            cmd::SET_KEY_MAGNETISM_MODE,
+            &[mode.to_u8()],
+            ChecksumType::Bit7,
+        )?;
+        Ok(())
+    }
+
     // === Feature List ===
 
     /// Get device feature list (precision, capabilities)
@@ -780,6 +909,53 @@ impl KeyboardInterface {
     }
 
     // === Side LED (Sidelight) ===
+
+    /// Read the side strip with its own mode enum and raw option byte.
+    ///
+    /// Returns `(mode, brightness, speed, option, color)`. `option` packs the
+    /// effect option in the high nibble and dazzle in the low nibble.
+    pub fn get_side_led_raw(
+        &self,
+    ) -> Result<(SideLedMode, u8, u8, u8, RgbColor), KeyboardError> {
+        let resp = self
+            .transport
+            .query_command(cmd::GET_SLEDPARAM, &[], ChecksumType::Bit7)?;
+        if resp.len() < 8 || resp[0] != cmd::GET_SLEDPARAM {
+            return Err(KeyboardError::UnexpectedResponse(
+                "Invalid side LED params response".into(),
+            ));
+        }
+        Ok((
+            SideLedMode::from_u8(resp[1]).unwrap_or_default(),
+            resp[3],
+            resp[2], // side speed is NOT inverted
+            resp[4],
+            RgbColor::new(resp[5], resp[6], resp[7]),
+        ))
+    }
+
+    /// Write the side strip using its compact mode enum.
+    pub fn set_side_led_raw(
+        &self,
+        mode: SideLedMode,
+        brightness: u8,
+        speed: u8,
+        option: u8,
+        color: RgbColor,
+    ) -> Result<(), KeyboardError> {
+        let data = [
+            mode.to_u8(),
+            speed.min(led::SPEED_MAX),
+            brightness.min(led::BRIGHTNESS_MAX),
+            option,
+            color.r,
+            color.g,
+            color.b,
+        ];
+        self.transport
+            .send_command(cmd::SET_SLEDPARAM, &data, ChecksumType::Bit8)?;
+        Ok(())
+    }
 
     /// Get side LED parameters
     pub fn get_side_led_params(&self) -> Result<LedParams, KeyboardError> {
@@ -903,6 +1079,119 @@ impl KeyboardInterface {
         Ok(data)
     }
 
+    // === Screen / TFT ===
+
+    /// Handshake before a screen write: the vendor app issues the matching
+    /// GET command with the frame header, data length and rectangle, and
+    /// expects the device to answer `1`. The rectangle is
+    /// `(left, top, right, bottom)` with right/bottom exclusive (width/height).
+    pub fn prepare_screen_frame(
+        &self,
+        mode: crate::screen::ScreenColorMode,
+        current_frame: u8,
+        frame_num: u8,
+        frame_delay: u8,
+        data_len: usize,
+        rect: (u16, u16, u16, u16),
+    ) -> Result<bool, KeyboardError> {
+        let (cmd_byte, data) = crate::screen::encode_prepare_request(
+            mode,
+            current_frame,
+            frame_num,
+            frame_delay,
+            data_len,
+            rect,
+        );
+        let resp = self
+            .transport
+            .query_command(cmd_byte, &data, ChecksumType::Bit7)?;
+        Ok(resp.get(1).copied().unwrap_or(0) == 1)
+    }
+
+    /// Upload one screen frame (16- or 24-bit image) as the vendor's 56-byte
+    /// pages. Returns how many pages were sent.
+    ///
+    /// `data` is one raw frame in row-major pixel order (`w * h * bpp` bytes);
+    /// `frame_num` is the animation length and `frame_delay` its per-frame
+    /// delay. The device's own `screen` metadata supplies the geometry.
+    pub fn write_screen_frame(
+        &self,
+        mode: crate::screen::ScreenColorMode,
+        data: &[u8],
+        current_frame: u8,
+        frame_num: u8,
+        frame_delay: u8,
+    ) -> Result<usize, KeyboardError> {
+        let pages = crate::screen::encode_screen_pages(
+            mode,
+            data,
+            current_frame,
+            frame_num,
+            frame_delay,
+        );
+        let count = pages.len();
+        for page in pages {
+            self.transport.send_command_with_delay(
+                page.command,
+                &page.to_command_data(),
+                ChecksumType::Bit7,
+                2,
+            )?;
+        }
+        Ok(count)
+    }
+
+    /// Set the screen's clock. Fields are written at the vendor offsets.
+    pub fn set_oled_clock(
+        &self,
+        year: u16,
+        month: u8,
+        day: u8,
+        hour: u8,
+        minute: u8,
+        second: u8,
+    ) -> Result<(), KeyboardError> {
+        let data = crate::screen::encode_oled_clock(year, month, day, hour, minute, second)
+            .map_err(KeyboardError::InvalidParameter)?;
+        self.transport
+            .send_command(cmd::SET_OLED_CLOCK, &data, ChecksumType::Bit7)?;
+        Ok(())
+    }
+
+    /// Write the host system-info fields the OLED can display (`0x22`).
+    pub fn set_oled_sysinfo(
+        &self,
+        info: &crate::screen::OledSysInfo,
+    ) -> Result<(), KeyboardError> {
+        let data = crate::screen::encode_oled_sysinfo(info);
+        self.transport
+            .send_command(cmd::SET_OLED_OPTION, &data, ChecksumType::Bit7)?;
+        Ok(())
+    }
+
+    /// Toggle the OLED language switch (`0x27`, one byte).
+    pub fn set_oled_language(&self, enabled: bool) -> Result<(), KeyboardError> {
+        self.transport.send_command(
+            cmd::SET_OLED_LANGUAGE,
+            &[u8::from(enabled)],
+            ChecksumType::Bit7,
+        )?;
+        Ok(())
+    }
+
+    /// Read the OLED/TFT firmware version (`0xAD`, u16 LE).
+    pub fn get_oled_version(&self) -> Result<u16, KeyboardError> {
+        let resp = self
+            .transport
+            .query_command(cmd::GET_OLED_VERSION, &[], ChecksumType::Bit7)?;
+        if resp.len() < 3 || resp[0] != cmd::GET_OLED_VERSION {
+            return Err(KeyboardError::UnexpectedResponse(
+                "Invalid OLED version response".into(),
+            ));
+        }
+        Ok(u16::from_le_bytes([resp[1], resp[2]]))
+    }
+
     // === Magnetism / Hall Effect ===
 
     /// Start magnetism (key depth) reporting.
@@ -916,12 +1205,16 @@ impl KeyboardInterface {
                 "Device does not have Hall Effect switches".into(),
             ));
         }
+        let _guard = self
+            .depth_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let prev = self.depth_users.fetch_add(1, Ordering::SeqCst);
-        if prev == 0 {
-            if let Err(e) = self.transport.send(&SetMagnetismReport::enable()) {
-                self.depth_users.fetch_sub(1, Ordering::SeqCst);
-                return Err(e.into());
-            }
+        if prev == 0
+            && let Err(e) = self.transport.send(&SetMagnetismReport::enable())
+        {
+            self.depth_users.fetch_sub(1, Ordering::SeqCst);
+            return Err(e.into());
         }
         Ok(())
     }
@@ -931,12 +1224,14 @@ impl KeyboardInterface {
         if !self.has_magnetism {
             return Ok(());
         }
-        let prev = self
-            .depth_users
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                Some(n.saturating_sub(1))
-            })
-            .unwrap_or(0);
+        let _guard = self
+            .depth_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.depth_users.load(Ordering::SeqCst) == 0 {
+            return Ok(());
+        }
+        let prev = self.depth_users.fetch_sub(1, Ordering::SeqCst);
         if prev == 1 {
             self.transport.send(&SetMagnetismReport::disable())?;
         }
@@ -1038,6 +1333,7 @@ impl KeyboardInterface {
     /// Magnetism queries use a multi-page protocol:
     /// - Send: [sub_cmd, flag=1, page]
     /// - Response doesn't echo command, data starts at byte 0
+    ///
     /// Public so diagnostics can dump a raw table when a parsed read looks wrong.
     pub fn get_magnetism(&self, sub_cmd: u8, num_pages: usize) -> Result<Vec<u8>, KeyboardError> {
         Self::wait_since(&self.last_mag_commit, MAGNETISM_READ_GATE);
@@ -1063,6 +1359,32 @@ impl KeyboardInterface {
 
     /// Get all trigger settings
     pub fn get_all_triggers(&self) -> Result<TriggerSettings, KeyboardError> {
+        // Fail closed: an unreadable identity is not evidence that 0xFB is safe.
+        let top_supported = self.get_version().map(|v| v.raw >= 1024).unwrap_or(false)
+            || self.get_patch_info().map(|p| p.is_some()).unwrap_or(false);
+        self.get_all_triggers_with_top_support(top_supported)
+    }
+
+    /// Get all trigger settings when the caller already knows whether the top
+    /// deadzone (`0xFB`) is safe to read.
+    ///
+    /// Saves the two identity round trips `get_all_triggers` needs on every
+    /// snapshot; callers that cached the version/patch info should use this.
+    pub fn get_all_triggers_with_top_support(
+        &self,
+        top_supported: bool,
+    ) -> Result<TriggerSettings, KeyboardError> {
+        self.get_all_triggers_with_options(top_supported, true, true)
+    }
+
+    /// Like [`Self::get_all_triggers_with_top_support`], but the caller can
+    /// skip the deadzone pages when it has them cached.
+    pub fn get_all_triggers_with_options(
+        &self,
+        top_supported: bool,
+        read_deadzones: bool,
+        read_rt_sensitivity: bool,
+    ) -> Result<TriggerSettings, KeyboardError> {
         if !self.has_magnetism {
             return Err(KeyboardError::NotSupported(
                 "Device does not have Hall Effect switches".into(),
@@ -1081,17 +1403,25 @@ impl KeyboardInterface {
         // Travel values use 2 bytes per key (16-bit little-endian)
         let press = self.get_magnetism(mag_cmd::PRESS_TRAVEL, pages_u16)?;
         let lift = self.get_magnetism(mag_cmd::LIFT_TRAVEL, pages_u16)?;
-        let rt_press = self.get_magnetism(mag_cmd::RT_PRESS, pages_u16)?;
-        let rt_lift = self.get_magnetism(mag_cmd::RT_LIFT, pages_u16)?;
+        let rt_press = if read_rt_sensitivity {
+            self.get_magnetism(mag_cmd::RT_PRESS, pages_u16)?
+        } else {
+            Vec::new()
+        };
+        let rt_lift = if read_rt_sensitivity {
+            self.get_magnetism(mag_cmd::RT_LIFT, pages_u16)?
+        } else {
+            Vec::new()
+        };
 
         // Deadzones - top deadzone requires firmware >= 1024 or patched firmware
-        let bottom_dz = self
-            .get_magnetism(mag_cmd::BOTTOM_DEADZONE, pages_u16)
-            .unwrap_or_default();
-        // Fail closed: an unreadable identity is not evidence that 0xFB is safe.
-        let top_dz = if self.get_version().map(|v| v.raw >= 1024).unwrap_or(false)
-            || self.get_patch_info().map(|p| p.is_some()).unwrap_or(false)
-        {
+        let bottom_dz = if read_deadzones {
+            self.get_magnetism(mag_cmd::BOTTOM_DEADZONE, pages_u16)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let top_dz = if read_deadzones && top_supported {
             self.get_magnetism(mag_cmd::TOP_DEADZONE, pages_u16)
                 .unwrap_or_default()
         } else {
@@ -1184,10 +1514,18 @@ impl KeyboardInterface {
             }
             return Ok(());
         }
+        self.set_magnetism_u8_paged(sub_cmd, &values[..kc])
+    }
+
+    /// Paged u8 write, always using the whole-table form.
+    ///
+    /// Kept separate from [`Self::set_magnetism_u8`] because the switch-type
+    /// table (`0xFC`) is only written paged by the vendor app, even on boards
+    /// where the travel tables need the per-key form.
+    fn set_magnetism_u8_paged(&self, sub_cmd: u8, values: &[u8]) -> Result<(), KeyboardError> {
         const PAGE_SIZE: usize = 56;
-        let bytes = &values[..kc];
-        let num_pages = bytes.len().div_ceil(PAGE_SIZE);
-        for (page, chunk) in bytes.chunks(PAGE_SIZE).enumerate() {
+        let num_pages = values.len().div_ceil(PAGE_SIZE);
+        for (page, chunk) in values.chunks(PAGE_SIZE).enumerate() {
             let is_last = page == num_pages - 1;
             let pkt = SetMultiMagnetismCommand {
                 header: SetMultiMagnetismHeader::paged(sub_cmd, page as u8, is_last),
@@ -1399,6 +1737,59 @@ impl KeyboardInterface {
         Ok(())
     }
 
+    /// Positions in the full keymatrix table (126 × 4 bytes).
+    pub const KEYMATRIX_TABLE_POSITIONS: usize = 126;
+    /// Bytes in the full keymatrix table.
+    pub const KEYMATRIX_TABLE_BYTES: usize = Self::KEYMATRIX_TABLE_POSITIONS * 4;
+
+    /// Write a whole keymatrix layer with the vendor's paged form
+    /// (`SET_KEYMATRIX 0x0A`: 9 pages of 56 bytes).
+    ///
+    /// Header: `[profile*4 + layer, 0xF8, 1, page, 0, 0, checksum]`. This is the
+    /// bulk path the vendor app uses for a complete layer; it replaces 126
+    /// per-key writes with nine reports.
+    pub fn set_keymatrix_paged(
+        &self,
+        profile: Profile,
+        layer: KeymatrixLayer,
+        data: &[u8],
+    ) -> Result<(), KeyboardError> {
+        const PAGE: usize = 56;
+        const PAGES: usize = 9;
+        if data.len() < Self::KEYMATRIX_TABLE_BYTES {
+            return Err(KeyboardError::InvalidParameter(format!(
+                "keymatrix table needs {} bytes, got {}",
+                Self::KEYMATRIX_TABLE_BYTES,
+                data.len()
+            )));
+        }
+        for page in 0..PAGES {
+            let chunk = &data[page * PAGE..(page + 1) * PAGE];
+            let mut payload = Vec::with_capacity(7 + PAGE);
+            payload.extend_from_slice(&[
+                profile.get() * 4 + layer.get(),
+                0xF8,
+                1,
+                page as u8,
+                0,
+                0,
+                0, // checksum slot
+            ]);
+            payload.extend_from_slice(chunk);
+            self.transport.send_command_with_delay(
+                cmd::SET_KEYMATRIX,
+                &payload,
+                ChecksumType::Bit7,
+                if page == PAGES - 1 {
+                    MAGNETISM_SETTLE_MS
+                } else {
+                    5
+                },
+            )?;
+        }
+        Ok(())
+    }
+
     /// Apply a full DKS configuration: mode, travel, trigger modes, and four combos.
     ///
     /// Sets the key's base mode to DKS (preserving any existing RT flag unless
@@ -1577,6 +1968,66 @@ impl KeyboardInterface {
         self.set_magnetism_u16(mag_cmd::TOP_DEADZONE, &values)
     }
 
+    // === Switch / Axis Type (0xFC) ===
+
+    /// Matrix positions in the switch-type table: two 64-byte pages, matching
+    /// the vendor app's `_getMulitMagnetismCMD(252, 2)`.
+    pub const AXIS_TYPE_POSITIONS: usize = 128;
+
+    /// Read the per-position switch type indices (`0xFC`, one byte each).
+    ///
+    /// Values index [`crate::magnetism::SWITCH_TYPES`], not the device's
+    /// `supportedSwitchTypes` array.
+    pub fn get_axis_types(&self) -> Result<Vec<u8>, KeyboardError> {
+        let raw = self.get_magnetism(mag_cmd::SWITCH_TYPE, 2)?;
+        if raw.len() < Self::AXIS_TYPE_POSITIONS {
+            return Err(KeyboardError::UnexpectedResponse(format!(
+                "switch-type table is {} bytes, expected {}",
+                raw.len(),
+                Self::AXIS_TYPE_POSITIONS
+            )));
+        }
+        Ok(raw[..Self::AXIS_TYPE_POSITIONS].to_vec())
+    }
+
+    /// Write the whole switch-type table (`0xFC`), committing on the last page.
+    pub fn set_axis_types(&self, values: &[u8]) -> Result<(), KeyboardError> {
+        if values.len() < Self::AXIS_TYPE_POSITIONS {
+            return Err(KeyboardError::InvalidParameter(format!(
+                "switch-type table needs {} values, got {}",
+                Self::AXIS_TYPE_POSITIONS,
+                values.len()
+            )));
+        }
+        if let Some(&bad) = values[..Self::AXIS_TYPE_POSITIONS]
+            .iter()
+            .find(|&&v| crate::magnetism::switch_type_name(v).is_none())
+        {
+            return Err(KeyboardError::InvalidParameter(format!(
+                "unknown switch type index {bad} (not in the vendor table)"
+            )));
+        }
+        self.set_magnetism_u8_paged(mag_cmd::SWITCH_TYPE, &values[..Self::AXIS_TYPE_POSITIONS])
+    }
+
+    /// Change one position's switch type, preserving every other entry.
+    pub fn set_axis_type_key(&self, key_index: u8, switch_type: u8) -> Result<(), KeyboardError> {
+        if key_index as usize >= Self::AXIS_TYPE_POSITIONS {
+            return Err(KeyboardError::InvalidParameter(format!(
+                "switch-type position {key_index} out of range (max {})",
+                Self::AXIS_TYPE_POSITIONS - 1
+            )));
+        }
+        if crate::magnetism::switch_type_name(switch_type).is_none() {
+            return Err(KeyboardError::InvalidParameter(format!(
+                "unknown switch type index {switch_type}"
+            )));
+        }
+        let mut values = self.get_axis_types()?;
+        values[key_index as usize] = switch_type;
+        self.set_axis_types(&values)
+    }
+
     // === Extended LED Control ===
 
     /// Set LED mode with full parameters
@@ -1653,6 +2104,7 @@ impl KeyboardInterface {
     /// required — for example, blanking LEDs before entering Turbo mode: sending
     /// `option=0x00` with `brightness=0, RGB=(0,0,0)` reliably cuts all PWM output,
     /// whereas `DAZZLE_OFF=0x08` can trigger a cyan palette fallback on this firmware.
+    #[allow(clippy::too_many_arguments)] // one field per LED wire parameter
     pub fn set_led_raw_option(
         &self,
         mode: u8,
@@ -1697,8 +2149,10 @@ impl KeyboardInterface {
         color: Option<(u8, u8, u8)>,
     ) -> Result<(), KeyboardError> {
         let (low, r, g, b) = match color {
-            Some((r, g, b)) => (4u8, r, g, b),  // solid custom color
-            None => (led::DAZZLE_OFF, 0, 0, 0), // built-in rainbow cycle
+            Some((r, g, b)) => (4u8, r, g, b), // solid custom color
+            // The vendor uses 4 (not NORMAL/DAZZLE) for the built-in music
+            // colour cycle when no solid colour is selected.
+            None => (4u8, 0, 0, 0),
         };
         let data = [
             mode,
@@ -1711,6 +2165,42 @@ impl KeyboardInterface {
         ];
         self.transport
             .send_command(cmd::SET_LEDPARAM, &data, ChecksumType::Bit8)?;
+        Ok(())
+    }
+
+    /// Stream 16 music-visualizer band levels to the firmware.
+    ///
+    /// USB reads 16 full bytes at payload offset 7; the dongle/BLE branch
+    /// reads nibble-packed pairs starting immediately after the command and
+    /// rejects nibbles >= 6, so it uses no checksum.
+    pub fn set_audio_viz_levels(&self, levels: &[u8; 16]) -> Result<(), KeyboardError> {
+        if self.is_wireless() {
+            let mut payload = [0u8; 11];
+            for (i, byte) in payload.iter_mut().enumerate() {
+                let lo = levels.get(i * 2).copied().unwrap_or(0).min(5);
+                let hi = levels.get(i * 2 + 1).copied().unwrap_or(0).min(5);
+                *byte = (hi << 4) | lo;
+            }
+            self.transport.send_command_with_delay(
+                cmd::SET_AUDIO_VIZ,
+                &payload,
+                ChecksumType::None,
+                0,
+            )?;
+        } else {
+            // [6 zero params][checksum slot][16 band bytes]; the transport
+            // fills the checksum.
+            let mut data = [0u8; 23];
+            for (i, &level) in levels.iter().enumerate() {
+                data[7 + i] = level.min(6);
+            }
+            self.transport.send_command_with_delay(
+                cmd::SET_AUDIO_VIZ,
+                &data,
+                ChecksumType::Bit7,
+                0,
+            )?;
+        }
         Ok(())
     }
 
@@ -1865,9 +2355,11 @@ impl KeyboardInterface {
                 self.transport
                     .query_raw(cmd::GET_RAW_ADC, &[col, row], ChecksumType::Bit7)?;
             let values: Vec<u16> = response
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .take(8)
+                .map(|c| u16::from_le_bytes(*c))
                 .collect();
             if values.len() == 8 && values.iter().all(|&v| v <= 4095) {
                 return Ok(values);
@@ -1902,6 +2394,40 @@ impl KeyboardInterface {
         let resp = self
             .transport
             .query_command(cmd_byte, data, ChecksumType::Bit7)?;
+        Ok(resp)
+    }
+
+    /// On-device macro recording control (`0xEB`, patch-only).
+    ///
+    /// `action`: 0 start, 1 stop, 2 clear, 4 status. Returns
+    /// `(active_or_status, event_count)`.
+    pub fn record_control(&self, action: u8) -> Result<(u8, u16), KeyboardError> {
+        let resp = self
+            .transport
+            .query_command(0xEB, &[action], ChecksumType::Bit7)?;
+        if resp.len() < 4 || resp[0] != 0xEB {
+            return Err(KeyboardError::UnexpectedResponse(
+                "Invalid recording control response".into(),
+            ));
+        }
+        Ok((resp[1], u16::from_le_bytes([resp[2], resp[3]])))
+    }
+
+    /// Read one 64-byte page of recorded events (`0xEB` sub-command 3).
+    pub fn record_read_page(&self, page: u8) -> Result<Vec<u8>, KeyboardError> {
+        self.transport
+            .query_raw(0xEB, &[3, page], ChecksumType::Bit7)
+            .map_err(Into::into)
+    }
+
+    /// Send a raw command and accept any non-empty reply (no command echo).
+    ///
+    /// For paged/no-echo responses such as the calibration-flash dump
+    /// (`0xE9`), where the first payload byte is data rather than an echo.
+    pub fn query_raw_data(&self, cmd_byte: u8, data: &[u8]) -> Result<Vec<u8>, KeyboardError> {
+        let resp = self
+            .transport
+            .query_raw(cmd_byte, data, ChecksumType::Bit7)?;
         Ok(resp)
     }
 
@@ -1964,7 +2490,7 @@ impl KeyboardInterface {
             .query_command(TURBO_MODE_GET, &[], ChecksumType::Bit7)?;
         let mode = resp.get(1).copied().unwrap_or(0);
         match mode {
-            0 | 1 | 2 => Ok(mode),
+            0..=2 => Ok(mode),
             other => Err(KeyboardError::UnexpectedResponse(format!(
                 "turbo mode out of range: {other}"
             ))),
@@ -2007,8 +2533,8 @@ impl KeyboardInterface {
         // resp[18..21] = sample count (u32 LE)
         let parse_u32 = |offset: usize| -> u32 {
             let mut bytes = [0u8; 4];
-            for i in 0..4 {
-                bytes[i] = resp.get(offset + i).copied().unwrap_or(0);
+            for (i, byte) in bytes.iter_mut().enumerate() {
+                *byte = resp.get(offset + i).copied().unwrap_or(0);
             }
             u32::from_le_bytes(bytes)
         };
@@ -2193,6 +2719,62 @@ impl KeyboardInterface {
             &SetFnData::new(sys, profile.get(), key_index, config)?,
             MAGNETISM_SETTLE_MS,
         )?;
+        Ok(())
+    }
+
+    /// Positions in the Fn table: 126 slots × 4 bytes = 504 bytes.
+    pub const FN_TABLE_POSITIONS: usize = 126;
+    /// Bytes in the Fn table.
+    pub const FN_TABLE_BYTES: usize = Self::FN_TABLE_POSITIONS * 4;
+
+    /// Write the whole Fn table for one OS/profile in the vendor's paged form
+    /// (`SET_FN 0x10`: page at [4], chunk length at [5], last/commit at [6]).
+    ///
+    /// Ten pages are sent: pages 0-8 carry 56 bytes each and page 9 is empty
+    /// with the commit flag, exactly like the vendor app. One settle is paid at
+    /// the end instead of one per key.
+    pub fn set_fn_matrix_paged(
+        &self,
+        sys: u8,
+        profile: Profile,
+        data: &[u8],
+    ) -> Result<(), KeyboardError> {
+        const PAGE: usize = 56;
+        const PAGES: usize = 10;
+        if data.len() < Self::FN_TABLE_BYTES {
+            return Err(KeyboardError::InvalidParameter(format!(
+                "Fn table needs {} bytes, got {}",
+                Self::FN_TABLE_BYTES,
+                data.len()
+            )));
+        }
+        for page in 0..PAGES {
+            let is_last = page == PAGES - 1;
+            let chunk = if is_last {
+                &[][..]
+            } else {
+                &data[page * PAGE..(page + 1) * PAGE]
+            };
+            // [sys, profile, 0xFF, page, chunkLen, last, checksum-slot, payload...]
+            let mut payload = Vec::with_capacity(7 + PAGE);
+            payload.extend_from_slice(&[
+                sys,
+                profile.get(),
+                0xFF,
+                page as u8,
+                chunk.len() as u8,
+                u8::from(is_last),
+                0,
+            ]);
+            payload.extend_from_slice(chunk);
+            payload.resize(7 + PAGE, 0);
+            self.transport.send_command_with_delay(
+                cmd::SET_FN,
+                &payload,
+                ChecksumType::Bit7,
+                if is_last { MAGNETISM_SETTLE_MS } else { 5 },
+            )?;
+        }
         Ok(())
     }
 
@@ -2391,6 +2973,39 @@ impl KeyboardInterface {
         Ok(())
     }
 
+    /// Write raw macro bytes to a slot (backup restore).
+    ///
+    /// The data is the same layout [`get_macro`](Self::get_macro) returns:
+    /// a 2-byte repeat count followed by variable-length events. Pages are
+    /// 56 bytes, with the final one marked last.
+    pub fn set_macro_raw(&self, macro_index: MacroSlot, data: &[u8]) -> Result<(), KeyboardError> {
+        const PAGE_SIZE: usize = 56;
+        let pages = data.len().div_ceil(PAGE_SIZE).max(1);
+        for page in 0..pages {
+            let start = page * PAGE_SIZE;
+            let end = (start + PAGE_SIZE).min(data.len());
+            let is_last = page + 1 == pages;
+            // Pad to a full page like the vendor writer. A short final page
+            // left the previous macro's tail bytes in flash, so a restored
+            // empty slot still read back as non-empty.
+            let mut chunk = data[start..end].to_vec();
+            chunk.resize(PAGE_SIZE, 0);
+            let cmd = SetMacroCommand::new(
+                macro_index.get(),
+                page as u8,
+                is_last,
+                chunk,
+            )?;
+            self.transport.send_command_with_delay(
+                self.commands.set_macro,
+                &cmd.to_data(),
+                ChecksumType::Bit7,
+                30,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Set a text macro (convenience method)
     ///
     /// # Arguments
@@ -2552,6 +3167,31 @@ impl KeyboardInterface {
         self.transport
             .send_command_with_delay(cmd::LED_STREAM, &[0xFE], ChecksumType::None, 0)?;
         Ok(())
+    }
+
+    /// Write one frame of the stored per-key user animation (`SET_USERGIF 0x12`).
+    ///
+    /// `colors` is one RGB triple per matrix position (126 positions), in
+    /// `col * 6 + row` order. Returns the number of pages sent. This writes the
+    /// device's animation storage; callers should confirm before invoking it.
+    pub fn write_user_gif_frame(
+        &self,
+        colors: &[(u8, u8, u8)],
+        current_frame: u8,
+        frame_num: u8,
+        frame_delay: u8,
+    ) -> Result<usize, KeyboardError> {
+        let pages = led::encode_user_gif_pages(colors, current_frame, frame_num, frame_delay);
+        let count = pages.len();
+        for page in pages {
+            self.transport.send_command_with_delay(
+                cmd::SET_USERGIF,
+                &page,
+                ChecksumType::Bit7,
+                1,
+            )?;
+        }
+        Ok(count)
     }
 
     // ── On-device animation engine (0xEA) ────────────────────────────
@@ -2837,7 +3477,428 @@ pub fn parse_macro_events(data: &[u8]) -> (u16, Vec<MacroEvent>) {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_slot0;
+    use super::{
+        BenchmarkTelemetry, KeymatrixLayer, KeyboardInterface, Layer, MacroSlot, MagnetismMode,
+        Profile, ProtocolFamily, resolve_slot0,
+    };
+    use crate::led::{LedMode, LedParams, RgbColor, SideLedMode};
+    use crate::screen::ScreenColorMode;
+    use monsgeek_transport::{
+        ChecksumType, FlowControlTransport, Transport, TransportDeviceInfo, TransportError,
+        TransportType, VendorEvent,
+    };
+    use std::sync::{Arc, Mutex};
+
+    /// Records every feature report the flow-control layer sends, so a paged
+    /// write can be checked byte for byte without a device.
+    struct RecordingTransport {
+        sent: Mutex<Vec<(u8, Vec<u8>)>>,
+        info: TransportDeviceInfo,
+    }
+
+    impl RecordingTransport {
+        fn new() -> Self {
+            Self {
+                sent: Mutex::new(Vec::new()),
+                info: TransportDeviceInfo {
+                    vid: 0x3151,
+                    pid: 0x502D,
+                    is_dongle: false,
+                    transport_type: TransportType::HidWired,
+                    device_path: String::new(),
+                    serial: None,
+                    product_name: None,
+                },
+            }
+        }
+    }
+
+    impl Transport for RecordingTransport {
+        fn send_report(
+            &self,
+            cmd: u8,
+            data: &[u8],
+            _checksum: ChecksumType,
+        ) -> Result<(), TransportError> {
+            self.sent.lock().unwrap().push((cmd, data.to_vec()));
+            Ok(())
+        }
+        fn read_report(&self) -> Result<Vec<u8>, TransportError> {
+            Err(TransportError::Timeout)
+        }
+        fn read_event(&self, _timeout_ms: u32) -> Result<Option<VendorEvent>, TransportError> {
+            Ok(None)
+        }
+        fn device_info(&self) -> &TransportDeviceInfo {
+            &self.info
+        }
+        fn is_connected(&self) -> bool {
+            true
+        }
+        fn close(&self) -> Result<(), TransportError> {
+            Ok(())
+        }
+        fn get_battery_status(&self) -> Result<(u8, bool, bool), TransportError> {
+            Ok((100, true, false))
+        }
+    }
+
+    fn interface(mock: &Arc<RecordingTransport>) -> KeyboardInterface {
+        let flow = Arc::new(FlowControlTransport::new(mock.clone()));
+        KeyboardInterface::new(flow, 84, true, ProtocolFamily::Ry5088)
+    }
+
+    /// The Axis Type table is written exactly like the vendor app: paged form
+    /// (flag 1), 56-byte pages, commit only on the final page, 128 positions.
+    #[test]
+    fn axis_type_write_is_paged_and_commits_once() {
+        let mock = Arc::new(RecordingTransport::new());
+        let kb = interface(&mock);
+
+        let mut values = vec![0u8; KeyboardInterface::AXIS_TYPE_POSITIONS];
+        values[0] = 1;
+        values[5] = 3;
+        values[127] = 5;
+        kb.set_axis_types(&values).expect("axis write");
+
+        let sent = mock.sent.lock().unwrap();
+        let pages: Vec<&(u8, Vec<u8>)> = sent.iter().filter(|(cmd, _)| *cmd == 0x65).collect();
+        assert_eq!(pages.len(), 3, "128 bytes / 56 per page");
+        assert_eq!(
+            pages.iter().map(|(_, d)| d[0]).collect::<Vec<_>>(),
+            vec![0xFC, 0xFC, 0xFC]
+        );
+        assert_eq!(
+            pages.iter().map(|(_, d)| d[1]).collect::<Vec<_>>(),
+            vec![1, 1, 1],
+            "paged form"
+        );
+        assert_eq!(
+            pages.iter().map(|(_, d)| d[2]).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        assert_eq!(
+            pages.iter().map(|(_, d)| d[3]).collect::<Vec<_>>(),
+            vec![0, 0, 1],
+            "commit only on the last page"
+        );
+        let mut payload = Vec::new();
+        for (_, data) in &pages {
+            payload.extend_from_slice(&data[7..]);
+        }
+        assert_eq!(&payload[..values.len()], &values[..]);
+    }
+
+    #[test]
+    fn screen_frame_write_sends_vendor_pages() {
+        let mock = Arc::new(RecordingTransport::new());
+        let kb = interface(&mock);
+        let sent = kb
+            .write_screen_frame(ScreenColorMode::Rgb16, &[0xAB; 60], 1, 2, 20)
+            .expect("screen write");
+        assert_eq!(sent, 2);
+
+        let reports = mock.sent.lock().unwrap();
+        let pages: Vec<&(u8, Vec<u8>)> =
+            reports.iter().filter(|(cmd, _)| *cmd == 0x25).collect();
+        assert_eq!(pages.len(), 2);
+        // [frame, frameNum, frameDelay, pageLo, pageHi, chunkLen, payload...]
+        assert_eq!(&pages[0].1[..6], &[1, 2, 20, 0, 0, 56]);
+        assert_eq!(&pages[1].1[..6], &[1, 2, 20, 1, 0, 4]);
+        assert_eq!(pages[0].1.len(), 6 + 56);
+    }
+
+    #[test]
+    fn depth_report_refcount_only_disables_on_the_last_stop() {
+        let mock = Arc::new(RecordingTransport::new());
+        let kb = interface(&mock);
+        let sent = || -> Vec<u8> {
+            mock.sent
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(cmd, _)| *cmd == 0x1B)
+                .map(|(_, data)| data[0])
+                .collect()
+        };
+
+        kb.start_magnetism_report().unwrap();
+        kb.start_magnetism_report().unwrap();
+        kb.stop_magnetism_report().unwrap();
+        // One consumer is still reading: the stream must stay enabled.
+        assert_eq!(sent(), vec![1]);
+
+        kb.stop_magnetism_report().unwrap();
+        assert_eq!(sent(), vec![1, 0]);
+        // An extra stop is a no-op, not an underflow.
+        kb.stop_magnetism_report().unwrap();
+        assert_eq!(sent(), vec![1, 0]);
+    }
+
+    #[test]
+    fn music_viz_without_a_color_uses_the_vendor_low_nibble_four() {
+        let mock = Arc::new(RecordingTransport::new());
+        let kb = interface(&mock);
+        kb.set_music_viz_mode(22, 1, 4, None).unwrap();
+        let reports = mock.sent.lock().unwrap();
+        let req = reports.iter().find(|(cmd, _)| *cmd == 0x07).unwrap();
+        assert_eq!(req.1[3] & 0x0F, 4);
+        assert_eq!(req.1[3] >> 4, 1); // style 1 in the high nibble
+    }
+
+    #[test]
+    fn side_led_write_uses_the_vendor_layout_without_inverting_speed() {
+        let mock = Arc::new(RecordingTransport::new());
+        let kb = interface(&mock);
+        let params = LedParams {
+            mode: LedMode::Wave,
+            brightness: 3,
+            speed: 4,
+            color: RgbColor::new(1, 2, 3),
+            direction: 0x12,
+        };
+        kb.set_side_led_params(&params).unwrap();
+        let reports = mock.sent.lock().unwrap();
+        let req = reports.iter().find(|(cmd, _)| *cmd == 0x08).unwrap();
+        // [mode, speed, brightness, option, r, g, b] - speed is NOT inverted.
+        assert_eq!(req.1, vec![4, 4, 3, 0x12, 1, 2, 3]);
+    }
+
+    #[test]
+    fn benchmark_conversion_uses_the_assumed_clock() {
+        let t = BenchmarkTelemetry {
+            enabled: true,
+            min_cycles: 21_600,
+            max_cycles: 43_200,
+            last_cycles: 21_600,
+            avg_cycles: 21_600,
+            sample_count: 2,
+        };
+        // 21,600 cycles at 216 MHz = 100 µs = 10 kHz.
+        assert_eq!(t.avg_us(), 100.0);
+        assert_eq!(t.min_us(), 100.0);
+        assert_eq!(t.max_us(), 200.0);
+        assert_eq!(t.jitter_us(), 100.0);
+        assert_eq!(t.freq_hz(), 10_000.0);
+        // The same raw cycles at the other documented clock: 21,600/144 = 150 µs.
+        assert_eq!(t.avg_us_at(144_000_000.0), 150.0);
+        assert!((t.freq_hz_at(144_000_000.0) - 6_666.666_666_666_667).abs() < 1e-6);
+    }
+
+    #[test]
+    fn macro_assignment_carries_the_playback_kind() {
+        let mock = Arc::new(RecordingTransport::new());
+        let kb = interface(&mock);
+        let slot = MacroSlot::try_from(3).unwrap();
+        kb.assign_macro_to_key(Layer::Base, 9, slot, 2).unwrap();
+
+        let reports = mock.sent.lock().unwrap();
+        let req = reports.iter().find(|(cmd, _)| *cmd == 0x0A).unwrap();
+        // [profile, key, pad, pad, enabled, layer, checksum, type, kind, slot, b3]
+        assert_eq!(&req.1[7..], &[9, 2, 3, 0]);
+    }
+
+    #[test]
+    fn auto_os_write_encodes_the_boolean() {
+        let mock = Arc::new(RecordingTransport::new());
+        let kb = interface(&mock);
+        kb.set_auto_os(true).unwrap();
+        kb.set_auto_os(false).unwrap();
+        let reports = mock.sent.lock().unwrap();
+        let values: Vec<u8> = reports
+            .iter()
+            .filter(|(cmd, _)| *cmd == 0x17)
+            .map(|(_, data)| data[0])
+            .collect();
+        assert_eq!(values, vec![1, 0]);
+    }
+
+    #[test]
+    fn audio_viz_usb_payload_places_bands_after_the_checksum_slot() {
+        let mock = Arc::new(RecordingTransport::new());
+        let kb = interface(&mock);
+        let mut levels = [0u8; 16];
+        levels[0] = 1;
+        levels[5] = 9; // clamped to 6
+        levels[15] = 6;
+        kb.set_audio_viz_levels(&levels).unwrap();
+        let reports = mock.sent.lock().unwrap();
+        let req = reports.iter().find(|(cmd, _)| *cmd == 0x0D).unwrap();
+        assert_eq!(req.1.len(), 23);
+        assert_eq!(&req.1[..6], &[0; 6]);
+        assert_eq!(req.1[6], 0); // checksum slot, filled by the transport
+        assert_eq!(req.1[7], 1);
+        assert_eq!(req.1[12], 6);
+        assert_eq!(req.1[22], 6);
+    }
+
+    #[test]
+    fn side_led_raw_uses_the_compact_mode_enum_and_option() {
+        let mock = Arc::new(RecordingTransport::new());
+        let kb = interface(&mock);
+        kb.set_side_led_raw(SideLedMode::Snake, 3, 4, 0x28, RgbColor::new(1, 2, 3))
+            .unwrap();
+        let reports = mock.sent.lock().unwrap();
+        let req = reports.iter().find(|(cmd, _)| *cmd == 0x08).unwrap();
+        // Snake is 5 in the side enum (not the main strip's 7).
+        assert_eq!(req.1, vec![5, 4, 3, 0x28, 1, 2, 3]);
+    }
+
+    #[test]
+    fn led_master_switch_uses_the_inverted_wire_value() {
+        let mock = Arc::new(RecordingTransport::new());
+        let kb = interface(&mock);
+        kb.set_led_on(true).unwrap();
+        kb.set_led_on(false).unwrap();
+        let reports = mock.sent.lock().unwrap();
+        let values: Vec<u8> = reports
+            .iter()
+            .filter(|(cmd, _)| *cmd == 0x05)
+            .map(|(_, data)| data[0])
+            .collect();
+        assert_eq!(values, vec![0, 1], "0 = on, 1 = off");
+    }
+
+    #[test]
+    fn macro_mouse_button_roundtrips_through_the_event_codec() {
+        // Mouse buttons reuse the mouse keymatrix byte as the macro keycode.
+        let raw = [1u8, 0, 0xF0, 0x85, 0xF0, 0x05, 0, 0];
+        let (repeat, events) = super::parse_macro_events(&raw);
+        assert_eq!(repeat, 1);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].keycode, 0xF0);
+        assert!(events[0].is_down);
+        assert_eq!(events[0].delay_ms, 5);
+        assert_eq!(events[1].keycode, 0xF0);
+        assert!(!events[1].is_down);
+
+        let mock = Arc::new(RecordingTransport::new());
+        let kb = interface(&mock);
+        kb.set_macro(MacroSlot::try_from(0).unwrap(), &[(0xF0, true, 5)], 1)
+            .unwrap();
+        let reports = mock.sent.lock().unwrap();
+        let page = reports.iter().find(|(cmd, _)| *cmd == 0x0B).unwrap();
+        // [macro, page, len, last, 0, 0, checksum, repeatLo, repeatHi, key, flags]
+        assert_eq!(&page.1[7..11], &[1, 0, 0xF0, 0x85]);
+    }
+
+    #[test]
+    fn raw_macro_write_pages_and_marks_only_the_last_page() {
+        let mock = Arc::new(RecordingTransport::new());
+        let kb = interface(&mock);
+        let data: Vec<u8> = (0..120u8).collect();
+        kb.set_macro_raw(MacroSlot::try_from(3).unwrap(), &data)
+            .expect("macro write");
+
+        let reports = mock.sent.lock().unwrap();
+        let pages: Vec<&(u8, Vec<u8>)> =
+            reports.iter().filter(|(cmd, _)| *cmd == 0x0B).collect();
+        assert_eq!(pages.len(), 3);
+        // [macroIndex, page, chunkLen, isLast, 0, 0, checksum, payload...]
+        assert_eq!(&pages[0].1[..4], &[3, 0, 56, 0]);
+        assert_eq!(&pages[1].1[..4], &[3, 1, 56, 0]);
+        assert_eq!(&pages[2].1[..4], &[3, 2, 56, 1]);
+        assert_eq!(&pages[0].1[7..], &data[..56]);
+        assert_eq!(&pages[2].1[7..15], &data[112..120]);
+        // The rest of the final page is zero-filled, clearing stale bytes.
+        assert!(pages[2].1[15..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn magnetism_mode_write_uses_the_vendor_command() {
+        let mock = Arc::new(RecordingTransport::new());
+        let kb = interface(&mock);
+        kb.set_magnetism_mode(MagnetismMode::Gaming).unwrap();
+        let reports = mock.sent.lock().unwrap();
+        let req = reports.iter().find(|(cmd, _)| *cmd == 0x1D).unwrap();
+        assert_eq!(req.1, vec![2]);
+    }
+
+    #[test]
+    fn fn_table_write_is_paged_with_an_empty_commit_page() {
+        let mock = Arc::new(RecordingTransport::new());
+        let kb = interface(&mock);
+        kb.set_fn_matrix_paged(1, Profile::try_from(2).unwrap(), &[0xAB; 504])
+            .expect("Fn write");
+
+        let reports = mock.sent.lock().unwrap();
+        let pages: Vec<&(u8, Vec<u8>)> =
+            reports.iter().filter(|(cmd, _)| *cmd == 0x10).collect();
+        assert_eq!(pages.len(), 10);
+        // [sys, profile, 0xFF, page, chunkLen, last, checksum, payload...]
+        assert_eq!(&pages[0].1[..6], &[1, 2, 0xFF, 0, 56, 0]);
+        assert_eq!(pages[0].1[7], 0xAB);
+        assert_eq!(pages[0].1.len(), 63);
+        assert_eq!(&pages[9].1[..6], &[1, 2, 0xFF, 9, 0, 1]);
+    }
+
+    #[test]
+    fn keymatrix_paged_write_sends_nine_vendor_pages() {
+        let mock = Arc::new(RecordingTransport::new());
+        let kb = interface(&mock);
+        let data: Vec<u8> = (0..504u16).map(|i| i as u8).collect();
+        kb.set_keymatrix_paged(
+            Profile::try_from(1).unwrap(),
+            KeymatrixLayer::try_from(2).unwrap(),
+            &data,
+        )
+        .expect("paged keymatrix write");
+
+        let reports = mock.sent.lock().unwrap();
+        let pages: Vec<&(u8, Vec<u8>)> =
+            reports.iter().filter(|(cmd, _)| *cmd == 0x0A).collect();
+        assert_eq!(pages.len(), 9);
+        // [profile*4 + layer, 0xF8, 1, page, 0, 0, checksum, payload...]
+        assert_eq!(&pages[0].1[..6], &[6, 0xF8, 1, 0, 0, 0]);
+        assert_eq!(&pages[0].1[7..], &data[..56]);
+        assert_eq!(&pages[8].1[..6], &[6, 0xF8, 1, 8, 0, 0]);
+        assert_eq!(&pages[8].1[7..], &data[448..504]);
+    }
+
+    #[test]
+    fn user_gif_frame_sends_seven_pages_on_the_vendor_command() {
+        let mock = Arc::new(RecordingTransport::new());
+        let kb = interface(&mock);
+        let pages = kb
+            .write_user_gif_frame(&[(1, 2, 3)], 0, 1, 10)
+            .expect("user gif write");
+        assert_eq!(pages, 7);
+        let reports = mock.sent.lock().unwrap();
+        let gif: Vec<&(u8, Vec<u8>)> = reports
+            .iter()
+            .filter(|(cmd, _)| *cmd == 0x12)
+            .collect();
+        assert_eq!(gif.len(), 7);
+        assert_eq!(&gif[0].1[..7], &[0, 0, 1, 10, 0, 0, 0]);
+        assert_eq!(&gif[0].1[7..10], &[1, 2, 3]);
+        assert_eq!(gif[6].1.len(), 7 + 42);
+    }
+
+    #[test]
+    fn oled_clock_and_language_use_the_vendor_layout() {
+        let mock = Arc::new(RecordingTransport::new());
+        let kb = interface(&mock);
+        kb.set_oled_clock(2026, 12, 31, 23, 59, 58).unwrap();
+        kb.set_oled_language(true).unwrap();
+
+        let reports = mock.sent.lock().unwrap();
+        let clock = reports.iter().find(|(cmd, _)| *cmd == 0x28).unwrap();
+        assert_eq!(clock.1.len(), 14);
+        assert_eq!(&clock.1[..7], &[0; 7]);
+        assert_eq!(&clock.1[7..], &[0x07, 0xEA, 12, 31, 23, 59, 58]);
+        let lang = reports.iter().find(|(cmd, _)| *cmd == 0x27).unwrap();
+        assert_eq!(lang.1, vec![1]);
+    }
+
+    #[test]
+    fn axis_type_rejects_unknown_switch_index_before_sending() {
+        let mock = Arc::new(RecordingTransport::new());
+        let kb = interface(&mock);
+        let mut values = vec![0u8; KeyboardInterface::AXIS_TYPE_POSITIONS];
+        values[0] = 200; // not in the vendor switch table
+        assert!(kb.set_axis_types(&values).is_err());
+        assert!(mock.sent.lock().unwrap().is_empty());
+    }
 
     /// DKS slot 0 doubles as keymatrix layer 0, which has no ROM fallback. Leaving it
     /// empty must preserve whatever the key emits today rather than silencing it —

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -8,10 +9,17 @@ use serde_json::{Value, json};
 
 use crate::board::{
     self, BoardContext, apply_dks, apply_key_settings, apply_led_settings, apply_modtap,
-    apply_options, apply_priority_preset, apply_rate, hid_usage_list, keys_columns, parse_hex_rgb,
-    parse_mode, poll_max_calibration, read_dks, read_key_colors, read_layer, read_modtap_times,
-    read_snapshot, restore_layer_view, run_bench, run_rest_calibration, sample_depth_burst,
-    trace_depth_burst, update_key_colors, write_layer_key,
+    apply_options, apply_priority_preset, apply_rate, apply_side_led_settings, apply_sleep,
+    commit_axis_types,
+    copy_fn_view, copy_layer, export_wooting, fn_action_list, hid_usage_list, keys_columns,
+    parse_hex_bytes,
+    parse_hex_rgb, parse_mode, plan_axis_types, poll_max_calibration, read_axis_table, read_dks,
+    read_key_colors, read_layer, read_macro, read_macro_slots, read_modtap_times, read_side_led,
+    read_snapshot, record_action, record_status, recorded_events,
+    restore_layer_view, run_bench, run_rest_calibration, sample_depth_burst, to_hex,
+    trace_depth_burst, update_key_colors, write_axis_table, write_layer_key, write_layer_raw,
+    write_macro, write_macro_events, write_macro_slots, write_screen, write_screen_sysinfo,
+    write_user_gif_frames,
 };
 
 const UI_HTML: &str = include_str!("ui.html");
@@ -33,6 +41,8 @@ struct OptionsReq {
     anti_mistouch: Option<bool>,
     rt_stability: Option<u8>,
     wasd_swap: Option<bool>,
+    os_mode: Option<u8>,
+    fn_layer: Option<u8>,
 }
 
 #[derive(Deserialize)]
@@ -41,9 +51,32 @@ struct ProfileReq {
 }
 
 #[derive(Deserialize)]
+struct SelectDeviceReq {
+    path: String,
+}
+
+#[derive(Deserialize)]
 struct RawLayerEntry {
     key: u8,
     raw: [u8; 4],
+}
+
+#[derive(Deserialize)]
+struct LayerCopyReq {
+    profile: u8,
+    from: u8,
+    to: u8,
+    #[serde(default)]
+    swap: bool,
+}
+
+#[derive(Deserialize)]
+struct LayerCopyFnReq {
+    profile: u8,
+    from: u8,
+    to: u8,
+    #[serde(default)]
+    swap: bool,
 }
 
 #[derive(Deserialize)]
@@ -68,6 +101,124 @@ struct CalibrationPeaksReq {
 #[derive(Deserialize)]
 struct RateReq {
     hz: u16,
+}
+
+#[derive(Deserialize)]
+struct SleepReq {
+    idle_bt: Option<u16>,
+    idle_24g: Option<u16>,
+    deep_bt: Option<u16>,
+    deep_24g: Option<u16>,
+}
+
+#[derive(Deserialize)]
+struct DebounceReq {
+    ms: u8,
+}
+
+#[derive(Deserialize)]
+struct MagnetismModeReq {
+    mode: u8,
+}
+
+#[derive(Deserialize)]
+struct AutoOsReq {
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+struct AxisTableReq {
+    values: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+struct MacroSlotEntryReq {
+    slot: u8,
+    data_hex: String,
+}
+
+#[derive(Deserialize)]
+struct MacroSlotsReq {
+    macros: Vec<MacroSlotEntryReq>,
+}
+
+#[derive(Deserialize)]
+struct RecordReq {
+    /// "start", "stop" or "clear".
+    action: String,
+}
+
+#[derive(Deserialize)]
+struct ScreenReq {
+    frame: u8,
+    frame_num: u8,
+    frame_delay: u8,
+    /// Raw frame bytes, hex encoded (the payload can be ~100 KB).
+    data_hex: String,
+}
+
+#[derive(Deserialize)]
+struct UserGifReq {
+    /// One `{ matrixIndex: "#rrggbb" }` map per animation frame.
+    frames: Vec<BTreeMap<u8, String>>,
+    frame_delay: Option<u8>,
+}
+
+#[derive(Deserialize)]
+struct ScreenClockReq {
+    year: u16,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+}
+
+#[derive(Deserialize)]
+struct ScreenLanguageReq {
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+struct ScreenSysInfoReq {
+    #[serde(default)]
+    disk_available_gb: u16,
+    #[serde(default)]
+    disk_total_gb: u16,
+    #[serde(default)]
+    mem_used_gb: u16,
+    #[serde(default)]
+    mem_total_gb: u16,
+    #[serde(default)]
+    cpu_usage: u8,
+    #[serde(default)]
+    cpu_temp: u8,
+    #[serde(default)]
+    net_up_gb: u16,
+    #[serde(default)]
+    net_down_gb: u16,
+}
+
+#[derive(Deserialize)]
+struct MacroEventReq {
+    keycode: u8,
+    is_down: bool,
+    delay_ms: u16,
+}
+
+#[derive(Deserialize)]
+struct MacroReq {
+    key: u8,
+    /// Text form. Ignored when `events` is supplied.
+    #[serde(default)]
+    text: String,
+    delay_ms: Option<u16>,
+    repeat: Option<u16>,
+    slot: Option<u8>,
+    /// Playback kind: 0 repeat by count, 1 toggle, 2 hold to repeat.
+    kind: Option<u8>,
+    /// Explicit frame list from the frame editor.
+    events: Option<Vec<MacroEventReq>>,
 }
 
 #[derive(Deserialize)]
@@ -108,6 +259,8 @@ struct KeyReq {
     top_deadzone_mm: Option<f32>,
     mode: Option<String>,
     rt: Option<bool>,
+    /// Global switch-type index (Axis Type).
+    axis_type: Option<u8>,
 }
 
 #[derive(Deserialize)]
@@ -120,6 +273,8 @@ struct SnapTapReq {
 #[derive(Deserialize)]
 struct BenchReq {
     duration_ms: Option<u64>,
+    /// Optional HCLK override in MHz for the cycle-to-time conversion.
+    clock_mhz: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -135,6 +290,39 @@ struct LedReq {
     speed: Option<u8>,
     rainbow: Option<bool>,
     hex_color: Option<String>,
+    /// Effect-specific option index (wave direction, music style, ...).
+    option: Option<u8>,
+}
+
+#[derive(Deserialize)]
+struct LedPowerReq {
+    on: bool,
+}
+
+#[derive(Deserialize)]
+struct AudioVizReq {
+    /// 16 band levels, 0-6.
+    levels: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+struct MusicModeReq {
+    mode: u8,
+    style: u8,
+    brightness: Option<u8>,
+    hex_color: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SideLedReq {
+    mode: Option<u8>,
+    brightness: Option<u8>,
+    speed: Option<u8>,
+    hex_color: Option<String>,
+    /// Effect option (high nibble of the side option byte).
+    option: Option<u8>,
+    /// Dazzle/rainbow (low nibble).
+    rainbow: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -155,9 +343,50 @@ struct RgbReq {
 struct LayerWriteReq {
     profile: u8,
     key: u8,
-    usage: u8,
+    /// Single HID usage (shorthand for `[0, 0, usage, 0]`).
+    usage: Option<u8>,
+    /// Full 4-byte config, e.g. a `SPECIAL_FN` action `[10, sub, b2, b3]`.
+    raw: Option<[u8; 4]>,
     layer: Option<u8>,
     fn_sys: Option<u8>,
+}
+
+/// Shared web state: the lazily connected board and the interface the user
+/// selected (an explicit path survives reconnects).
+#[derive(Default)]
+struct WebInner {
+    board: Option<BoardContext>,
+    target: Option<String>,
+}
+
+struct WebState {
+    inner: Mutex<WebInner>,
+}
+
+impl WebState {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(WebInner::default()),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, WebInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn clear_board(&self) {
+        self.lock().board = None;
+    }
+
+    fn set_target(&self, path: String) {
+        let mut guard = self.lock();
+        guard.target = Some(path);
+        guard.board = None;
+    }
+
+    fn target(&self) -> Option<String> {
+        self.lock().target.clone()
+    }
 }
 
 pub fn serve(port: u16, open_browser: bool) -> Result<(), Box<dyn std::error::Error>> {
@@ -169,7 +398,7 @@ pub fn serve(port: u16, open_browser: bool) -> Result<(), Box<dyn std::error::Er
         launch_browser(&url);
     }
 
-    let state: Arc<Mutex<Option<BoardContext>>> = Arc::new(Mutex::new(None));
+    let state = Arc::new(WebState::new());
     for stream in listener.incoming() {
         let Ok(stream) = stream else {
             continue;
@@ -291,25 +520,28 @@ fn is_transport_failure(e: &str) -> bool {
 }
 
 fn with_board<T>(
-    state: &Arc<Mutex<Option<BoardContext>>>,
+    state: &Arc<WebState>,
     f: impl Fn(&mut BoardContext) -> Result<T, String>,
 ) -> Result<T, String> {
     // Recover from a poisoned lock instead of failing every later request.
-    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.is_none() {
-        *guard = Some(board::connect_board().map_err(|e| e.to_string())?);
+    let mut guard = state.lock();
+    if guard.board.is_none() {
+        let target = guard.target.clone();
+        guard.board = Some(
+            board::connect_board_at(target.as_deref()).map_err(|e| e.to_string())?,
+        );
     }
     let result = {
-        let ctx = guard.as_mut().ok_or("no connected board")?;
+        let ctx = guard.board.as_mut().ok_or("no connected board")?;
         f(ctx)
     };
     // Drop a broken handle for the next request, but never replay the failed
     // operation: a write may have partially landed, and re-running it would
     // duplicate it (or abort a calibration mid-sweep).
-    if let Err(ref e) = result {
-        if is_transport_failure(e) {
-            *guard = None;
-        }
+    if let Err(ref e) = result
+        && is_transport_failure(e)
+    {
+        guard.board = None;
     }
     result
 }
@@ -330,25 +562,30 @@ fn query_opt_u64(query: &str, key: &str) -> Option<u64> {
         .and_then(|(_, v)| v.parse::<u64>().ok())
 }
 
-fn handle_connection(
-    mut stream: TcpStream,
-    state: &Arc<Mutex<Option<BoardContext>>>,
-) -> std::io::Result<()> {
+fn handle_connection(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<()> {
     let req = read_http_request(&mut stream)?;
     if req.method == "GET" && (req.path == "/" || req.path == "/index.html") {
         return write_response(&mut stream, "200 OK", "text/html; charset=utf-8", UI_HTML.as_bytes());
     }
 
     let res: Result<Value, String> = match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/api/devices") => {
+            let target = state.target();
+            board::list_boards(target.as_deref()).map(|devices| {
+                json!({ "ok": true, "target": target, "devices": devices })
+            })
+        }
+        ("POST", "/api/select-device") => parse_json::<SelectDeviceReq>(&req.body).map(|r| {
+            state.set_target(r.path.clone());
+            json!({ "ok": true, "path": r.path })
+        }),
         ("GET", "/api/status") => with_board(state, |ctx| {
             read_snapshot(ctx)
                 .map_err(|e| e.to_string())
                 .and_then(|s| serde_json::to_value(s).map_err(|e| e.to_string()))
         }),
         ("POST", "/api/reconnect") => {
-            if let Ok(mut guard) = state.lock() {
-                *guard = None;
-            }
+            state.clear_board();
             with_board(state, |ctx| {
                 read_snapshot(ctx)
                     .map(|s| serde_json::to_value(s).unwrap_or(Value::Null))
@@ -357,7 +594,11 @@ fn handle_connection(
         }
         ("POST", "/api/turbo") => parse_json::<TurboReq>(&req.body).and_then(|r| {
             with_board(state, |ctx| {
-                ctx.kb.set_turbo_mode(r.mode.min(2)).map_err(|e| e.to_string())
+                ctx.kb
+                    .set_turbo_mode(r.mode.min(2))
+                    .map_err(|e| e.to_string())?;
+                ctx.invalidate_scalars();
+                Ok(())
             })?;
             Ok(json!({ "ok": true, "mode": r.mode.min(2) }))
         }),
@@ -369,13 +610,92 @@ fn handle_connection(
                 // it off (never the other way around: a failed write would
                 // otherwise leave Turbo silently disabled).
                 let turbo_disabled = ctx.kb.get_turbo_mode().unwrap_or(0) != 0;
-                let led = apply_led_settings(ctx, r.mode, r.brightness, r.speed, r.rainbow, rgb)?;
+                let led = apply_led_settings(
+                    ctx,
+                    r.mode,
+                    r.brightness,
+                    r.speed,
+                    r.rainbow,
+                    rgb,
+                    r.option,
+                )?;
                 if turbo_disabled {
                     ctx.kb.set_turbo_mode(0).map_err(|e| e.to_string())?;
                 }
                 Ok((led, turbo_disabled))
             })?;
             Ok(json!({ "ok": true, "led": led, "turbo_disabled": turbo_disabled }))
+        }),
+        ("GET", "/api/battery") => with_board(state, |ctx| {
+            ctx.kb.get_battery().map_err(|e| e.to_string())
+        })
+        .map(|b| {
+            json!({
+                "ok": true,
+                "level": b.level,
+                "online": b.online,
+                "charging": b.charging,
+                "idle": b.idle,
+            })
+        }),
+        ("POST", "/api/music-mode") => parse_json::<MusicModeReq>(&req.body).and_then(|r| {
+            let color = r.hex_color.as_deref().map(parse_hex_rgb).transpose()?;
+            with_board(state, |ctx| {
+                ctx.kb
+                    .set_music_viz_mode(r.mode, r.style, r.brightness.unwrap_or(4), color)
+                    .map_err(|e| e.to_string())
+            })?;
+            Ok(json!({ "ok": true }))
+        }),
+        ("POST", "/api/audio-viz") => parse_json::<AudioVizReq>(&req.body).and_then(|r| {
+            let levels: [u8; 16] = r
+                .levels
+                .as_slice()
+                .try_into()
+                .map_err(|_| "levels must be exactly 16 bands".to_string())?;
+            with_board(state, |ctx| {
+                ctx.kb
+                    .set_audio_viz_levels(&levels)
+                    .map_err(|e| e.to_string())
+            })?;
+            Ok(json!({ "ok": true }))
+        }),
+        ("GET", "/api/led-power") => with_board(state, |ctx| {
+            ctx.kb.get_led_on().map_err(|e| e.to_string())
+        })
+        .map(|on| json!({ "ok": true, "on": on })),
+        ("POST", "/api/led-power") => parse_json::<LedPowerReq>(&req.body).and_then(|r| {
+            with_board(state, |ctx| ctx.kb.set_led_on(r.on).map_err(|e| e.to_string()))?;
+            audit(format!("led-power on={}", r.on));
+            Ok(json!({ "ok": true, "on": r.on }))
+        }),
+        ("GET", "/api/sideled") => with_board(state, |ctx| read_side_led(ctx))
+            .map(|led| json!({ "ok": true, "led": led })),
+        ("POST", "/api/sideled") => parse_json::<SideLedReq>(&req.body).and_then(|r| {
+            let rgb = r.hex_color.as_deref().map(parse_hex_rgb).transpose()?;
+            with_board(state, |ctx| {
+                apply_side_led_settings(
+                    ctx,
+                    r.mode,
+                    r.brightness,
+                    r.speed,
+                    rgb,
+                    r.option,
+                    r.rainbow,
+                )
+            })
+            .map(|led| json!({ "ok": true, "led": led }))
+        }),
+        ("POST", "/api/usergif") => parse_json::<UserGifReq>(&req.body).and_then(|r| {
+            let frame_count = r.frames.len();
+            let delay = r.frame_delay.unwrap_or(10);
+            let pages = with_board(state, |ctx| {
+                write_user_gif_frames(ctx, &r.frames, delay)
+            })?;
+            audit(format!(
+                "usergif frames={frame_count} delay={delay} pages={pages}"
+            ));
+            Ok(json!({ "ok": true, "frames": frame_count, "pages": pages }))
         }),
         ("GET", "/api/rgb") => with_board(state, |ctx| {
             read_key_colors(ctx, 0).map(|colors| {
@@ -411,6 +731,66 @@ fn handle_connection(
             ));
             Ok(json!({ "ok": true, "updated": updated, "turbo_disabled": turbo_disabled }))
         }),
+        ("GET", "/api/screen") => with_board(state, |ctx| {
+            // The vendor's GET image command is only a prepare handshake, so
+            // there are no pixels to read back. OLED firmware version is the
+            // useful identity the screen can return.
+            let oled_version = ctx.kb.get_oled_version().ok();
+            Ok(json!({
+                "ok": true,
+                "screen": ctx.screen.clone(),
+                "oled_version": oled_version,
+            }))
+        }),
+        ("POST", "/api/screen") => parse_json::<ScreenReq>(&req.body).and_then(|r| {
+            let data = parse_hex_bytes(&r.data_hex)?;
+            let pages = with_board(state, |ctx| {
+                write_screen(ctx, &data, r.frame, r.frame_num, r.frame_delay)
+            })?;
+            audit(format!(
+                "screen frame={} frames={} delay={} bytes={} pages={pages}",
+                r.frame, r.frame_num, r.frame_delay, data.len()
+            ));
+            Ok(json!({ "ok": true, "pages": pages, "bytes": data.len() }))
+        }),
+        ("POST", "/api/screen/clock") => parse_json::<ScreenClockReq>(&req.body).and_then(|r| {
+            with_board(state, |ctx| {
+                ctx.kb
+                    .set_oled_clock(r.year, r.month, r.day, r.hour, r.minute, r.second)
+                    .map_err(|e| e.to_string())
+            })?;
+            audit(format!(
+                "screen clock {}-{:02}-{:02} {:02}:{:02}:{:02}",
+                r.year, r.month, r.day, r.hour, r.minute, r.second
+            ));
+            Ok(json!({ "ok": true }))
+        }),
+        ("POST", "/api/screen/language") => {
+            parse_json::<ScreenLanguageReq>(&req.body).and_then(|r| {
+                with_board(state, |ctx| {
+                    ctx.kb.set_oled_language(r.enabled).map_err(|e| e.to_string())
+                })?;
+                audit(format!("screen language enabled={}", r.enabled));
+                Ok(json!({ "ok": true, "enabled": r.enabled }))
+            })
+        }
+        ("POST", "/api/screen/sysinfo") => parse_json::<ScreenSysInfoReq>(&req.body).and_then(|r| {
+            with_board(state, |ctx| {
+                write_screen_sysinfo(
+                    ctx,
+                    r.disk_available_gb,
+                    r.disk_total_gb,
+                    r.mem_used_gb,
+                    r.mem_total_gb,
+                    r.cpu_usage,
+                    r.cpu_temp,
+                    r.net_up_gb,
+                    r.net_down_gb,
+                )
+            })?;
+            audit("screen sysinfo written");
+            Ok(json!({ "ok": true }))
+        }),
         ("GET", "/api/hid-usages") => Ok(json!({
             "ok": true,
             "usages": hid_usage_list()
@@ -418,35 +798,63 @@ fn handle_connection(
                 .map(|(code, name)| json!({ "code": code, "name": name }))
                 .collect::<Vec<_>>(),
         })),
-        ("GET", "/api/layers") => {
+        ("GET", "/api/layers") => (|| -> Result<Value, String> {
             // `as u8` wrapped (profile=256 became 0) and silently targeted the
-            // wrong profile/layer.
-            let profile = u8::try_from(query_u64(&req.query, "profile", 0)).map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::InvalidInput, "profile out of range")
-            })?;
-            let layer = u8::try_from(query_u64(&req.query, "layer", 0)).map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::InvalidInput, "layer out of range")
-            })?;
-            let fn_sys = query_opt_u64(&req.query, "fn").map(|v| v as u8);
-            with_board(state, |ctx| read_layer(ctx, profile, layer, fn_sys))
-                .map(|keys| json!({ "ok": true, "profile": profile, "layer": layer, "fn_sys": fn_sys, "keys": keys }))
-        }
+            // wrong profile/layer; the same held for `fn` (256 became Windows).
+            let profile = u8::try_from(query_u64(&req.query, "profile", 0))
+                .map_err(|_| "profile out of range".to_string())?;
+            let layer = u8::try_from(query_u64(&req.query, "layer", 0))
+                .map_err(|_| "layer out of range".to_string())?;
+            let fn_sys = match query_opt_u64(&req.query, "fn") {
+                Some(v) => Some(u8::try_from(v).map_err(|_| "fn out of range".to_string())?),
+                None => None,
+            };
+            let keys = with_board(state, |ctx| read_layer(ctx, profile, layer, fn_sys))?;
+            Ok(json!({
+                "ok": true,
+                "profile": profile,
+                "layer": layer,
+                "fn_sys": fn_sys,
+                "keys": keys,
+                "fn_actions": fn_action_list(),
+            }))
+        })(),
         ("POST", "/api/layers") => parse_json::<LayerWriteReq>(&req.body).and_then(|r| {
             audit(format!(
-                "layers profile={} layer={:?} fn={:?} key={} usage={}",
-                r.profile, r.layer, r.fn_sys, r.key, r.usage
+                "layers profile={} layer={:?} fn={:?} key={} usage={:?} raw={:?}",
+                r.profile, r.layer, r.fn_sys, r.key, r.usage, r.raw
             ));
-            let entry = with_board(state, |ctx| {
-                write_layer_key(
-                    ctx,
-                    r.profile,
-                    r.layer.unwrap_or(0),
-                    r.fn_sys,
-                    r.key,
-                    r.usage,
-                )
-            })?;
+            let layer = r.layer.unwrap_or(0);
+            let entry = match (r.raw, r.usage) {
+                (Some(raw), _) => with_board(state, |ctx| {
+                    write_layer_raw(ctx, r.profile, layer, r.fn_sys, r.key, raw)
+                })?,
+                (None, Some(usage)) => with_board(state, |ctx| {
+                    write_layer_key(ctx, r.profile, layer, r.fn_sys, r.key, usage)
+                })?,
+                (None, None) => return Err("usage or raw is required".to_string()),
+            };
             Ok(json!({ "ok": true, "key": entry }))
+        }),
+        ("POST", "/api/layers/copy") => parse_json::<LayerCopyReq>(&req.body).and_then(|r| {
+            let n = with_board(state, |ctx| {
+                copy_layer(ctx, r.profile, r.from, r.to, r.swap)
+            })?;
+            audit(format!(
+                "layers-copy profile={} from={} to={} swap={} entries={n}",
+                r.profile, r.from, r.to, r.swap
+            ));
+            Ok(json!({ "ok": true, "entries": n }))
+        }),
+        ("POST", "/api/layers/copy-fn") => parse_json::<LayerCopyFnReq>(&req.body).and_then(|r| {
+            let n = with_board(state, |ctx| {
+                copy_fn_view(ctx, r.profile, r.from, r.to, r.swap)
+            })?;
+            audit(format!(
+                "layers-copy-fn profile={} from={} to={} swap={} entries={n}",
+                r.profile, r.from, r.to, r.swap
+            ));
+            Ok(json!({ "ok": true, "entries": n }))
         }),
         ("POST", "/api/layers/restore") => parse_json::<RestoreLayerReq>(&req.body).and_then(|r| {
             audit(format!(
@@ -465,7 +873,11 @@ fn handle_connection(
         }),
         ("POST", "/api/rt-flavour") => parse_json::<RtFlavourReq>(&req.body).and_then(|r| {
             with_board(state, |ctx| {
-                ctx.kb.set_rt_flavour(r.mode).map_err(|e| e.to_string())
+                ctx.kb
+                    .set_rt_flavour(r.mode)
+                    .map_err(|e| e.to_string())?;
+                ctx.invalidate_scalars();
+                Ok(())
             })?;
             Ok(json!({ "ok": true, "mode": r.mode }))
         }),
@@ -482,6 +894,7 @@ fn handle_connection(
                 let _ = ctx.kb.set_turbo_mode(0);
                 let _ = ctx.kb.set_rt_flavour(0);
                 let _ = ctx.kb.set_priority_mask(0, 0);
+                ctx.invalidate_scalars();
                 // 0x01 reboots the device while the report is in flight, so a
                 // transport error here usually means it worked. Treat it as
                 // success and let the next request's reconnect decide.
@@ -490,9 +903,7 @@ fn handle_connection(
             });
             if result.is_ok() {
                 // Drop the cached handle: the board just re-enumerated.
-                if let Ok(mut guard) = state.lock() {
-                    *guard = None;
-                }
+                state.clear_board();
             }
             result
         }
@@ -540,14 +951,105 @@ fn handle_connection(
         }),
         ("POST", "/api/options") => parse_json::<OptionsReq>(&req.body).and_then(|r| {
             let opts = with_board(state, |ctx| {
-                apply_options(ctx, r.anti_mistouch, r.rt_stability, r.wasd_swap)
+                apply_options(
+                    ctx,
+                    r.anti_mistouch,
+                    r.rt_stability,
+                    r.wasd_swap,
+                    r.os_mode,
+                    r.fn_layer,
+                )
             })?;
             Ok(json!({
                 "ok": true,
                 "anti_mistouch": opts.anti_mistouch,
                 "rt_stability": opts.rt_stability,
                 "wasd_swap": opts.wasd_swap,
+                "os_mode": opts.os_mode,
+                "fn_layer": opts.fn_layer,
             }))
+        }),
+        ("GET", "/api/auto-os") => with_board(state, |ctx| {
+            ctx.kb.get_auto_os().map_err(|e| e.to_string())
+        })
+        .map(|enabled| json!({ "ok": true, "enabled": enabled })),
+        ("POST", "/api/auto-os") => parse_json::<AutoOsReq>(&req.body).and_then(|r| {
+            with_board(state, |ctx| {
+                ctx.kb.set_auto_os(r.enabled).map_err(|e| e.to_string())
+            })?;
+            audit(format!("auto-os enabled={}", r.enabled));
+            Ok(json!({ "ok": true, "enabled": r.enabled }))
+        }),
+        ("GET", "/api/magnetism-mode") => with_board(state, |ctx| {
+            let mode = ctx.kb.get_magnetism_mode().map_err(|e| e.to_string())?;
+            Ok((mode, ctx.magnetic_mode_readback))
+        })
+        .map(|(mode, readback)| {
+            json!({
+                "ok": true,
+                "mode": mode.to_u8(),
+                "label": mode.label(),
+                "readback": readback,
+            })
+        }),
+        ("POST", "/api/magnetism-mode") => {
+            parse_json::<MagnetismModeReq>(&req.body).and_then(|r| {
+                let mode = monsgeek_keyboard::MagnetismMode::from_u8(r.mode)
+                    .ok_or_else(|| "magnetic mode must be 0-3".to_string())?;
+                with_board(state, |ctx| {
+                    ctx.kb.set_magnetism_mode(mode).map_err(|e| e.to_string())
+                })?;
+                audit(format!("magnetism-mode {} ({})", mode.to_u8(), mode.label()));
+                Ok(json!({ "ok": true, "mode": mode.to_u8(), "label": mode.label() }))
+            })
+        }
+        ("GET", "/api/record") => with_board(state, |ctx| record_status(ctx)).map(|(active, count)| {
+            json!({ "ok": true, "active": active, "count": count })
+        }),
+        ("POST", "/api/record") => parse_json::<RecordReq>(&req.body).and_then(|r| {
+            let action = match r.action.as_str() {
+                "start" => 0u8,
+                "stop" => 1u8,
+                "clear" => 2u8,
+                other => return Err(format!("unknown record action '{other}'")),
+            };
+            let (active, count) = with_board(state, |ctx| record_action(ctx, action))?;
+            Ok(json!({ "ok": true, "active": active, "count": count }))
+        }),
+        ("GET", "/api/record/events") => with_board(state, |ctx| recorded_events(ctx))
+            .map(|events| json!({ "ok": true, "events": events })),
+        ("GET", "/api/axis-types") => with_board(state, |ctx| read_axis_table(ctx)).map(|values| {
+            json!({ "ok": true, "values": values, "values_hex": to_hex(&values) })
+        }),
+        ("POST", "/api/axis-types") => parse_json::<AxisTableReq>(&req.body).and_then(|r| {
+            with_board(state, |ctx| write_axis_table(ctx, &r.values))?;
+            audit(format!("axis-types entries={}", r.values.len()));
+            Ok(json!({ "ok": true }))
+        }),
+        ("GET", "/api/macros") => {
+            let stride = req
+                .query
+                .split('&')
+                .any(|p| p.eq_ignore_ascii_case("stride=half"));
+            with_board(state, |ctx| read_macro_slots(ctx, stride)).map(|dump| {
+                json!({
+                    "ok": true,
+                    "stride_workaround": stride,
+                    "macros": dump.macros.into_iter()
+                        .map(|(slot, data_hex)| json!({ "slot": slot, "data_hex": data_hex }))
+                        .collect::<Vec<_>>(),
+                    "unreadable": dump.unreadable,
+                })
+            })
+        }
+        ("POST", "/api/macros") => parse_json::<MacroSlotsReq>(&req.body).and_then(|r| {
+            let mut entries = Vec::with_capacity(r.macros.len());
+            for m in r.macros {
+                entries.push((m.slot, parse_hex_bytes(&m.data_hex)?));
+            }
+            with_board(state, |ctx| write_macro_slots(ctx, &entries))?;
+            audit(format!("macros slots={}", entries.len()));
+            Ok(json!({ "ok": true }))
         }),
         ("POST", "/api/profile") => parse_json::<ProfileReq>(&req.body).and_then(|r| {
             let prof = Profile::try_from(r.profile)?;
@@ -562,6 +1064,43 @@ fn handle_connection(
             with_board(state, |ctx| apply_rate(ctx, r.hz))?;
             Ok(json!({ "ok": true, "hz": r.hz }))
         }),
+        ("GET", "/api/sleep") => with_board(state, |ctx| {
+            ctx.kb.get_sleep_time().map_err(|e| e.to_string())
+        })
+        .map(|s| {
+            json!({
+                "ok": true,
+                "idle_bt": s.idle_bt,
+                "idle_24g": s.idle_24g,
+                "deep_bt": s.deep_bt,
+                "deep_24g": s.deep_24g,
+            })
+        }),
+        ("POST", "/api/sleep") => parse_json::<SleepReq>(&req.body).and_then(|r| {
+            let s = with_board(state, |ctx| {
+                apply_sleep(ctx, r.idle_bt, r.idle_24g, r.deep_bt, r.deep_24g)
+            })?;
+            Ok(json!({
+                "ok": true,
+                "idle_bt": s.idle_bt,
+                "idle_24g": s.idle_24g,
+                "deep_bt": s.deep_bt,
+                "deep_24g": s.deep_24g,
+            }))
+        }),
+        ("GET", "/api/debounce") => with_board(state, |ctx| {
+            ctx.kb.get_debounce().map_err(|e| e.to_string())
+        })
+        .map(|ms| json!({ "ok": true, "ms": ms })),
+        ("POST", "/api/debounce") => parse_json::<DebounceReq>(&req.body).and_then(|r| {
+            with_board(state, |ctx| {
+                ctx.kb.set_debounce(r.ms).map_err(|e| e.to_string())
+            })?;
+            Ok(json!({ "ok": true, "ms": r.ms }))
+        }),
+        ("GET", "/api/export/wooting") => {
+            with_board(state, |ctx| export_wooting(ctx))
+        }
         ("POST", "/api/import/wooting") => parse_json::<WootingImportReq>(&req.body).and_then(|r| {
             let code = crate::wooting::parse_code(&r.code)?;
             // Network first, then the board lock: fetching can take seconds and
@@ -616,13 +1155,42 @@ fn handle_connection(
             with_board(state, |ctx| apply_modtap(ctx, r.key, r.ms, r.tap, r.hold))
                 .map(|ms| json!({ "ok": true, "ms": ms }))
         }),
+        ("GET", "/api/macro") => (|| -> Result<Value, String> {
+            let key = query_opt_u64(&req.query, "key")
+                .ok_or_else(|| "missing key parameter".to_string())
+                .and_then(|v| u8::try_from(v).map_err(|_| "key out of range".to_string()))?;
+            let view = with_board(state, |ctx| read_macro(ctx, key))?;
+            Ok(serde_json::to_value(view).unwrap_or(Value::Null))
+        })(),
+        ("POST", "/api/macro") => parse_json::<MacroReq>(&req.body).and_then(|r| {
+            let delay = r.delay_ms.unwrap_or(10);
+            let repeat = r.repeat.unwrap_or(1);
+            let slot = r.slot.unwrap_or(0);
+            let kind = r.kind.unwrap_or(0);
+            let events: Option<Vec<(u8, bool, u16)>> = r.events.map(|list| {
+                list.into_iter()
+                    .map(|e| (e.keycode, e.is_down, e.delay_ms))
+                    .collect()
+            });
+            audit(format!(
+                "macro key={} slot={slot} kind={kind} delay={delay} repeat={repeat} frames={:?} text={:?}",
+                r.key,
+                events.as_ref().map(Vec::len),
+                r.text
+            ));
+            with_board(state, |ctx| match &events {
+                Some(events) => write_macro_events(ctx, r.key, events, repeat, slot, kind),
+                None => write_macro(ctx, r.key, &r.text, delay, repeat, slot, kind),
+            })
+            .map(|view| serde_json::to_value(view).unwrap_or(Value::Null))
+        }),
         ("POST", "/api/key") => parse_json::<KeyReq>(&req.body).and_then(|r| {
             let parsed_mode = match r.mode.as_deref() {
                 Some(m) => Some(parse_mode(m)?),
                 None => None,
             };
             audit(format!(
-                "key {:?} act={:?} rel={:?} rt={:?} rtp={:?} rtl={:?} bdz={:?} tdz={:?} mode={:?}",
+                "key {:?} act={:?} rel={:?} rt={:?} rtp={:?} rtl={:?} bdz={:?} tdz={:?} mode={:?} axis={:?}",
                 r.keys,
                 r.actuation_mm,
                 r.release_mm,
@@ -631,9 +1199,16 @@ fn handle_connection(
                 r.rt_lift_mm,
                 r.bottom_deadzone_mm,
                 r.top_deadzone_mm,
-                r.mode
+                r.mode,
+                r.axis_type
             ));
             with_board(state, |ctx| {
+                // Read the switch table before the trigger writes: a read after
+                // a magnetism commit has to wait out the firmware's 2 s gate.
+                let axis_values = match r.axis_type {
+                    Some(t) => Some(plan_axis_types(ctx, &r.keys, t)?),
+                    None => None,
+                };
                 apply_key_settings(
                     ctx,
                     &r.keys,
@@ -646,7 +1221,11 @@ fn handle_connection(
                     parsed_mode,
                     r.rt,
                 )
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())?;
+                if let Some(values) = axis_values {
+                    commit_axis_types(ctx, &values)?;
+                }
+                Ok(())
             })?;
             Ok(json!({ "ok": true }))
         }),
@@ -699,15 +1278,16 @@ fn handle_connection(
             })
         }
         ("POST", "/api/bench") => {
-            let ms = if req.body.is_empty() {
-                1000
+            let (ms, clock_mhz) = if req.body.is_empty() {
+                (1000, None)
             } else {
-                parse_json::<BenchReq>(&req.body)
-                    .map(|r| r.duration_ms.unwrap_or(1000))
-                    .unwrap_or(1000)
+                match parse_json::<BenchReq>(&req.body) {
+                    Ok(r) => (r.duration_ms.unwrap_or(1000), r.clock_mhz),
+                    Err(_) => (1000, None),
+                }
             };
             with_board(state, |ctx| {
-                run_bench(ctx, ms)
+                run_bench(ctx, ms, clock_mhz)
                     .map(|b| serde_json::to_value(b).unwrap_or(Value::Null))
                     .map_err(|e| e.to_string())
             })
@@ -729,6 +1309,49 @@ fn handle_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layer_request_accepts_a_usage_or_a_raw_config() {
+        let usage: LayerWriteReq =
+            serde_json::from_str(r#"{"profile":0,"key":9,"usage":4}"#).unwrap();
+        assert_eq!(usage.usage, Some(4));
+        assert!(usage.raw.is_none());
+
+        let raw: LayerWriteReq =
+            serde_json::from_str(r#"{"profile":0,"key":9,"raw":[10,9,0,0]}"#).unwrap();
+        assert_eq!(raw.raw, Some([10, 9, 0, 0]));
+        assert!(raw.usage.is_none());
+    }
+
+    #[test]
+    fn layer_copy_request_defaults_to_copy_and_accepts_swap() {
+        let copy: LayerCopyReq =
+            serde_json::from_str(r#"{"profile":1,"from":0,"to":2}"#).unwrap();
+        assert_eq!((copy.profile, copy.from, copy.to), (1, 0, 2));
+        assert!(!copy.swap);
+        let swap: LayerCopyReq =
+            serde_json::from_str(r#"{"profile":1,"from":0,"to":2,"swap":true}"#).unwrap();
+        assert!(swap.swap);
+        let fn_req: LayerCopyFnReq =
+            serde_json::from_str(r#"{"profile":0,"from":0,"to":1}"#).unwrap();
+        assert_eq!((fn_req.from, fn_req.to), (0, 1));
+        assert!(!fn_req.swap);
+    }
+
+    #[test]
+    fn macro_request_accepts_text_or_explicit_frames() {
+        let text: MacroReq = serde_json::from_str(r#"{"key":9,"text":"hi"}"#).unwrap();
+        assert!(text.events.is_none());
+        let frames: MacroReq = serde_json::from_str(
+            r#"{"key":9,"repeat":2,"events":[{"keycode":4,"is_down":true,"delay_ms":25}]}"#,
+        )
+        .unwrap();
+        let events = frames.events.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].keycode, 4);
+        assert!(events[0].is_down);
+        assert_eq!(events[0].delay_ms, 25);
+    }
 
     #[test]
     fn query_u64_extracts_named_param_or_falls_back() {

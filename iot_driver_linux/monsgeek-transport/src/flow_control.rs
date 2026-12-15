@@ -378,6 +378,7 @@ impl FlowControlTransport {
         raw_mode: bool,
     ) -> Result<Vec<u8>, TransportError> {
         for attempt in 0..timing::QUERY_RETRIES {
+            let attempt_start = Instant::now();
             // A retry only helps if the firmware has had time to answer: on
             // stock fw v309 the response to a back-to-back query can lag the
             // read by ~100 ms, and a retry that fires immediately re-reads the
@@ -392,27 +393,38 @@ impl FlowControlTransport {
                 continue;
             }
 
-            if delay_ms > 0 {
-                std::thread::sleep(Duration::from_millis(delay_ms));
-            }
-
-            match self.inner.read_report() {
-                Ok(resp) => {
-                    if raw_mode {
-                        return Ok(resp);
+            // Poll inside the settle window instead of sleeping the whole
+            // delay and reading once. The device usually answers much sooner;
+            // a stale frame fails the echo check, so it is safe to keep
+            // reading. This removes up to delay_ms of dead time per query.
+            let deadline = Instant::now() + Duration::from_millis(delay_ms);
+            loop {
+                match self.inner.read_report() {
+                    Ok(resp) => {
+                        if raw_mode || (!resp.is_empty() && resp[0] == cmd_byte) {
+                            if std::env::var_os("MONSGEEK_QUERY_TRACE").is_some() {
+                                eprintln!(
+                                    "[query] 0x{cmd_byte:02X} {} {:.2}ms",
+                                    cmd::name(cmd_byte),
+                                    attempt_start.elapsed().as_secs_f64() * 1000.0
+                                );
+                            }
+                            return Ok(resp);
+                        }
+                        debug!(
+                            "Response mismatch: expected 0x{:02X}, got 0x{:02X}",
+                            cmd_byte,
+                            resp.first().copied().unwrap_or(0)
+                        );
                     }
-                    if !resp.is_empty() && resp[0] == cmd_byte {
-                        return Ok(resp);
+                    Err(e) => {
+                        debug!("Read attempt {} failed: {}", attempt, e);
                     }
-                    debug!(
-                        "Response mismatch: expected 0x{:02X}, got 0x{:02X}",
-                        cmd_byte,
-                        resp.first().copied().unwrap_or(0)
-                    );
                 }
-                Err(e) => {
-                    debug!("Read attempt {} failed: {}", attempt, e);
+                if Instant::now() >= deadline {
+                    break;
                 }
+                std::thread::sleep(Duration::from_millis(1));
             }
         }
 
