@@ -319,10 +319,14 @@ pub fn build_export(
     })
 }
 
-/// Release point that gives Rapid Trigger the same band Wooting uses: it
-/// releases `sensitivity` below actuation, never above 0.10 mm.
+/// Release point that gives Rapid Trigger the same band Wooting uses.
+///
+/// Keeps the 0.10 mm floor when actuation leaves room for it, but is always
+/// strictly below actuation: at 0.10 mm actuation the old floor produced
+/// release == actuation, i.e. no hysteresis at all.
 fn rt_release(actuation: f32, sensitivity: f32) -> f32 {
-    round2((actuation - sensitivity).max(0.10))
+    let floor = round2((actuation - 0.01).max(0.0)).min(0.10);
+    round2((actuation - sensitivity).max(floor))
 }
 
 /// A remap is only worth writing when the profile's usage differs from what
@@ -361,6 +365,18 @@ const WOOTING_POSITIONS: &[(u8, u8, &str)] = &[
 
 pub fn wooting_positions() -> &'static [(u8, u8, &'static str)] {
     WOOTING_POSITIONS
+}
+
+/// Wooting matrix position for a key name, when the layout table has it.
+///
+/// Exporting anything position-based must go through this: our own matrix
+/// index is `col * 6 + row`, which only happens to match the Wooting layout
+/// for some keys (RShift is (4,12) here but (4,13) there).
+pub fn wooting_position_for_name(name: &str) -> Option<(u8, u8)> {
+    WOOTING_POSITIONS
+        .iter()
+        .find(|&&(_, _, n)| n == name)
+        .map(|&(row, col, _)| (row, col))
 }
 
 fn wooting_position_name(row: u8, col: u8) -> Option<&'static str> {
@@ -877,6 +893,15 @@ mod tests {
         assert_eq!(rt_release(1.0, 0.15), 0.85);
         assert_eq!(rt_release(0.2, 0.15), 0.1);
         assert_eq!(rt_release(3.0, 0.5), 2.5);
+        // The shallowest actuation the importer allows must still leave a band.
+        assert_eq!(rt_release(0.10, 0.15), 0.09);
+        for act in [0.10, 0.11, 0.15, 0.2, 1.0, 3.0] {
+            for sens in [0.05, 0.1, 0.15, 0.3, 0.5] {
+                let rel = rt_release(act, sens);
+                assert!(rel < act, "act {act} sens {sens} -> rel {rel}");
+                assert!(rel >= 0.0, "act {act} sens {sens} -> rel {rel}");
+            }
+        }
     }
 
     #[test]
@@ -893,6 +918,15 @@ mod tests {
         assert_eq!(usage_for_key_name("Space"), Some(44));
         assert_eq!(usage_for_key_name("LMeta"), Some(227));
         assert_eq!(usage_for_key_name(""), None);
+    }
+
+    #[test]
+    fn wooting_position_lookup_uses_the_layout_table() {
+        assert_eq!(wooting_position_for_name("A"), Some((3, 1)));
+        // Our matrix puts these at (4,12)/(5,13); the Wooting layout does not.
+        assert_eq!(wooting_position_for_name("RShift"), Some((4, 13)));
+        assert_eq!(wooting_position_for_name("RCtrl"), Some((5, 12)));
+        assert_eq!(wooting_position_for_name("Fn"), None);
     }
 
     #[test]

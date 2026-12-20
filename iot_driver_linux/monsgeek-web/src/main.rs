@@ -36,7 +36,7 @@ enum Cmd {
         #[arg(value_enum)]
         mode: Option<TurboArg>,
     },
-    /// Get or set Rapid Trigger flavour (standard | continuous)
+    /// Get or set Rapid Trigger flavour (standard | continuous | relative)
     RtFlavour {
         #[arg(value_enum)]
         flavour: Option<RtFlavourArg>,
@@ -169,6 +169,18 @@ enum Cmd {
         /// Optional payload bytes, comma-separated
         #[arg(long, value_delimiter = ',')]
         data: Vec<u8>,
+    },
+    /// Per-key Rapid Trigger trace (patch 0xA6): stock latch/peak, patch state,
+    /// filtered ADC, depth and trigger points. Useful while pressing one key.
+    RtTrace {
+        /// Matrix key index (0..83)
+        key: u8,
+        /// Samples to take (watch a press over time)
+        #[arg(long, default_value_t = 1)]
+        repeat: usize,
+        /// Delay between samples in milliseconds
+        #[arg(long, default_value_t = 100)]
+        interval_ms: u64,
     },
     /// Dump the calibration flash region (patch command 0xE9, read-only)
     CalDump {
@@ -585,8 +597,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 SnapTapCmd::Pair { a, b } => {
                     let ia = board::resolve_key(&ctx.kb, &a)?;
                     let ib = board::resolve_key(&ctx.kb, &b)?;
-                    ctx.kb.set_snaptap_pair(ia, ib)?;
-                    println!("Paired {} (#{ia}) <-> {} (#{ib})", a, b);
+                    board::pair_snaptap(&ctx, ia, ib)?;
+                    println!("Paired {} (#{ia}) <-> {} (#{ib}) (both set to SnapTap)", a, b);
                 }
                 SnapTapCmd::Clear { key } => {
                     let idx = board::resolve_key(&ctx.kb, &key)?;
@@ -777,6 +789,122 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 b.last_cycles,
                 b.assumed_clock_hz / 1e6
             );
+            println!(
+                "scan body: max={:.2}us avg={:.2}us | post-scan: max={:.2}us avg={:.2}us",
+                b.scan_max_us, b.scan_avg_us, b.post_max_us, b.post_avg_us
+            );
+            println!(
+                "  post-scan split: exit->0x0800FB40 max={:.2}us avg={:.2}us | 0x0800FB40 tail->next scan max={:.2}us avg={:.2}us",
+                b.to_post_max_us, b.to_post_avg_us, b.post_tail_max_us, b.post_tail_avg_us
+            );
+            println!(
+                "  0x0800FB40 duration: max={:.2}us avg={:.2}us",
+                b.post_dur_max_us, b.post_dur_avg_us
+            );
+            if b.p95_us > 0.0 {
+                println!(
+                    "  pass-period percentiles (log2 histogram): p50<={:.2}us p95<={:.2}us p99<={:.2}us",
+                    b.p50_us, b.p95_us, b.p99_us
+                );
+                let buckets = b
+                    .hist
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| **v > 0)
+                    .map(|(i, v)| format!("{i}:{v}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                println!("  pass-period buckets (log2, bucket 0 = <128 cycles): {buckets}");
+            }
+            if b.in_latency_samples > 0 {
+                let eps = b
+                    .in_latency_ep_max_us
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| **v > 0.0)
+                    .map(|(i, v)| format!("EP{i}={v:.1}us"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                println!(
+                    "  press->IN latency: EP1 max={:.2}us avg={:.2}us ({} samples / {} edges) | {}",
+                    b.in_latency_ep_max_us[1],
+                    b.in_latency_avg_us,
+                    b.in_latency_samples,
+                    b.in_latency_edges,
+                    eps
+                );
+            }
+            let mut cols: Vec<(usize, f64)> = b
+                .scan_max_by_col_us
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|(_, v)| *v > 0.0)
+                .collect();
+            if !cols.is_empty() {
+                cols.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                let top = cols
+                    .iter()
+                    .take(3)
+                    .map(|(i, v)| format!("col{i}={v:.1}us"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                println!("  scan-body max by column: {top}");
+            }
+            let counts = b
+                .scan_count_by_col
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| **v > 0)
+                .map(|(i, v)| format!("c{i}:{v}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !counts.is_empty() {
+                println!("  column pass counts: {counts}");
+            }
+            const HANDLER_LABELS: [&str; 5] = ["ADC", "RT", "SnapTap", "WD", "Rec"];
+            let handlers = (0..5)
+                .filter(|&i| b.handler_samples[i] > 0)
+                .map(|i| {
+                    format!(
+                        "{} max={:.1}/avg={:.1}us",
+                        HANDLER_LABELS[i], b.handler_max_us[i], b.handler_avg_us[i]
+                    )
+                })
+                .collect::<Vec<_>>();
+            if !handlers.is_empty() {
+                println!("  handler cost: {}", handlers.join(" | "));
+            }
+            if b.hclk_hz > 0 {
+                println!(
+                    "  HCLK: {:.3} MHz (decoded by firmware from RCC)",
+                    f64::from(b.hclk_hz) / 1e6
+                );
+            }
+            if b.usb_isr_entries > 0 || b.pending_arms > 0 {
+                println!(
+                    "  ISR: USB IN max={:.1}us avg={:.1}us ({}/{} runs) | post-wait max={:.1}us avg={:.1}us ({} waits / {} arms)",
+                    b.usb_isr_max_us,
+                    b.usb_isr_avg_us,
+                    b.usb_isr_samples,
+                    b.usb_isr_entries,
+                    b.post_wait_max_us,
+                    b.post_wait_avg_us,
+                    b.post_wait_samples,
+                    b.pending_arms
+                );
+            }
+            if b.post_edge_samples > 0 || b.direct_edge_samples > 0 {
+                println!(
+                    "  press->IN split: post-path max={:.1}us avg={:.1}us ({}) | direct max={:.1}us avg={:.1}us ({})",
+                    b.post_edge_max_us,
+                    b.post_edge_avg_us,
+                    b.post_edge_samples,
+                    b.direct_edge_max_us,
+                    b.direct_edge_avg_us,
+                    b.direct_edge_samples
+                );
+            }
             Ok(())
         }
         Cmd::Raw { cmd, data } => {
@@ -789,6 +917,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 resp.len(),
                 hex.join(" ")
             );
+            Ok(())
+        }
+        Cmd::RtTrace { key, repeat, interval_ms } => {
+            let ctx = board::connect_board()?;
+            let u16_at = |resp: &[u8], o: usize| {
+                u16::from_le_bytes([resp[o], resp[o + 1]])
+            };
+            for n in 0..repeat.max(1) {
+                // 0xA6 is a patch-only, read-only snapshot of one matrix key.
+                let resp = ctx.kb.query_raw_data(0xA6, &[key])?;
+                if resp.len() < 20 {
+                    return Err(format!(
+                        "RT trace: got {} bytes, expected at least 20 (is MONSMOD patched?)",
+                        resp.len()
+                    )
+                    .into());
+                }
+                println!(
+                    "#{key}: latch={} peak={} state={} filtered={} depth={} \
+                     pressed={} mode=0x{:02x} act={} rel={} rtp={} rtl={}",
+                    u16_at(&resp, 0), u16_at(&resp, 2), resp[8],
+                    u16_at(&resp, 4), u16_at(&resp, 6), resp[9], resp[10],
+                    u16_at(&resp, 12), u16_at(&resp, 14),
+                    u16_at(&resp, 16), u16_at(&resp, 18),
+                );
+                if n + 1 < repeat.max(1) {
+                    std::thread::sleep(std::time::Duration::from_millis(interval_ms));
+                }
+            }
             Ok(())
         }
         Cmd::CalDump { pages, out } => {
@@ -916,6 +1073,26 @@ mod tests {
                 assert_eq!(data, vec![1, 2]);
             }
             _ => panic!("expected Raw"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_rt_trace_samples() {
+        let one = Cli::try_parse_from(["monsgeek-web", "rt-trace", "9"]).unwrap();
+        match one.cmd {
+            Some(Cmd::RtTrace { key, repeat, interval_ms }) => {
+                assert_eq!((key, repeat, interval_ms), (9, 1, 100));
+            }
+            _ => panic!("expected RtTrace"),
+        }
+        let watch = Cli::try_parse_from([
+            "monsgeek-web", "rt-trace", "9", "--repeat", "20", "--interval-ms", "50",
+        ]).unwrap();
+        match watch.cmd {
+            Some(Cmd::RtTrace { key, repeat, interval_ms }) => {
+                assert_eq!((key, repeat, interval_ms), (9, 20, 50));
+            }
+            _ => panic!("expected RtTrace"),
         }
     }
 

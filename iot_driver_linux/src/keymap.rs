@@ -422,6 +422,26 @@ pub struct RawKeyRows {
     pub snaptap: Vec<u8>,
 }
 
+/// A real SnapTap pair is mutual between two named keys.
+///
+/// `GET_MULTI_MAGNETISM` replies carry no command echo, so a zeroed/foreign
+/// bind page decodes as "every key is bound to index 0". A one-sided binding or
+/// a partner at an unnamed matrix gap is noise, not a pair (the same rule the
+/// web snapshot applies in `valid_snaptap_partner`).
+fn valid_snaptap_partner(snap: &[u8], idx: usize, names: &[String]) -> Option<u8> {
+    let partner = *snap.get(idx)?;
+    let pi = partner as usize;
+    if partner == SNAPTAP_UNBOUND
+        || pi == idx
+        || pi >= names.len()
+        || names[pi].starts_with('#')
+        || snap.get(pi).copied() != Some(idx as u8)
+    {
+        return None;
+    }
+    Some(partner)
+}
+
 /// Fuse the raw tables into one row per physical key.
 pub fn build_key_rows(raw: &RawKeyRows) -> Vec<KeyRow> {
     let key_count = raw.key_count;
@@ -498,8 +518,7 @@ pub fn build_key_rows(raw: &RawKeyRows) -> Vec<KeyRow> {
             dks_travel: dks_travels.get(i).copied().unwrap_or(0),
             dks_modes: DksConfig::trigger_modes_from_blob(dks_blob, i),
             modtap_ms: modtap.get(i).copied().unwrap_or(0),
-            snaptap_partner: (snap != SNAPTAP_UNBOUND && (snap as usize) < key_count)
-                .then_some(snap),
+            snaptap_partner: valid_snaptap_partner(snaptap, i, &raw.names),
         });
     }
     rows
@@ -694,6 +713,26 @@ mod tests {
                 .filter(|r| r.index != MatrixPos::new(3))
                 .all(|r| r.fn_action.is_none())
         );
+    }
+
+    /// A zeroed bind page means "every key bound to 0", which is a matrix gap;
+    /// only a mutual binding between two named keys is a real pair.
+    #[test]
+    fn snaptap_partner_requires_a_mutual_named_binding() {
+        let names: Vec<String> = (0..6)
+            .map(|i| if i == 0 { "#0".to_string() } else { format!("K{i}") })
+            .collect();
+
+        let zeroed = vec![0u8; 6];
+        assert_eq!(valid_snaptap_partner(&zeroed, 2, &names), None, "gap partner");
+
+        let mut one_sided = vec![SNAPTAP_UNBOUND; 6];
+        one_sided[2] = 3;
+        assert_eq!(valid_snaptap_partner(&one_sided, 2, &names), None, "one-sided");
+
+        one_sided[3] = 2;
+        assert_eq!(valid_snaptap_partner(&one_sided, 2, &names), Some(3));
+        assert_eq!(valid_snaptap_partner(&one_sided, 3, &names), Some(2));
     }
 
     /// The raw bytes are kept verbatim, since re-encoding moves a lone usage slot.

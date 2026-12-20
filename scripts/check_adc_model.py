@@ -51,44 +51,48 @@ def main():
             print(build.stderr, file=sys.stderr)
             return 1
 
+        # Variant 0 is the legacy filter; variant 1 is the tuned default that
+        # the runtime switch (vendor 0xA7) selects.
+        variants = [
+            (0, dict(fast_window_threshold=60, fast_window_len=2,
+                     fast_guard="monotonic")),
+            (1, dict(fast_window_threshold=60, fast_window_len=2,
+                     fast_guard="monotonic", fast_threshold=8, deadband=2,
+                     hybrid_switch=40)),
+        ]
         for seed in seeds:
             stream = synthetic_stream(2500, seed)
-            run = subprocess.run(
-                [exe],
-                input="\n".join(str(v) for v in stream) + "\n",
-                capture_output=True, text=True,
-            )
-            if run.returncode != 0:
-                print("FAIL: harness exited", run.returncode, file=sys.stderr)
-                return 1
-            c_out = [int(v) for v in run.stdout.split()]
-
-            # adc_filter_core.h is the shipped firmware: fast two-sample
-            # window above ADC_FAST_WINDOW_SPEED with the monotonic guard.
-            model = AdcFilter(
-                fast_window_threshold=60,
-                fast_window_len=2,
-                fast_guard="monotonic",
-            )
-            py_out = [model.step(v) for v in stream]
-
-            if len(c_out) != len(py_out):
-                print(
-                    f"FAIL seed {seed}: length C={len(c_out)} "
-                    f"Python={len(py_out)}",
-                    file=sys.stderr,
+            for variant, params in variants:
+                run = subprocess.run(
+                    [exe, str(variant)],
+                    input="\n".join(str(v) for v in stream) + "\n",
+                    capture_output=True, text=True,
                 )
-                return 1
-            for i, (raw, c, p) in enumerate(zip(stream, c_out, py_out)):
-                if c != p:
+                if run.returncode != 0:
+                    print("FAIL: harness exited", run.returncode, file=sys.stderr)
+                    return 1
+                c_out = [int(v) for v in run.stdout.split()]
+
+                model = AdcFilter(**params)
+                py_out = [model.step(v) for v in stream]
+
+                if len(c_out) != len(py_out):
                     print(
-                        f"FAIL seed {seed} sample {i}: "
-                        f"raw={raw} C={c} Python={p}",
+                        f"FAIL seed {seed} variant {variant}: length C={len(c_out)} "
+                        f"Python={len(py_out)}",
                         file=sys.stderr,
                     )
                     return 1
-            configs += 1
-            total += len(stream)
+                for i, (raw, c, p) in enumerate(zip(stream, c_out, py_out)):
+                    if c != p:
+                        print(
+                            f"FAIL seed {seed} variant {variant} sample {i}: "
+                            f"raw={raw} C={c} Python={p}",
+                            file=sys.stderr,
+                        )
+                        return 1
+                configs += 1
+                total += len(stream)
 
     print(
         f"adc model check: OK ({configs} streams, {total} samples, "

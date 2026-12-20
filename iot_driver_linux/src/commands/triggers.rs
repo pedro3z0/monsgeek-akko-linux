@@ -1838,11 +1838,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn standard_plan_default_release_equals_actuation() {
+    fn standard_plan_default_release_is_one_sensitivity_below_actuation() {
+        // The default has to leave an un-arm band; release == actuation made the
+        // key re-fire inside its own hysteresis.
         let plan = standard_rt_plan(0.8, 0.2, None, Precision::Medium).expect("valid plan");
         assert_eq!(plan.actuation, 80);
         assert_eq!(plan.sensitivity, 20);
-        assert_eq!(plan.release, 80);
+        assert_eq!(plan.release, 60);
     }
 
     #[test]

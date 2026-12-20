@@ -42,10 +42,16 @@ SECTIONS {
         *(COMMON)
         __patch_bss_end = .;
     } > PATCH_SRAM
+    /* There is no startup copy from flash, so an initialized static would
+     * silently read garbage. Fail the build instead of discarding it. */
+    .data_check : {
+        *(.data*)
+    } > PATCH_SRAM
+    ASSERT(SIZEOF(.data_check) == 0,
+           "initialized data is not supported in the patch; use zero-initialized BSS")
     /DISCARD/ : {
         *(.ARM.*)
         *(.comment)
         *(.note*)
-        *(.data*)
     }
 }

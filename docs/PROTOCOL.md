@@ -666,11 +666,16 @@ Used with SET/GET_MULTI_MAGNETISM for per-key hall effect settings:
 | Value | Mode |
 |-------|------|
 | 0 | Normal |
-| 1 | Rapid Trigger |
+| 1 | Undocumented. On FUN60 Pro v309 it disables the key (verified), so do not treat it as a Rapid Trigger mode. |
 | 2 | DKS (Dynamic Keystroke) |
 | 3 | Mod-Tap |
-| 4 | Toggle |
-| 5 | Snap Tap |
+| 4 | Toggle-Hold |
+| 5 | Toggle-Dots |
+| 7 | Snap Tap |
+
+Rapid Trigger is **not** a base mode: it is the orthogonal `0x80` flag OR-ed
+onto any base value (e.g. `0x87` = Snap Tap with RT). See
+[FUN60_PRO.md §6](FUN60_PRO.md#6-modes-and-the-rtcrt-question).
 
 ---
 

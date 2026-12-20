@@ -348,11 +348,16 @@ The dongle uses a HID Feature report instead of a vendor command because 0xE7 is
 | 9 | `turbo` | Zero-jitter main loop + native firmware LED blanking | — |
 | 10 | `priority_scan` | Interleaved per-column priority scan (max 5 keys, `0x21`/`0xA1`) | — |
 | 11 | `cal_latch` | Paged per-key peak-travel latch for max calibration (`0xA3`) | — |
+| 12 | `bench_hist` | Log2 pass-period histogram on `GET_BENCH` page 1 (`0xA2`) | — |
+| 13 | `bench_in_lat` | Press-edge → USB IN completion counters on `GET_BENCH` page 2 (`0xA2`) | — |
+| 14 | `bench_col` | Per-column scan-body maxima on `GET_BENCH` page 3 (`0xA2`) | — |
+| 15 | `bench_perf` | Per-handler cycle attribution on `GET_BENCH` page 4, plus ISR brackets and real HCLK on page 5 (`0xA2`); the 16-bit capability space is full, so both pages share this bit | — |
 
 Current values: MONSMOD (M1 V5) = 0x004F, MONSDON = 0x0031,
-MONSMOD (FUN60 Pro v309) = **0x0E80** as built (`standard_rt | turbo |
-priority_scan | cal_latch`). The FUN60 Pro currently running 0x0680 predates
-the calibration latch — bit 11 only appears after the next flash.
+MONSMOD (FUN60 Pro v309) = **0xFE80** as built (`standard_rt | turbo |
+priority_scan | cal_latch | bench_hist | bench_in_lat | bench_col |
+bench_perf`). A FUN60 Pro flashed before the benchmark pages reports 0x0E80,
+and one without the calibration latch 0x0680.
 
 The FUN60 Pro (dev_id 2304) has its own patch tree at
 `firmwares/2304-v309/patch/` and its own hook set; see
@@ -362,7 +367,7 @@ the extension opcodes and the calibration latch.
 Its patch also has a second code region (`.text2`) at `0x08020000`, the erased
 gap inside the app area before config; `hooks.py` splices it alongside the stock
 holes. Current FUN60 Pro capabilities are `standard_rt | turbo | priority_scan |
-cal_latch` (`0x0E80`).
+cal_latch | bench_hist | bench_in_lat | bench_col | bench_perf` (`0xFE80`).
 
 ### Symbol export pipeline
 

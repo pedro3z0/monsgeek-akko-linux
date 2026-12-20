@@ -19,6 +19,9 @@ ROWS = 6
 
 
 def ms_delta(now, last, clock):
+    if clock == 0:
+        # Mirror rec_ms_delta: an unknown clock yields no meaningful delay.
+        return 0
     cycles = (now - last) & U32
     ms = (cycles * 1000) // clock
     return min(ms, 65535)
@@ -28,6 +31,11 @@ def push(buf, key, down, delay, limit=8):
     if len(buf) >= limit:
         return
     buf.append((key, down, delay))
+
+
+def read_byte(buf, count, idx):
+    raw = b"".join(bytes([k, dn]) + dl.to_bytes(2, "little") for k, dn, dl in buf)
+    return raw[idx] if idx < count * 4 else 0
 
 
 def edges(prev, cur, limit):
@@ -61,11 +69,11 @@ def main():
     buf = []
     prev = [0] * COLUMNS
     for _ in range(4000):
-        kind = rnd.randrange(4)
+        kind = rnd.randrange(5)
         if kind == 0:
             now = rnd.getrandbits(32)
             last = rnd.getrandbits(32)
-            clock = rnd.choice([1, 1000, 1_000_000, 216_000_000])
+            clock = rnd.choice([0, 1, 1000, 1_000_000, 216_000_000])
             lines.append(f"D {now} {last} {clock}")
             expected.append(str(ms_delta(now, last, clock)))
         elif kind == 1:
@@ -80,6 +88,11 @@ def main():
             push(buf, key, down, delay)
             tail = f" {buf[-1][0]} {buf[-1][1]} {buf[-1][2]}" if buf else ""
             expected.append(f"{len(buf)}{tail}")
+        elif kind == 4:
+            count = rnd.randrange(0, len(buf) + 1)
+            idx = rnd.randrange(0, count * 4 + 5)
+            lines.append(f"X {count} {idx}")
+            expected.append(str(read_byte(buf, count, idx)))
         else:
             cur = [rnd.randrange(256) for _ in range(COLUMNS)]
             limit = rnd.randrange(0, 9)
@@ -122,6 +135,7 @@ def main():
     # Explicit edge properties.
     assert ms_delta(0x10000, 0xFFFF0000, 1_000_000) == 131
     assert ms_delta(100_000, 0, 1000) == 65535
+    assert ms_delta(0xFFFFFFFF, 0, 0) == 0, "unknown clock must not divide by zero"
     p = [0] * COLUMNS
     cur = [0] * COLUMNS
     cur[2] = (1 << 3) | (1 << 4)

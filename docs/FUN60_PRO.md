@@ -223,9 +223,10 @@ internal behaviour is not observable from the host.
 
 - **Top deadzone (0xFB) is junk on stock v309.** It reads like `64485`, `7424` —
   the stock table lookup is out of bounds. The MONSMOD patch intercepts SET and
-  GET for `0xFB` and keeps its own per-key table in patch SRAM; the ADC hook
-  clamps reported travel to zero below it and passes values above unchanged, so
-  it removes rest noise without adding pre-travel or shrinking the bottom range.
+  GET for `0xFB` and keeps its own per-key table in patch SRAM, persisted in the
+  patch config NVS so it survives a reboot; the depth-dispatch hook clamps
+  reported travel to zero below it (with Schmitt hysteresis) and passes values
+  above unchanged, so it removes rest noise without shrinking the bottom range.
   The driver writes it per key (`set_top_deadzone_key`) and exposes it in the web
   key inspector.
 - Sub-command 0x04 is worth a second look: on this board `dks_travel` read back
@@ -470,3 +471,6 @@ Row 0 of the 14×6 scan matrix is unpopulated: all 60 named keys are on rows
 - ADC filtering uses a trimmed mean plus movement-accumulated EMA tiers (with
   a guarded two-sample fast window on sustained movement), and patch NVS saves
   are deferred until the keyboard is idle.
+- Benchmark telemetry (`GET_BENCH` `0xA2`, pages 0-6, capability bits 12-15)
+  and the measured latency results are documented in
+  [LATENCY_RESEARCH.md](LATENCY_RESEARCH.md).

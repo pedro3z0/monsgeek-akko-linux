@@ -57,6 +57,26 @@ impl PatchInfo {
         // Capability bit 11 (`cal_latch`), matching the firmware's CAPABILITIES mask.
         self.capabilities & (1 << 11) != 0
     }
+
+    /// Firmware serves the pass-period log2 histogram on `GET_BENCH` page 1.
+    pub fn has_bench_hist(&self) -> bool {
+        self.capabilities & (1 << 12) != 0
+    }
+
+    /// Firmware serves edge-to-USB-IN latency counters on `GET_BENCH` page 2.
+    pub fn has_bench_in_lat(&self) -> bool {
+        self.capabilities & (1 << 13) != 0
+    }
+
+    /// Firmware serves the per-column scan-body max on `GET_BENCH` page 3.
+    pub fn has_bench_col(&self) -> bool {
+        self.capabilities & (1 << 14) != 0
+    }
+
+    /// Firmware serves per-handler cycle attribution on `GET_BENCH` page 4.
+    pub fn has_bench_perf(&self) -> bool {
+        self.capabilities & (1 << 15) != 0
+    }
 }
 
 /// Status of a single animation definition slot.
@@ -169,6 +189,22 @@ pub struct BenchmarkTelemetry {
     pub last_cycles: u32,
     pub avg_cycles: u32,
     pub sample_count: u32,
+    /// Longest time spent inside one matrix-scan pass (entry to exit hook).
+    pub scan_max_cycles: u32,
+    /// Average time spent inside a matrix-scan pass.
+    pub scan_avg_cycles: u32,
+    /// Longest/average post-scan gap (period minus the previous scan body).
+    pub post_max_cycles: u32,
+    pub post_avg_cycles: u32,
+    /// Gap from our exit hook to the stock 0x0800FB40 entry, and that routine's
+    /// tail until the next scan entry.
+    pub to_post_max_cycles: u32,
+    pub to_post_avg_cycles: u32,
+    pub post_tail_max_cycles: u32,
+    pub post_tail_avg_cycles: u32,
+    /// Duration of the stock post-scan routine itself (entry to main return).
+    pub post_dur_max_cycles: u32,
+    pub post_dur_avg_cycles: u32,
 }
 
 impl BenchmarkTelemetry {
@@ -223,6 +259,75 @@ impl BenchmarkTelemetry {
             0.0
         }
     }
+    /// Longest matrix-scan body in µs (compare with [`Self::max_us_at`]).
+    pub fn scan_max_us_at(&self, clock_hz: f64) -> f64 {
+        self.scan_max_cycles as f64 / (clock_hz / 1e6)
+    }
+    /// Average matrix-scan body in µs.
+    pub fn scan_avg_us_at(&self, clock_hz: f64) -> f64 {
+        self.scan_avg_cycles as f64 / (clock_hz / 1e6)
+    }
+    /// Longest post-scan gap in µs.
+    pub fn post_max_us_at(&self, clock_hz: f64) -> f64 {
+        self.post_max_cycles as f64 / (clock_hz / 1e6)
+    }
+    /// Average post-scan gap in µs.
+    pub fn post_avg_us_at(&self, clock_hz: f64) -> f64 {
+        self.post_avg_cycles as f64 / (clock_hz / 1e6)
+    }
+}
+
+/// Edge-to-USB-IN latency counters from `GET_BENCH` page 2.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InLatency {
+    /// Per-endpoint maximum, in DWT cycles.
+    pub ep_max_cycles: [u32; 8],
+    /// Average cycles from a press edge to the EP1 IN completion.
+    pub avg_cycles: u32,
+    pub samples: u32,
+    /// Press edges timestamped (some may not have an EP1 completion yet).
+    pub edges: u32,
+    pub last_ep: u32,
+}
+
+/// Per-handler cycle attribution from `GET_BENCH` page 4.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HandlerPerf {
+    pub max_cycles: [u32; 5],
+    pub avg_cycles: [u32; 5],
+    pub samples: [u32; 5],
+}
+
+impl HandlerPerf {
+    /// Handler order on the wire.
+    pub const NAMES: [&'static str; 5] =
+        ["ADC filter", "RT eval", "SnapTap eval", "Watchdog", "Recorder"];
+}
+
+/// ISR brackets and the HCLK the firmware computed from its clock registers
+/// (`GET_BENCH` page 5).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IsrPerf {
+    /// HCLK in Hz as decoded by the stock clock routine.
+    pub hclk_hz: u32,
+    pub usb_max_cycles: u32,
+    pub usb_avg_cycles: u32,
+    pub usb_samples: u32,
+    /// Wait from the first newly pressed key to the next 200 Hz post tick.
+    pub post_wait_max_cycles: u32,
+    pub post_wait_avg_cycles: u32,
+    pub post_wait_samples: u32,
+    /// USB IN bracket entries, and how often a post-wait was armed.
+    pub usb_entries: u32,
+    pub pending_arms: u32,
+    /// Press->IN completion split by whether the edge happened inside the
+    /// 200 Hz post-scan routine.
+    pub post_edge_max_cycles: u32,
+    pub post_edge_avg_cycles: u32,
+    pub post_edge_samples: u32,
+    pub direct_edge_max_cycles: u32,
+    pub direct_edge_avg_cycles: u32,
+    pub direct_edge_samples: u32,
 }
 
 /// Priority scan opcodes (firmware extension)
@@ -1869,6 +1974,21 @@ impl KeyboardInterface {
     /// Bind two keys as a Snap-Tap (SOCD) pair. The binding is bidirectional, so
     /// both directions are written (matching the vendor app).
     pub fn set_snaptap_pair(&self, key_a: u8, key_b: u8) -> Result<(), KeyboardError> {
+        // The per-key form writes `page = key index` into a firmware table that
+        // is indexed without bounds checks, so validate before sending.
+        for key in [key_a, key_b] {
+            if key >= self.key_count {
+                return Err(KeyboardError::InvalidParameter(format!(
+                    "SnapTap key #{key} out of range (max {})",
+                    self.key_count.saturating_sub(1)
+                )));
+            }
+        }
+        if key_a == key_b {
+            return Err(KeyboardError::InvalidParameter(
+                "SnapTap needs two different keys".into(),
+            ));
+        }
         self.set_magnetism_simple(mag_cmd::SNAPTAP_ENABLE, key_a, false, &[key_b])?;
         self.set_magnetism_simple(mag_cmd::SNAPTAP_ENABLE, key_b, true, &[key_a])
     }
@@ -1876,6 +1996,12 @@ impl KeyboardInterface {
     /// Clear a key's Snap-Tap binding, also clearing its partner's
     /// back-reference so the pair is fully dissolved.
     pub fn clear_snaptap(&self, key_index: u8) -> Result<(), KeyboardError> {
+        if key_index >= self.key_count {
+            return Err(KeyboardError::InvalidParameter(format!(
+                "SnapTap key #{key_index} out of range (max {})",
+                self.key_count.saturating_sub(1)
+            )));
+        }
         let binds = self.get_snaptap_binds()?;
         let partner = binds
             .get(key_index as usize)
@@ -2531,6 +2657,12 @@ impl KeyboardInterface {
         // resp[10..13] = last cycles (u32 LE)
         // resp[14..17] = avg cycles (u32 LE)
         // resp[18..21] = sample count (u32 LE)
+        // resp[22..25] = max matrix-scan body cycles (u32 LE)
+        // resp[26..29] = avg matrix-scan body cycles (u32 LE)
+        // resp[30..33] = max post-scan gap cycles (u32 LE)
+        // resp[34..37] = avg post-scan gap cycles (u32 LE)
+        // resp[38..53] = to-post and post-tail max/avg cycles (u32 LE each)
+        // resp[54..61] = post-scan routine duration max/avg cycles (u32 LE)
         let parse_u32 = |offset: usize| -> u32 {
             let mut bytes = [0u8; 4];
             for (i, byte) in bytes.iter_mut().enumerate() {
@@ -2546,6 +2678,188 @@ impl KeyboardInterface {
             last_cycles: parse_u32(10),
             avg_cycles: parse_u32(14),
             sample_count: parse_u32(18),
+            scan_max_cycles: parse_u32(22),
+            scan_avg_cycles: parse_u32(26),
+            post_max_cycles: parse_u32(30),
+            post_avg_cycles: parse_u32(34),
+            to_post_max_cycles: parse_u32(38),
+            to_post_avg_cycles: parse_u32(42),
+            post_tail_max_cycles: parse_u32(46),
+            post_tail_avg_cycles: parse_u32(50),
+            post_dur_max_cycles: parse_u32(54),
+            post_dur_avg_cycles: parse_u32(58),
+        })
+    }
+
+    /// Number of log2 buckets in the pass-period histogram.
+    pub const BENCH_HIST_BUCKETS: usize = 16;
+
+    /// Inclusive upper cycle count of one histogram bucket. Bucket 0 is
+    /// 0..=127 cycles and each next bucket doubles; the top bucket is
+    /// open-ended, so this is a lower bound there.
+    pub fn bench_hist_bucket_upper(bucket: usize) -> u32 {
+        if bucket == 0 {
+            127
+        } else {
+            (1u32 << (7 + bucket)).saturating_sub(1)
+        }
+    }
+
+    /// Read the pass-period log2 histogram (`GET_BENCH` page 1).
+    ///
+    /// The response is raw data with no command echo, so this uses the
+    /// no-echo query path. Counts are per bucket; percentiles are a host
+    /// concern. Returns an error on firmware that predates the page.
+    pub fn get_benchmark_histogram(&self) -> Result<[u32; Self::BENCH_HIST_BUCKETS], KeyboardError> {
+        let resp = self
+            .transport
+            .query_raw(BENCH_MODE_GET, &[1], ChecksumType::Bit7)?;
+        let need = Self::BENCH_HIST_BUCKETS * 4;
+        if resp.len() < need {
+            return Err(KeyboardError::UnexpectedResponse(format!(
+                "bench histogram: got {} bytes, expected {need}",
+                resp.len()
+            )));
+        }
+        let mut out = [0u32; Self::BENCH_HIST_BUCKETS];
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = u32::from_le_bytes([resp[i * 4], resp[i * 4 + 1], resp[i * 4 + 2], resp[i * 4 + 3]]);
+        }
+        Ok(out)
+    }
+
+    /// Read edge-to-USB-IN latency counters (`GET_BENCH` page 2).
+    ///
+    /// The edge is a HID key press; the completion is the boot-keyboard IN
+    /// endpoint. Values are DWT cycles (divide by HCLK for time).
+    pub fn get_benchmark_in_latency(&self) -> Result<InLatency, KeyboardError> {
+        let resp = self
+            .transport
+            .query_raw(BENCH_MODE_GET, &[2], ChecksumType::Bit7)?;
+        if resp.len() < 48 {
+            return Err(KeyboardError::UnexpectedResponse(format!(
+                "bench IN latency: got {} bytes, expected 48",
+                resp.len()
+            )));
+        }
+        let word = |i: usize| {
+            u32::from_le_bytes([resp[i * 4], resp[i * 4 + 1], resp[i * 4 + 2], resp[i * 4 + 3]])
+        };
+        let mut ep_max_cycles = [0u32; 8];
+        for (i, slot) in ep_max_cycles.iter_mut().enumerate() {
+            *slot = word(i);
+        }
+        Ok(InLatency {
+            ep_max_cycles,
+            avg_cycles: word(8),
+            samples: word(9),
+            edges: word(10),
+            last_ep: word(11),
+        })
+    }
+
+    /// Columns in the per-column scan-body table (the RY5088 matrix is 14 wide).
+    pub const BENCH_COL_MAX: usize = 14;
+
+    /// Read the per-column scan-body max (`GET_BENCH` page 3), in DWT cycles.
+    pub fn get_benchmark_column_max(&self) -> Result<[u32; Self::BENCH_COL_MAX], KeyboardError> {
+        let resp = self
+            .transport
+            .query_raw(BENCH_MODE_GET, &[3], ChecksumType::Bit7)?;
+        let need = Self::BENCH_COL_MAX * 4;
+        if resp.len() < need {
+            return Err(KeyboardError::UnexpectedResponse(format!(
+                "bench column max: got {} bytes, expected {need}",
+                resp.len()
+            )));
+        }
+        let mut out = [0u32; Self::BENCH_COL_MAX];
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = u32::from_le_bytes([resp[i * 4], resp[i * 4 + 1], resp[i * 4 + 2], resp[i * 4 + 3]]);
+        }
+        Ok(out)
+    }
+
+    /// Read the per-column pass counts (`GET_BENCH` page 6).
+    ///
+    /// This is the visit frequency the per-column max cannot show, so it is
+    /// what actually validates Priority Scan's column boost.
+    pub fn get_benchmark_column_count(&self) -> Result<[u32; Self::BENCH_COL_MAX], KeyboardError> {
+        let resp = self
+            .transport
+            .query_raw(BENCH_MODE_GET, &[6], ChecksumType::Bit7)?;
+        let need = Self::BENCH_COL_MAX * 4;
+        if resp.len() < need {
+            return Err(KeyboardError::UnexpectedResponse(format!(
+                "bench column count: got {} bytes, expected {need}",
+                resp.len()
+            )));
+        }
+        let mut out = [0u32; Self::BENCH_COL_MAX];
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = u32::from_le_bytes([resp[i * 4], resp[i * 4 + 1], resp[i * 4 + 2], resp[i * 4 + 3]]);
+        }
+        Ok(out)
+    }
+
+    /// Read per-handler cycle attribution (`GET_BENCH` page 4).
+    ///
+    /// Order matches [`HandlerPerf::NAMES`]; values are DWT cycles.
+    pub fn get_benchmark_handler_perf(&self) -> Result<HandlerPerf, KeyboardError> {
+        let resp = self
+            .transport
+            .query_raw(BENCH_MODE_GET, &[4], ChecksumType::Bit7)?;
+        if resp.len() < 60 {
+            return Err(KeyboardError::UnexpectedResponse(format!(
+                "bench handler perf: got {} bytes, expected 60",
+                resp.len()
+            )));
+        }
+        let word = |i: usize| {
+            u32::from_le_bytes([resp[i * 4], resp[i * 4 + 1], resp[i * 4 + 2], resp[i * 4 + 3]])
+        };
+        let mut out = HandlerPerf::default();
+        for h in 0..HandlerPerf::NAMES.len() {
+            out.max_cycles[h] = word(h * 3);
+            out.avg_cycles[h] = word(h * 3 + 1);
+            out.samples[h] = word(h * 3 + 2);
+        }
+        Ok(out)
+    }
+
+    /// Read HCLK and the USB/TIM4 ISR brackets (`GET_BENCH` page 5).
+    ///
+    /// Shares the `bench_perf` capability bit: the 16-bit capability field is
+    /// full and this page was added in the same build.
+    pub fn get_benchmark_isr(&self) -> Result<IsrPerf, KeyboardError> {
+        let resp = self
+            .transport
+            .query_raw(BENCH_MODE_GET, &[5], ChecksumType::Bit7)?;
+        if resp.len() < 36 {
+            return Err(KeyboardError::UnexpectedResponse(format!(
+                "bench ISR page: got {} bytes, expected 36",
+                resp.len()
+            )));
+        }
+        let word = |i: usize| {
+            u32::from_le_bytes([resp[i * 4], resp[i * 4 + 1], resp[i * 4 + 2], resp[i * 4 + 3]])
+        };
+        Ok(IsrPerf {
+            hclk_hz: word(0),
+            usb_max_cycles: word(1),
+            usb_avg_cycles: word(2),
+            usb_samples: word(3),
+            post_wait_max_cycles: word(4),
+            post_wait_avg_cycles: word(5),
+            post_wait_samples: word(6),
+            usb_entries: word(7),
+            pending_arms: word(8),
+            post_edge_max_cycles: word(9),
+            post_edge_avg_cycles: word(10),
+            post_edge_samples: word(11),
+            direct_edge_max_cycles: word(12),
+            direct_edge_avg_cycles: word(13),
+            direct_edge_samples: word(14),
         })
     }
 
@@ -2897,6 +3211,9 @@ impl KeyboardInterface {
         }
     }
 
+    /// Bytes in one macro slot (the firmware flash stride is 0x100).
+    pub const MACRO_SLOT_BYTES: usize = 256;
+
     /// Set macro data for a macro slot
     ///
     /// # Arguments
@@ -2944,6 +3261,17 @@ impl KeyboardInterface {
             }
         }
 
+        // Refuse before sending anything: the page loop would otherwise write
+        // several full pages and only then fail at the chunk limit, leaving a
+        // truncated macro on the device.
+        if macro_data.len() > Self::MACRO_SLOT_BYTES {
+            return Err(KeyboardError::InvalidParameter(format!(
+                "macro is {} bytes; one slot holds {}",
+                macro_data.len(),
+                Self::MACRO_SLOT_BYTES
+            )));
+        }
+
         // Pad to at least fill first page
         while macro_data.len() < 56 {
             macro_data.push(0);
@@ -2979,6 +3307,13 @@ impl KeyboardInterface {
     /// a 2-byte repeat count followed by variable-length events. Pages are
     /// 56 bytes, with the final one marked last.
     pub fn set_macro_raw(&self, macro_index: MacroSlot, data: &[u8]) -> Result<(), KeyboardError> {
+        if data.len() > Self::MACRO_SLOT_BYTES {
+            return Err(KeyboardError::InvalidParameter(format!(
+                "macro data is {} bytes; one slot holds {}",
+                data.len(),
+                Self::MACRO_SLOT_BYTES
+            )));
+        }
         const PAGE_SIZE: usize = 56;
         let pages = data.len().div_ceil(PAGE_SIZE).max(1);
         for page in 0..pages {
@@ -3590,6 +3925,38 @@ mod tests {
     }
 
     #[test]
+    fn snaptap_rejects_out_of_range_and_self_pairs() {
+        let mock = Arc::new(RecordingTransport::new());
+        let kb = interface(&mock);
+        assert!(kb.set_snaptap_pair(9, 9).is_err(), "self pair");
+        assert!(kb.set_snaptap_pair(9, 200).is_err(), "out of range");
+        assert!(kb.clear_snaptap(200).is_err(), "out of range clear");
+
+        kb.set_snaptap_pair(9, 21).expect("valid pair");
+        let sent = mock.sent.lock().unwrap();
+        assert_eq!(sent.len(), 2, "both directions are written");
+    }
+
+    #[test]
+    fn macro_writes_are_limited_to_one_slot() {
+        let mock = Arc::new(RecordingTransport::new());
+        let kb = interface(&mock);
+        let slot = MacroSlot::try_from(0).unwrap();
+        assert!(
+            kb.set_macro_raw(slot, &[0u8; KeyboardInterface::MACRO_SLOT_BYTES + 1])
+                .is_err(),
+            "one byte past the slot is refused before any page is sent"
+        );
+        kb.set_macro_raw(slot, &[0u8; KeyboardInterface::MACRO_SLOT_BYTES])
+            .expect("a full slot is accepted");
+
+        // The event encoder must refuse before paging too: 200 four-byte events
+        // would be 800 bytes.
+        let events = vec![(4u8, true, 0u16); 200];
+        assert!(kb.set_macro(slot, &events, 1).is_err(), "oversized event list");
+    }
+
+    #[test]
     fn screen_frame_write_sends_vendor_pages() {
         let mock = Arc::new(RecordingTransport::new());
         let kb = interface(&mock);
@@ -3673,7 +4040,21 @@ mod tests {
             last_cycles: 21_600,
             avg_cycles: 21_600,
             sample_count: 2,
+            scan_max_cycles: 10_800,
+            scan_avg_cycles: 5_400,
+            post_max_cycles: 4_320,
+            post_avg_cycles: 2_160,
+            to_post_max_cycles: 2_160,
+            to_post_avg_cycles: 1_080,
+            post_tail_max_cycles: 2_160,
+            post_tail_avg_cycles: 1_080,
+            post_dur_max_cycles: 1_080,
+            post_dur_avg_cycles: 540,
         };
+        assert_eq!(t.scan_max_us_at(216_000_000.0), 50.0);
+        assert_eq!(t.scan_avg_us_at(216_000_000.0), 25.0);
+        assert_eq!(t.post_max_us_at(216_000_000.0), 20.0);
+        assert_eq!(t.post_avg_us_at(216_000_000.0), 10.0);
         // 21,600 cycles at 216 MHz = 100 µs = 10 kHz.
         assert_eq!(t.avg_us(), 100.0);
         assert_eq!(t.min_us(), 100.0);

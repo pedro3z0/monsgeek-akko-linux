@@ -20,6 +20,10 @@ def main():
         name for name in os.listdir(HERE)
         if name.startswith("check_") and name.endswith("_model.py")
     )
+    # Scripts that are not named check_*_model.py but must still gate CI.
+    for extra in ("rt_pipeline_sim.py",):
+        if extra not in checks and os.path.exists(os.path.join(HERE, extra)):
+            checks.append(extra)
     if not checks:
         print("no model checks found", file=sys.stderr)
         return 1

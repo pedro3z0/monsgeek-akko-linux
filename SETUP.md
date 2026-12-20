@@ -52,6 +52,20 @@ Navigate to https://web.monsgeek.com or https://web.akkogear.com in your browser
 
 The web app will detect the keyboard through our local gRPC server.
 
+### 4. Optional: standalone web UI
+
+`monsgeek-web` is a self-contained local UI (Linux and Windows) that talks to
+the keyboard directly, without the official web app:
+
+```bash
+cd iot_driver_linux
+cargo build --release -p monsgeek-web
+./target/release/monsgeek-web serve      # http://127.0.0.1:19309
+```
+
+It includes the trigger/layer/macro/lighting/screen/gamepad editors, calibration,
+profile backup and the hardware benchmark.
+
 ## Alternative: Wine Approach
 
 If you need features not yet implemented in the native driver:
@@ -76,7 +90,7 @@ wine ./iot_driver.exe
 We also built a standalone TUI (Terminal User Interface) that doesn't require a browser:
 
 ```bash
-./target/release/monsgeek-tui
+./target/release/iot_driver tui
 ```
 
 Features:
@@ -296,11 +310,7 @@ Press `r` to refresh data from the device. Some settings are cached.
 
 ## Contributing
 
-The native Linux driver implements ~80% of the official app's features. Remaining work:
-
-- [ ] Per-key RGB color settings
-- [ ] Key remapping
-- [ ] Macro editor
-- [ ] Firmware update
-
-See `FEATURE_MAP.md` for detailed feature comparison.
+The native Linux driver covers most of the official app's features, including
+per-key RGB, remapping, macros and firmware updates. See `FEATURE_MAP.md` for
+the current feature-by-feature status and `docs/CLI.md` for the command
+reference.

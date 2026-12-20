@@ -127,7 +127,7 @@ This document tracks the implementation progress compared to the official Akko C
 |---------|--------|-------------|-------|
 | Get trigger settings | ✅ | `triggers` | All per-key data |
 | Set actuation point | ✅ | `set-actuation` | All keys |
-| Set per-key actuation | 🟡 | | TUI can adjust individual |
+| Set per-key actuation | ✅ | `set-key` | CLI, TUI and web key inspector |
 | Set Rapid Trigger | ✅ | `set-rt` | Enable/disable + sensitivity |
 | Get supported features | ✅ | `features` | Feature bitmap |
 
@@ -137,10 +137,10 @@ This document tracks the implementation progress compared to the official Akko C
 |---------|--------|-------|
 | Normal mode | ✅ | |
 | Rapid Trigger mode | ✅ | |
-| DKS mode | 🟡 | Read implemented, basic set |
-| Mod-Tap mode | ⬜ | |
-| Toggle mode | ⬜ | |
-| Snap-Tap mode | 🟡 | Read implemented |
+| DKS mode | ✅ | Web DKS editor, `/api/dks` |
+| Mod-Tap mode | ✅ | Web editor, `/api/modtap` |
+| Toggle mode | ✅ | Web editor (hold / dots) |
+| Snap-Tap mode | ✅ | Web/CLI pair editor, validated pairs |
 
 ### 3.3 Key Depth Monitoring
 
@@ -155,9 +155,9 @@ This document tracks the implementation progress compared to the official Akko C
 
 | Feature | Status | Notes |
 |---------|--------|-------|
-| Min calibration | 🟡 | Command implemented |
-| Max calibration | 🟡 | Command implemented |
-| Full calibration wizard | ⬜ | Guided procedure |
+| Min calibration | ✅ | Web rest-zero + CLI |
+| Max calibration | ✅ | Web sweep with the patch latch |
+| Full calibration wizard | ✅ | Web calibration card (rest + max) |
 
 ---
 
@@ -238,6 +238,27 @@ This document tracks the implementation progress compared to the official Akko C
 
 ---
 
+## 8. Standalone Web UI (`monsgeek-web`)
+
+Cross-platform (Linux/Windows) local UI and CLI in `iot_driver_linux/monsgeek-web`, talking to the keyboard directly.
+
+| Feature | Status | Notes |
+|---------|--------|-------|
+| Trigger / RT / deadzone editor | ✅ | Per key, with travel-limit validation |
+| Layers + Fn layers | ✅ | 4 key matrix layers + Fn Layer 1/2 (Windows/Mac) |
+| DKS / Mod-Tap / Toggle editors | ✅ | Advanced Key Features card |
+| Macro editor | ✅ | Text, frames, mouse keys, presets, on-device recording |
+| Per-key RGB + light frames | ✅ | Image import, presets, JSON export |
+| Screen / OLED editor | ✅ | Image, frames, clock, language, sysinfo |
+| Gamepad mapping | ✅ | Virtual pad on Linux (uinput) / Windows (ViGEm) |
+| Calibration | ✅ | Rest + max sweep, per-key progress |
+| Priority Scan | ✅ | Presets and up to 5 custom keys |
+| Wooting import/export | ✅ | Profile code import, JSON export |
+| Profile backup / restore | ✅ | Versioned schema covering layers, triggers, axis types, macros, light frames |
+| Hardware benchmark | ✅ | Pass percentiles, press→IN, per-column, per-handler, ISR, HCLK |
+
+---
+
 ## Progress Summary
 
 | Category | Complete | Partial | Not Started | Total | Progress |
@@ -280,5 +301,5 @@ This document tracks the implementation progress compared to the official Akko C
 
 ---
 
-*Last updated: 2026-01-25*
-*Based on iot_driver_linux implementation*
+*Last updated: 2026-12-20*
+*Based on the `iot_driver` + `monsgeek-web` implementations. The summary counts above cover sections 1-7; section 8 (standalone web UI) is tracked separately.*

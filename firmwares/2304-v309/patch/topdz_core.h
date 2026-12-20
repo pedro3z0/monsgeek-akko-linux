@@ -40,6 +40,19 @@ static inline uint16_t topdz_page_value(const uint16_t *table, uint8_t page, uin
     return (idx < TOPDZ_KEY_COUNT) ? table[idx] : 0u;
 }
 
+/* One entry of a GET reply, honouring the same `flag` the SET form uses:
+ * flag 0 is the per-key form (`page` is the key index, `i` is ignored), any
+ * other value is a 32-entry page. Before this, a per-key GET returned page
+ * `key_index`, i.e. keys 32..63 for key 1. */
+static inline uint16_t topdz_get_value(
+    const uint16_t *table, uint8_t flag, uint8_t page, uint8_t i)
+{
+    if (flag == 0u) {
+        return (page < TOPDZ_KEY_COUNT) ? table[page] : 0u;
+    }
+    return topdz_page_value(table, page, i);
+}
+
 /* Clamp a travel depth (0.01 mm units) to zero below the top deadzone, with
  * Schmitt hysteresis so +/-1 boundary noise cannot toggle the output:
  * enter the deadzone at d <= dz, leave it only above dz + 2.

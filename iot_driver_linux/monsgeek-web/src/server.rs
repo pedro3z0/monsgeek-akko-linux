@@ -11,8 +11,9 @@ use crate::board::{
     self, BoardContext, apply_dks, apply_key_settings, apply_led_settings, apply_modtap,
     apply_options, apply_priority_preset, apply_rate, apply_side_led_settings, apply_sleep,
     commit_axis_types,
-    copy_fn_view, copy_layer, export_wooting, fn_action_list, hid_usage_list, keys_columns,
-    parse_hex_bytes,
+    copy_fn_view, copy_layer, export_wooting, fn_action_list, hid_usage_list, is_wired_only,
+    keys_columns,
+    pair_snaptap, parse_hex_bytes,
     parse_hex_rgb, parse_mode, plan_axis_types, poll_max_calibration, read_axis_table, read_dks,
     read_key_colors, read_layer, read_macro, read_macro_slots, read_modtap_times, read_side_led,
     read_snapshot, record_action, record_status, recorded_events,
@@ -24,6 +25,13 @@ use crate::board::{
 
 const UI_HTML: &str = include_str!("ui.html");
 const MAX_BODY_BYTES: usize = 512 * 1024;
+
+/// The mic visualizer drives the on-device music renderer (LED modes 20/22).
+/// An unknown effect list is permissive; a known list without a music mode is
+/// not, matching the UI's audio-card gate.
+fn music_viz_supported(effects: &[crate::board::LightEffectOption]) -> bool {
+    effects.is_empty() || effects.iter().any(|e| e.mode == 20 || e.mode == 22)
+}
 
 #[derive(Deserialize)]
 struct TurboReq {
@@ -429,6 +437,36 @@ struct ParsedRequest {
     path: String,
     query: String,
     body: Vec<u8>,
+    host: String,
+    origin: Option<String>,
+}
+
+/// Hostname part of a `Host`/`Origin` authority (`localhost:19309` -> `localhost`).
+fn host_name(value: &str) -> &str {
+    let v = value.trim();
+    if let Some(rest) = v.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or(rest);
+    }
+    v.rsplit_once(':').map(|(h, _)| h).unwrap_or(v)
+}
+
+/// Only loopback names are served. An absent Host (HTTP/1.0, local tools) is
+/// allowed; a browser always sends one, so DNS rebinding cannot pass.
+fn host_allowed(value: &str) -> bool {
+    let h = host_name(value);
+    h.is_empty() || matches!(h, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// Cross-site POSTs carry the attacker's Origin; same-origin UI and CLI
+/// requests are loopback or have no Origin at all. `Origin: null` is rejected.
+fn origin_allowed(origin: Option<&str>) -> bool {
+    match origin {
+        None => true,
+        Some(o) => {
+            let authority = o.split_once("://").map(|(_, r)| r).unwrap_or(o);
+            host_allowed(authority)
+        }
+    }
 }
 
 fn read_http_request(stream: &mut TcpStream) -> std::io::Result<ParsedRequest> {
@@ -449,6 +487,8 @@ fn read_http_request(stream: &mut TcpStream) -> std::io::Result<ParsedRequest> {
     };
 
     let mut content_length = 0usize;
+    let mut host = String::new();
+    let mut origin = None;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 {
@@ -458,11 +498,16 @@ fn read_http_request(stream: &mut TcpStream) -> std::io::Result<ParsedRequest> {
         if trimmed.is_empty() {
             break;
         }
-        if let Some((name, val)) = trimmed.split_once(':')
-            && name.eq_ignore_ascii_case("content-length")
-            && let Ok(n) = val.trim().parse::<usize>()
-        {
-            content_length = n.min(MAX_BODY_BYTES);
+        if let Some((name, val)) = trimmed.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length")
+                && let Ok(n) = val.trim().parse::<usize>()
+            {
+                content_length = n.min(MAX_BODY_BYTES);
+            } else if name.eq_ignore_ascii_case("host") {
+                host = val.trim().to_string();
+            } else if name.eq_ignore_ascii_case("origin") {
+                origin = Some(val.trim().to_string());
+            }
         }
     }
 
@@ -476,6 +521,8 @@ fn read_http_request(stream: &mut TcpStream) -> std::io::Result<ParsedRequest> {
         path,
         query,
         body,
+        host,
+        origin,
     })
 }
 
@@ -564,6 +611,14 @@ fn query_opt_u64(query: &str, key: &str) -> Option<u64> {
 
 fn handle_connection(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<()> {
     let req = read_http_request(&mut stream)?;
+    // Reject cross-origin/rebound requests before they can touch the board.
+    if !host_allowed(&req.host) || !origin_allowed(req.origin.as_deref()) {
+        return write_json(
+            &mut stream,
+            "403 Forbidden",
+            json!({ "error": "loopback host/origin required" }),
+        );
+    }
     if req.method == "GET" && (req.path == "/" || req.path == "/index.html") {
         return write_response(&mut stream, "200 OK", "text/html; charset=utf-8", UI_HTML.as_bytes());
     }
@@ -594,6 +649,10 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::R
         }
         ("POST", "/api/turbo") => parse_json::<TurboReq>(&req.body).and_then(|r| {
             with_board(state, |ctx| {
+                // Mirror the UI gate: Turbo is a MONSMOD extension.
+                if !ctx.patch.as_ref().is_some_and(|p| p.has_turbo()) {
+                    return Err("Turbo mode needs the MONSMOD patch on this firmware".to_string());
+                }
                 ctx.kb
                     .set_turbo_mode(r.mode.min(2))
                     .map_err(|e| e.to_string())?;
@@ -641,6 +700,9 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::R
         ("POST", "/api/music-mode") => parse_json::<MusicModeReq>(&req.body).and_then(|r| {
             let color = r.hex_color.as_deref().map(parse_hex_rgb).transpose()?;
             with_board(state, |ctx| {
+                if !music_viz_supported(&ctx.light_effects) {
+                    return Err("this model has no music-reactive lighting effect".to_string());
+                }
                 ctx.kb
                     .set_music_viz_mode(r.mode, r.style, r.brightness.unwrap_or(4), color)
                     .map_err(|e| e.to_string())
@@ -654,6 +716,9 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::R
                 .try_into()
                 .map_err(|_| "levels must be exactly 16 bands".to_string())?;
             with_board(state, |ctx| {
+                if !music_viz_supported(&ctx.light_effects) {
+                    return Err("this model has no music-reactive lighting effect".to_string());
+                }
                 ctx.kb
                     .set_audio_viz_levels(&levels)
                     .map_err(|e| e.to_string())
@@ -674,6 +739,9 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::R
         ("POST", "/api/sideled") => parse_json::<SideLedReq>(&req.body).and_then(|r| {
             let rgb = r.hex_color.as_deref().map(parse_hex_rgb).transpose()?;
             with_board(state, |ctx| {
+                if !ctx.has_side_light {
+                    return Err("this model has no side-light strip".to_string());
+                }
                 apply_side_led_settings(
                     ctx,
                     r.mode,
@@ -755,6 +823,9 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::R
         }),
         ("POST", "/api/screen/clock") => parse_json::<ScreenClockReq>(&req.body).and_then(|r| {
             with_board(state, |ctx| {
+                if !ctx.screen.as_ref().is_some_and(|s| s.can_set_clock) {
+                    return Err("this model's screen cannot set the clock".to_string());
+                }
                 ctx.kb
                     .set_oled_clock(r.year, r.month, r.day, r.hour, r.minute, r.second)
                     .map_err(|e| e.to_string())
@@ -768,6 +839,9 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::R
         ("POST", "/api/screen/language") => {
             parse_json::<ScreenLanguageReq>(&req.body).and_then(|r| {
                 with_board(state, |ctx| {
+                    if !ctx.screen.as_ref().is_some_and(|s| s.can_switch_language) {
+                        return Err("this model's screen cannot switch language".to_string());
+                    }
                     ctx.kb.set_oled_language(r.enabled).map_err(|e| e.to_string())
                 })?;
                 audit(format!("screen language enabled={}", r.enabled));
@@ -776,6 +850,9 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::R
         }
         ("POST", "/api/screen/sysinfo") => parse_json::<ScreenSysInfoReq>(&req.body).and_then(|r| {
             with_board(state, |ctx| {
+                if !ctx.screen.as_ref().is_some_and(|s| s.can_sync_system_info) {
+                    return Err("this model's screen cannot display system info".to_string());
+                }
                 write_screen_sysinfo(
                     ctx,
                     r.disk_available_gb,
@@ -873,6 +950,11 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::R
         }),
         ("POST", "/api/rt-flavour") => parse_json::<RtFlavourReq>(&req.body).and_then(|r| {
             with_board(state, |ctx| {
+                // Same condition the status snapshot uses to expose the selector.
+                let has_std_rt = ctx.patch.as_ref().is_some_and(|p| p.capabilities & (1 << 7) != 0);
+                if !has_std_rt && ctx.version_raw < 0x0400 {
+                    return Err("RT flavour needs the MONSMOD patch on this firmware".to_string());
+                }
                 ctx.kb
                     .set_rt_flavour(r.mode)
                     .map_err(|e| e.to_string())?;
@@ -936,6 +1018,10 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::R
                 if r.keys.is_some() { "custom" } else { "off" }
             });
             let (mode, mask, keys) = with_board(state, |ctx| {
+                // Mirror the UI gate: priority scan is a MONSMOD extension.
+                if !ctx.patch.as_ref().is_some_and(|p| p.has_priority_scan()) {
+                    return Err("Priority Scan needs the MONSMOD patch on this firmware".to_string());
+                }
                 apply_priority_preset(ctx, preset, r.keys.as_deref())
             })?;
             audit(format!(
@@ -1078,6 +1164,11 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::R
         }),
         ("POST", "/api/sleep") => parse_json::<SleepReq>(&req.body).and_then(|r| {
             let s = with_board(state, |ctx| {
+                // Mirror the UI: a wired-only model has no wireless sleep
+                // timers, so the write is rejected rather than silently stored.
+                if is_wired_only(ctx.dev_id) {
+                    return Err("this wired-only keyboard has no wireless sleep timers".to_string());
+                }
                 apply_sleep(ctx, r.idle_bt, r.idle_24g, r.deep_bt, r.deep_24g)
             })?;
             Ok(json!({
@@ -1234,7 +1325,7 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::R
                 "pair" => {
                     let b = r.b.ok_or_else(|| "missing partner key 'b'".to_string())?;
                     audit(format!("snaptap pair a={} b={b}", r.a));
-                    ctx.kb.set_snaptap_pair(r.a, b).map_err(|e| e.to_string())
+                    pair_snaptap(ctx, r.a, b).map_err(|e| e.to_string())
                 }
                 "clear" => {
                     audit(format!("snaptap clear a={}", r.a));
@@ -1361,6 +1452,39 @@ mod tests {
     }
 
     #[test]
+    fn music_viz_follows_the_known_effect_list() {
+        let effect = |mode| crate::board::LightEffectOption {
+            mode,
+            name: String::new(),
+            max_value: None,
+            max_speed: None,
+            options: Vec::new(),
+            rgb: None,
+            dazzle: None,
+        };
+        // Unknown list stays permissive; a known list must contain 20 or 22.
+        assert!(music_viz_supported(&[]));
+        assert!(music_viz_supported(&[effect(22)]));
+        assert!(music_viz_supported(&[effect(1), effect(20)]));
+        assert!(!music_viz_supported(&[effect(1), effect(2)]));
+    }
+
+    #[test]
+    fn host_and_origin_checks_allow_only_loopback() {
+        assert!(host_allowed("127.0.0.1:19309"));
+        assert!(host_allowed("localhost:19309"));
+        assert!(host_allowed("[::1]:19309"));
+        assert!(host_allowed(""));
+        assert!(!host_allowed("evil.example:19309"));
+
+        assert!(origin_allowed(None));
+        assert!(origin_allowed(Some("http://127.0.0.1:19309")));
+        assert!(origin_allowed(Some("http://localhost:19309")));
+        assert!(!origin_allowed(Some("http://evil.example")));
+        assert!(!origin_allowed(Some("null")));
+    }
+
+    #[test]
     fn http_request_roundtrip_over_loopback_parses_method_path_and_body() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1381,5 +1505,7 @@ mod tests {
         assert_eq!(req.path, "/api/turbo");
         assert_eq!(req.query, "ms=50");
         assert_eq!(req.body, br#"{"mode":1}"#);
+        assert_eq!(req.host, "localhost");
+        assert_eq!(req.origin, None);
     }
 }

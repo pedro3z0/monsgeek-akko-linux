@@ -3,9 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use monsgeek_keyboard::{
-    BenchmarkTelemetry, DksAction, KeyMode, KeyTriggerSettings, KeyboardError, KeyboardInterface,
-    KeyboardOptions, LedMode, ModeByte, PatchInfo, Precision, ProtocolFamily, RgbColor,
-    TravelDepth, TriggerSettings,
+    BenchmarkTelemetry, DksAction, HandlerPerf, InLatency, IsrPerf, KeyMode, KeyTriggerSettings,
+    KeyboardError, KeyboardInterface, KeyboardOptions, LedMode, ModeByte, PatchInfo, Precision,
+    ProtocolFamily, RgbColor, TravelDepth, TriggerSettings,
 };
 use monsgeek_transport::protocol::{KeymatrixLayer, Layer, MacroSlot, Profile, magnetism as mag_cmd};
 use monsgeek_transport::{PollingRate, list_devices_sync, open_device_sync};
@@ -220,6 +220,8 @@ pub struct BoardContext {
     /// serializes the actual HID exchanges.
     pub kb: std::sync::Arc<KeyboardInterface>,
     pub dev_id: u32,
+    /// True when the id could not be read and was guessed from PID 0x502D.
+    pub identity_fallback: bool,
     pub version: String,
     pub version_raw: u16,
     pub precision: Precision,
@@ -308,6 +310,15 @@ pub const MAGNETIC_MODE_READBACK_STUB_IDS: &[u32] = &[2304];
 
 pub fn magnetic_mode_readback_supported(dev_id: u32) -> bool {
     !MAGNETIC_MODE_READBACK_STUB_IDS.contains(&dev_id)
+}
+
+/// Models with no battery and no wireless sleep timers. Keep this the single
+/// source of truth: the server uses it to reject sleep writes and the web UI
+/// reads the resulting `wired_only` status flag.
+pub const WIRED_ONLY_DEV_IDS: &[u32] = &[2304];
+
+pub fn is_wired_only(dev_id: u32) -> bool {
+    WIRED_ONLY_DEV_IDS.contains(&dev_id)
 }
 
 /// One supported LED effect: the vendor mode id and its display name.
@@ -404,6 +415,10 @@ pub struct PatchSnapshot {
     pub standard_rt: bool,
     pub turbo: bool,
     pub priority_scan: bool,
+    pub bench_hist: bool,
+    pub bench_in_lat: bool,
+    pub bench_col: bool,
+    pub bench_perf: bool,
 }
 
 #[derive(Serialize)]
@@ -452,6 +467,8 @@ pub struct LedSnapshot {
 pub struct StatusSnapshot {
     pub connected: bool,
     pub dev_id: u32,
+    /// The id was guessed from PID 0x502D because the identity read failed.
+    pub identity_fallback: bool,
     pub display_name: String,
     pub layout_source: String,
     pub cols: u8,
@@ -472,6 +489,9 @@ pub struct StatusSnapshot {
     pub priority_cols: Vec<u8>,
     pub patch: Option<PatchSnapshot>,
     pub options: OptionsSnapshot,
+    /// Whether the vendor says this model's switches are hot-swappable, which
+    /// is the real gate for the Axis Type (`0xFC`) editor.
+    pub axis_type_supported: bool,
     /// Switch/axis types this model accepts (empty when not hot-swappable).
     pub switch_types: Vec<SwitchTypeOption>,
     /// Light effects this model supports (empty when unknown).
@@ -489,6 +509,11 @@ pub struct StatusSnapshot {
     pub max_travel_mm: f32,
     /// Ceiling the vendor app uses for settable act/release/RT (3.3 mm here).
     pub trigger_max_mm: f32,
+    /// Whether the top deadzone (`0xFB`) can be read and written safely. Stock
+    /// v309 mis-indexes it, so the UI must not offer the control there.
+    pub top_deadzone_supported: bool,
+    /// No battery and no wireless sleep timers on this model.
+    pub wired_only: bool,
 }
 
 #[derive(Serialize)]
@@ -558,6 +583,63 @@ pub struct BenchResult {
     pub max_cycles: u32,
     pub avg_cycles: u32,
     pub last_cycles: u32,
+    /// Longest/average matrix-scan body. Comparing these with `max_us`/`avg_us`
+    /// separates scan work from post-scan main-loop work.
+    pub scan_max_cycles: u32,
+    pub scan_avg_cycles: u32,
+    pub post_max_cycles: u32,
+    pub post_avg_cycles: u32,
+    pub scan_max_us: f64,
+    pub scan_avg_us: f64,
+    pub post_max_us: f64,
+    pub post_avg_us: f64,
+    /// Post-scan split: exit -> 0x0800FB40 entry, and its tail -> next scan.
+    pub to_post_max_us: f64,
+    pub to_post_avg_us: f64,
+    pub post_tail_max_us: f64,
+    pub post_tail_avg_us: f64,
+    /// Duration of the stock post-scan routine itself.
+    pub post_dur_max_us: f64,
+    pub post_dur_avg_us: f64,
+    /// Log2 pass-period buckets (bucket 0 below 128 cycles, each next doubles).
+    pub hist: [u32; KeyboardInterface::BENCH_HIST_BUCKETS],
+    /// Approximate percentiles from the histogram (bucket upper edge).
+    pub p50_us: f64,
+    pub p95_us: f64,
+    pub p99_us: f64,
+    /// Press edge -> EP1 IN completion: per-endpoint max in us (index = EP).
+    pub in_latency_ep_max_us: [f64; 8],
+    pub in_latency_avg_us: f64,
+    pub in_latency_samples: u32,
+    pub in_latency_edges: u32,
+    /// Worst scan-body time per column, in us (index = column).
+    pub scan_max_by_col_us: [f64; KeyboardInterface::BENCH_COL_MAX],
+    /// How many passes each column got (validates the priority scheduler).
+    pub scan_count_by_col: [u32; KeyboardInterface::BENCH_COL_MAX],
+    /// Per-handler max/avg in us and sample counts, in [`HandlerPerf::NAMES`]
+    /// order: ADC filter, RT eval, SnapTap eval, watchdog, recorder.
+    pub handler_max_us: [f64; 5],
+    pub handler_avg_us: [f64; 5],
+    pub handler_samples: [u32; 5],
+    /// HCLK reported by the firmware (0 when the page is unavailable).
+    pub hclk_hz: u32,
+    /// USB IN handler and TIM4 main-path ISR brackets, in us.
+    pub usb_isr_max_us: f64,
+    pub usb_isr_avg_us: f64,
+    pub usb_isr_samples: u32,
+    /// Wait from first new press to the next 200 Hz post tick.
+    pub post_wait_max_us: f64,
+    pub post_wait_avg_us: f64,
+    pub post_wait_samples: u32,
+    pub usb_isr_entries: u32,
+    pub pending_arms: u32,
+    /// Press->IN split by whether the edge happened inside the 200 Hz path.
+    pub post_edge_max_us: f64,
+    pub post_edge_avg_us: f64,
+    pub post_edge_samples: u32,
+    pub direct_edge_max_us: f64,
+    pub direct_edge_avg_us: f64,
+    pub direct_edge_samples: u32,
     pub assumed_clock_hz: f64,
 }
 
@@ -1168,6 +1250,20 @@ pub fn connect_board() -> Result<BoardContext, Box<dyn std::error::Error>> {
     connect_board_at(None)
 }
 
+/// Resolve the device id when `GET_USB_VERSION` did not answer.
+///
+/// PID `0x502D` is shared by dozens of models (FUN60 Pro, FUN60 Ultra, FUN75
+/// and many rebrands), so forcing 2304 is a last-resort guess for the board
+/// this project targets. The returned flag lets the UI say the identity was
+/// inferred instead of read.
+fn resolve_dev_id(probed: u32, pid: u16) -> (u32, bool) {
+    if probed == 0 && pid == 0x502D {
+        (2304, true)
+    } else {
+        (probed, false)
+    }
+}
+
 /// Connect to a specific interface path, or the preferred one when `None`.
 pub fn connect_board_at(target: Option<&str>) -> Result<BoardContext, Box<dyn std::error::Error>> {
     let devices = list_devices_sync()?;
@@ -1179,9 +1275,12 @@ pub fn connect_board_at(target: Option<&str>) -> Result<BoardContext, Box<dyn st
 
     // Probe dev_id & version before full KeyboardInterface setup
     let probe_kb = KeyboardInterface::new(flow.clone(), 84, true, ProtocolFamily::Ry5088);
-    let mut dev_id = probe_kb.get_device_id().unwrap_or(0);
-    if dev_id == 0 && pid == 0x502D {
-        dev_id = 2304;
+    let (dev_id, identity_fallback) = resolve_dev_id(probe_kb.get_device_id().unwrap_or(0), pid);
+    if identity_fallback {
+        eprintln!(
+            "[warn] device id read failed; assuming FUN60 PRO (2304) from PID 0x502D \
+             (that PID is shared by many models - verify the layout)"
+        );
     }
     let version = probe_kb.get_version().unwrap_or_else(|_| monsgeek_keyboard::FirmwareVersion::new(0x0309));
     let precision = probe_kb.get_precision().unwrap_or_default();
@@ -1378,6 +1477,7 @@ pub fn connect_board_at(target: Option<&str>) -> Result<BoardContext, Box<dyn st
     Ok(BoardContext {
         kb: std::sync::Arc::new(kb),
         dev_id,
+        identity_fallback,
         max_travel_mm,
         trigger_max_mm,
         axis_type_supported,
@@ -1662,6 +1762,7 @@ pub fn read_snapshot(ctx: &BoardContext) -> Result<StatusSnapshot, KeyboardError
     Ok(StatusSnapshot {
         connected: true,
         dev_id: ctx.dev_id,
+        identity_fallback: ctx.identity_fallback,
         display_name: ctx.display_name.clone(),
         layout_source: ctx.layout_source.clone(),
         cols,
@@ -1680,6 +1781,8 @@ pub fn read_snapshot(ctx: &BoardContext) -> Result<StatusSnapshot, KeyboardError
         priority_cols,
         max_travel_mm: ctx.max_travel_mm,
         trigger_max_mm: ctx.trigger_max_mm,
+        top_deadzone_supported: top_supported,
+        wired_only: is_wired_only(ctx.dev_id),
         patch: patch.map(|p| {
             let standard_rt = p.capabilities & (1 << 7) != 0;
             let turbo = p.has_turbo();
@@ -1690,6 +1793,10 @@ pub fn read_snapshot(ctx: &BoardContext) -> Result<StatusSnapshot, KeyboardError
                 standard_rt,
                 turbo,
                 priority_scan,
+                bench_hist: p.has_bench_hist(),
+                bench_in_lat: p.has_bench_in_lat(),
+                bench_col: p.has_bench_col(),
+                bench_perf: p.has_bench_perf(),
                 name: p.name,
             }
         }),
@@ -1700,6 +1807,7 @@ pub fn read_snapshot(ctx: &BoardContext) -> Result<StatusSnapshot, KeyboardError
             rt_stability: opts.rt_stability,
             wasd_swap: opts.wasd_swap,
         },
+        axis_type_supported: ctx.axis_type_supported,
         switch_types: ctx.switch_types.clone(),
         light_effects: ctx.light_effects.clone(),
         has_side_light: ctx.has_side_light,
@@ -1899,23 +2007,143 @@ pub fn sample_drift(ctx: &BoardContext, duration_ms: u64) -> Result<Vec<KeyDrift
     Ok(acc.into_values().collect())
 }
 
+/// Upper edge of the histogram bucket containing the `q` quantile, in us.
+///
+/// Buckets are log2, so this is accurate to within a factor of two; it is
+/// deliberately robust rather than exact (a single outlier cannot move it).
+fn hist_percentile_us(
+    hist: &[u32; KeyboardInterface::BENCH_HIST_BUCKETS],
+    q: f64,
+    clock_hz: f64,
+) -> f64 {
+    let total: u64 = hist.iter().map(|&v| u64::from(v)).sum();
+    if total == 0 || clock_hz <= 0.0 {
+        return 0.0;
+    }
+    let target = (((total as f64) * q).ceil() as u64).max(1);
+    let mut acc = 0u64;
+    for (bucket, &n) in hist.iter().enumerate() {
+        acc += u64::from(n);
+        if acc >= target {
+            let upper = f64::from(KeyboardInterface::bench_hist_bucket_upper(bucket));
+            return upper / (clock_hz / 1e6);
+        }
+    }
+    let last = f64::from(KeyboardInterface::bench_hist_bucket_upper(hist.len() - 1));
+    last / (clock_hz / 1e6)
+}
+
+/// Read a raw bench page until two consecutive reads agree.
+///
+/// These pages carry no command echo, so the transport accepts a stale
+/// 64-byte report from the previous page. Two identical answers are the cheap
+/// confirmation; callers still validate the values against the summary.
+fn read_bench_page<T: Clone + PartialEq>(
+    mut read: impl FnMut() -> Result<T, KeyboardError>,
+) -> Option<T> {
+    let mut prev: Option<T> = None;
+    for attempt in 0..3 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if let Ok(v) = read() {
+            if prev.as_ref() == Some(&v) {
+                return Some(v);
+            }
+            prev = Some(v);
+        }
+    }
+    None
+}
+
 pub fn run_bench(
     ctx: &BoardContext,
     duration_ms: u64,
     clock_mhz: Option<f64>,
 ) -> Result<BenchResult, KeyboardError> {
     let clamped = duration_ms.clamp(200, 5000);
-    let clock_hz = clock_mhz
+    let clock_override = clock_mhz
         .filter(|m| m.is_finite() && *m > 0.0)
-        .map(|m| m * 1e6)
-        .unwrap_or(BenchmarkTelemetry::ASSUMED_CLOCK_HZ);
-    ctx.kb.set_benchmark_mode(true)?;
-    std::thread::sleep(std::time::Duration::from_millis(clamped));
-    // Always disarm, even when the telemetry read fails: benchmark mode changes
-    // key timing and must not be left on until the next reset.
-    let t = ctx.kb.get_benchmark_telemetry();
-    let _ = ctx.kb.set_benchmark_mode(false);
-    let t: BenchmarkTelemetry = t?;
+        .map(|m| m * 1e6);
+    // A stale feature-report read occasionally returns an all-zero telemetry
+    // frame, which showed up as a bogus "0 Hz". Retry the whole window once
+    // instead of reporting it.
+    let mut measured: Option<BenchmarkTelemetry> = None;
+    for _ in 0..2 {
+        ctx.kb.set_benchmark_mode(true)?;
+        std::thread::sleep(std::time::Duration::from_millis(clamped));
+        // Always disarm, even when the telemetry read fails: benchmark mode
+        // changes key timing and must not be left on until the next reset.
+        let t = ctx.kb.get_benchmark_telemetry();
+        let _ = ctx.kb.set_benchmark_mode(false);
+        let t: BenchmarkTelemetry = t?;
+        if t.sample_count > 0 {
+            measured = Some(t);
+            break;
+        }
+    }
+    let t = measured.ok_or_else(|| {
+        KeyboardError::UnexpectedResponse(
+            "benchmark returned no samples (stale read?)".into(),
+        )
+    })?;
+    // Optional on older patch firmware: absence is zero buckets, not an error.
+    // Raw pages carry no echo, so each read is confirmed by a second identical
+    // answer; the histogram is additionally checked against the summary's
+    // sample count (the page once came back as a stale 1.5-billion count).
+    let hist = if ctx.patch.as_ref().is_some_and(|p| p.has_bench_hist()) {
+        read_bench_page(|| ctx.kb.get_benchmark_histogram())
+            .filter(|h| {
+                let total: u64 = h.iter().map(|&v| u64::from(v)).sum();
+                let samples = u64::from(t.sample_count);
+                total > 0 && total.abs_diff(samples) <= (samples / 100).max(1)
+            })
+            .unwrap_or([0u32; KeyboardInterface::BENCH_HIST_BUCKETS])
+    } else {
+        [0u32; KeyboardInterface::BENCH_HIST_BUCKETS]
+    };
+    let in_lat = if ctx.patch.as_ref().is_some_and(|p| p.has_bench_in_lat()) {
+        read_bench_page(|| ctx.kb.get_benchmark_in_latency()).unwrap_or_default()
+    } else {
+        InLatency::default()
+    };
+    let (col_max, col_count) = if ctx.patch.as_ref().is_some_and(|p| p.has_bench_col()) {
+        (
+            read_bench_page(|| ctx.kb.get_benchmark_column_max())
+                .unwrap_or([0u32; KeyboardInterface::BENCH_COL_MAX]),
+            read_bench_page(|| ctx.kb.get_benchmark_column_count())
+                .unwrap_or([0u32; KeyboardInterface::BENCH_COL_MAX]),
+        )
+    } else {
+        (
+            [0u32; KeyboardInterface::BENCH_COL_MAX],
+            [0u32; KeyboardInterface::BENCH_COL_MAX],
+        )
+    };
+    let perf = if ctx.patch.as_ref().is_some_and(|p| p.has_bench_perf()) {
+        read_bench_page(|| ctx.kb.get_benchmark_handler_perf()).unwrap_or_default()
+    } else {
+        HandlerPerf::default()
+    };
+    let isr = if ctx.patch.as_ref().is_some_and(|p| p.has_bench_perf()) {
+        read_bench_page(|| ctx.kb.get_benchmark_isr()).unwrap_or_default()
+    } else {
+        IsrPerf::default()
+    };
+    // Only trust a plausible HCLK: a stale page once decoded as 0.001 MHz and
+    // skewed every us value. An explicit --clock-mhz still wins.
+    let hclk_hz = if (1_000_000..=400_000_000).contains(&isr.hclk_hz) {
+        isr.hclk_hz
+    } else {
+        0
+    };
+    let clock_hz = clock_override.unwrap_or_else(|| {
+        if hclk_hz > 0 {
+            f64::from(hclk_hz)
+        } else {
+            BenchmarkTelemetry::ASSUMED_CLOCK_HZ
+        }
+    });
     Ok(BenchResult {
         duration_ms: clamped,
         min_us: t.min_us_at(clock_hz),
@@ -1929,6 +2157,56 @@ pub fn run_bench(
         max_cycles: t.max_cycles,
         avg_cycles: t.avg_cycles,
         last_cycles: t.last_cycles,
+        scan_max_cycles: t.scan_max_cycles,
+        scan_avg_cycles: t.scan_avg_cycles,
+        post_max_cycles: t.post_max_cycles,
+        post_avg_cycles: t.post_avg_cycles,
+        scan_max_us: t.scan_max_us_at(clock_hz),
+        scan_avg_us: t.scan_avg_us_at(clock_hz),
+        post_max_us: t.post_max_us_at(clock_hz),
+        post_avg_us: t.post_avg_us_at(clock_hz),
+        to_post_max_us: t.to_post_max_cycles as f64 / (clock_hz / 1e6),
+        to_post_avg_us: t.to_post_avg_cycles as f64 / (clock_hz / 1e6),
+        post_tail_max_us: t.post_tail_max_cycles as f64 / (clock_hz / 1e6),
+        post_tail_avg_us: t.post_tail_avg_cycles as f64 / (clock_hz / 1e6),
+        post_dur_max_us: t.post_dur_max_cycles as f64 / (clock_hz / 1e6),
+        post_dur_avg_us: t.post_dur_avg_cycles as f64 / (clock_hz / 1e6),
+        hist,
+        p50_us: hist_percentile_us(&hist, 0.50, clock_hz),
+        p95_us: hist_percentile_us(&hist, 0.95, clock_hz),
+        p99_us: hist_percentile_us(&hist, 0.99, clock_hz),
+        in_latency_ep_max_us: std::array::from_fn(|i| {
+            f64::from(in_lat.ep_max_cycles[i]) / (clock_hz / 1e6)
+        }),
+        in_latency_avg_us: f64::from(in_lat.avg_cycles) / (clock_hz / 1e6),
+        in_latency_samples: in_lat.samples,
+        in_latency_edges: in_lat.edges,
+        scan_max_by_col_us: std::array::from_fn(|i| {
+            f64::from(col_max[i]) / (clock_hz / 1e6)
+        }),
+        scan_count_by_col: col_count,
+        handler_max_us: std::array::from_fn(|i| {
+            f64::from(perf.max_cycles[i]) / (clock_hz / 1e6)
+        }),
+        handler_avg_us: std::array::from_fn(|i| {
+            f64::from(perf.avg_cycles[i]) / (clock_hz / 1e6)
+        }),
+        handler_samples: perf.samples,
+        hclk_hz,
+        usb_isr_max_us: f64::from(isr.usb_max_cycles) / (clock_hz / 1e6),
+        usb_isr_avg_us: f64::from(isr.usb_avg_cycles) / (clock_hz / 1e6),
+        usb_isr_samples: isr.usb_samples,
+        post_wait_max_us: f64::from(isr.post_wait_max_cycles) / (clock_hz / 1e6),
+        post_wait_avg_us: f64::from(isr.post_wait_avg_cycles) / (clock_hz / 1e6),
+        post_wait_samples: isr.post_wait_samples,
+        usb_isr_entries: isr.usb_entries,
+        pending_arms: isr.pending_arms,
+        post_edge_max_us: f64::from(isr.post_edge_max_cycles) / (clock_hz / 1e6),
+        post_edge_avg_us: f64::from(isr.post_edge_avg_cycles) / (clock_hz / 1e6),
+        post_edge_samples: isr.post_edge_samples,
+        direct_edge_max_us: f64::from(isr.direct_edge_max_cycles) / (clock_hz / 1e6),
+        direct_edge_avg_us: f64::from(isr.direct_edge_avg_cycles) / (clock_hz / 1e6),
+        direct_edge_samples: isr.direct_edge_samples,
         assumed_clock_hz: clock_hz,
     })
 }
@@ -2105,6 +2383,12 @@ pub fn apply_dks(
 ) -> Result<DksKeyView, String> {
     if !ctx.real_keys.contains(&(key as usize)) {
         return Err(format!("#{key} is not an analog key on this board"));
+    }
+    if !travel_mm.is_finite() || travel_mm < 0.0 || travel_mm > ctx.trigger_max_mm {
+        return Err(format!(
+            "DKS travel must be 0-{:.1}mm (got {travel_mm})",
+            ctx.trigger_max_mm
+        ));
     }
     let mut trigger = ctx.kb.get_key_trigger(key).map_err(|e| e.to_string())?;
     let mut config = ctx.kb.get_dks_config(key).map_err(|e| e.to_string())?;
@@ -2686,6 +2970,20 @@ pub fn valid_snaptap_partner(
     Some(partner)
 }
 
+/// Pair two keys as SnapTap and put both in the SnapTap base mode.
+///
+/// The bind table alone is inert: the firmware only runs the SnapTap handler
+/// for keys whose base mode is SnapTap, and the status snapshot only reads the
+/// table when some key uses that mode. Writing just the binds made the pair
+/// disappear again on the next refresh.
+pub fn pair_snaptap(ctx: &BoardContext, a: u8, b: u8) -> Result<(), KeyboardError> {
+    let mode = parse_mode("snaptap").map_err(KeyboardError::InvalidParameter)?;
+    apply_key_settings(
+        ctx, &[a, b], None, None, None, None, None, None, Some(mode), None,
+    )?;
+    ctx.kb.set_snaptap_pair(a, b)
+}
+
 pub fn decode_priority_keys(mode: u8, mask: u64) -> Vec<u8> {
     if mode == 0 {
         return Vec::new();
@@ -3166,8 +3464,14 @@ pub fn export_wooting(ctx: &BoardContext) -> Result<serde_json::Value, String> {
         if let Some(partner) = key.snaptap_partner
             && partner > key.index
             && let Some(other) = by_idx.get(&partner)
+            // The document is in Wooting positions, not our matrix indices:
+            // key.row/col is col * 6 + row and does not match for every key.
+            && let (Some(a), Some(b)) = (
+                crate::wooting::wooting_position_for_name(&key.name),
+                crate::wooting::wooting_position_for_name(&other.name),
+            )
         {
-            socd.push(((key.row, key.col), (other.row, other.col)));
+            socd.push((a, b));
         }
     }
 
@@ -3399,6 +3703,33 @@ mod tests {
         // Verified on hardware: raw 0x9D is an echo with a zero payload.
         assert!(!magnetic_mode_readback_supported(2304));
         assert!(magnetic_mode_readback_supported(2949));
+    }
+
+    #[test]
+    fn histogram_percentiles_follow_bucket_edges() {
+        let mut hist = [0u32; KeyboardInterface::BENCH_HIST_BUCKETS];
+        hist[7] = 90;
+        hist[8] = 10;
+        // Bucket 7 ends at 2^14-1 cycles; bucket 8 at 2^15-1.
+        let p50 = hist_percentile_us(&hist, 0.50, 216_000_000.0);
+        assert!((p50 - 16383.0 / 216.0).abs() < 1e-6, "{p50}");
+        let p95 = hist_percentile_us(&hist, 0.95, 216_000_000.0);
+        assert!((p95 - 32767.0 / 216.0).abs() < 1e-6, "{p95}");
+        assert_eq!(hist_percentile_us(&[0; 16], 0.5, 216_000_000.0), 0.0);
+    }
+
+    #[test]
+    fn device_id_fallback_is_pid_scoped_and_flagged() {
+        assert_eq!(resolve_dev_id(0, 0x502D), (2304, true));
+        assert_eq!(resolve_dev_id(0, 0x5030), (0, false));
+        assert_eq!(resolve_dev_id(2949, 0x502D), (2949, false));
+    }
+
+    #[test]
+    fn wired_only_models_are_flagged_for_ui_and_api() {
+        // The server rejects sleep writes and the UI hides the rows from this.
+        assert!(is_wired_only(2304));
+        assert!(!is_wired_only(2949));
     }
 
     #[test]

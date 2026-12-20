@@ -3,7 +3,7 @@
 
 [![CI](https://github.com/pedro3z0/monsgeek-akko-linux/actions/workflows/ci.yml/badge.svg)](https://github.com/pedro3z0/monsgeek-akko-linux/actions/workflows/ci.yml)
 
-A Linux userspace driver for MonsGeek, Akko, and other magnetic keyboards using RongYuan firmware (RY5088/YC3121 chipsets). Provides full configuration support via CLI, TUI, and gRPC server compatible with the official web configurator.
+A Linux userspace driver for MonsGeek, Akko, and other magnetic keyboards using RongYuan firmware (RY5088/YC3121 chipsets). Provides full configuration support via CLI, TUI, gRPC server compatible with the official web configurator, and a standalone local web UI (`monsgeek-web`) that runs on Linux and Windows.
 
 ## Supported Devices
 
@@ -255,7 +255,7 @@ iot_driver info              # Device ID and firmware
 iot_driver led               # LED settings
 iot_driver set-led wave 4 3  # Set LED mode
 iot_driver triggers          # Show trigger settings
-iot_driver set-rt on 0.3     # Enable Rapid Trigger
+iot_driver set-rt on        # Enable Rapid Trigger (0.3mm sensitivity)
 iot_driver tui               # Interactive TUI
 iot_driver serve             # Start gRPC server
 ```
@@ -291,6 +291,22 @@ iot_driver tui
 - `f` - Filter by layer (all / L0 / L1 / Fn)
 - In the editor: `Enter` acts on the focused field (opens its picker, flips
   it, or saves), `Ctrl+s` saves and closes, `Esc` closes without saving
+
+### Standalone Web UI (monsgeek-web)
+
+`monsgeek-web` is a cross-platform (Linux/Windows) local web UI and CLI that talks to the keyboard directly, without the official web app:
+
+```bash
+cd iot_driver_linux
+cargo build --release -p monsgeek-web
+./target/release/monsgeek-web serve     # http://127.0.0.1:19309
+```
+
+It covers triggers and Rapid Trigger, bottom/top deadzones, SnapTap, DKS/Mod-Tap/Toggle, macros (text, frames, on-device recording), the 4 key matrix layers plus the 2 Fn layers, per-key RGB and light frames, screen/OLED images, gamepad mapping, calibration, Wooting import/export, profile backup/restore and the hardware benchmark. The same binary exposes the CLI (`info`, `bench`, `triggers`, `set-key`, ...); run it with `--help`.
+
+### Benchmarking & latency
+
+On MONSMOD-patched firmware, `iot_driver benchmark` and `monsgeek-web bench` read the hardware DWT profiler over vendor command `0xA2`: scan rate, pass-period percentiles, scan-body/post-scan split, per-column cost and pass counts, per-handler cost, press→IN latency, ISR durations, the post-tick wait and the decoded HCLK. See [docs/LATENCY_RESEARCH.md](docs/LATENCY_RESEARCH.md) for the method and the measured FUN60 Pro results.
 
 ### Web App (app.monsgeek.com)
 
@@ -387,6 +403,7 @@ See [docs/FIRMWARE_PATCH.md](docs/FIRMWARE_PATCH.md) for the custom firmware pat
 - **Battery over USB HID** — Native power_supply integration (no BPF needed), with charging status
 - **LED streaming** — Per-key RGB control for GIF animations at ~30fps
 - **Patch discovery** — 0xFB vendor command for capability detection
+- **FUN60 Pro / RY5088 MONSMOD** — adaptive Rapid Trigger engine, Priority Scan, Turbo, top deadzone, calibration latch and the benchmark telemetry above (`firmwares/2304-v309/`; see [RAPID_TRIGGER_DEADZONE.md](docs/RAPID_TRIGGER_DEADZONE.md))
 
 Patches are available for both the keyboard and the 2.4GHz wireless dongle. Stock firmware features are fully preserved. The doc also covers the [eBPF alternative](docs/FIRMWARE_PATCH.md#comparison-firmware-patch-vs-ebpf) for battery without flashing.
 

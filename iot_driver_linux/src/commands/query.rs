@@ -28,7 +28,10 @@ pub fn info(ctx: &CmdCtx) -> CommandResult {
     let mut device_id = u32::from_le_bytes([resp[1], resp[2], resp[3], resp[4]]);
     let mut version = u16::from_le_bytes([resp[7], resp[8]]);
     if device_id == 0 && dev.pid == 0x502D {
-        eprintln!("[OVERRIDE] Detected 3151:502D with dev_id 0, forcing dev_id=2304, v309 (FUN60 Pro)");
+        eprintln!(
+            "[OVERRIDE] Detected 3151:502D with dev_id 0, forcing dev_id=2304, v309 \
+             (FUN60 Pro). This PID is shared by many models - verify the layout."
+        );
         device_id = 2304;
         version = 0x0309;
     }

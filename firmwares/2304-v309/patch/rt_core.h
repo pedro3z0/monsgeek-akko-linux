@@ -3,6 +3,15 @@
  * The RT lift sensitivity is the hysteresis band. The release point is only a
  * fallback when RT sensitivity is unset. The clamps keep a nonsense value from
  * making a key chatter (band too small) or feel stuck (band too large).
+ *
+ * Interaction with the stock engine (v309 handler at 0x0800E26C, verified on
+ * hardware with GET_RT_TRACE): the hook always continues into stock, so the
+ * caller keeps the stock per-key latch CLEAR while this machine owns a held
+ * key. Stock then skips its relative release (peak - depth >= rt_lift, peak at
+ * 0x200021D4 + col*12 + row*2) and, at depth >= actuation, its absolute path
+ * fires the press and re-pins peak = depth. Measured before the change: a deep
+ * press to 350 counts released at ~330 via the stock relative path; after it:
+ * pressed stayed 1 down to the band floor (~60 for act 80 / h 20).
  */
 #ifndef RT_CORE_H
 #define RT_CORE_H

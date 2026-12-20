@@ -26,6 +26,11 @@ typedef struct {
 /* Milliseconds between two DWT captures, wrap-safe and saturated to u16. */
 static inline uint16_t rec_ms_delta(uint32_t now, uint32_t last, uint32_t clock_hz)
 {
+    /* An unknown clock would divide by zero (undefined behaviour); a zero
+     * delay is the only meaningful answer we can give. */
+    if (clock_hz == 0u) {
+        return 0u;
+    }
     uint32_t cycles = now - last;
     uint64_t ms = ((uint64_t)cycles * 1000u) / clock_hz;
     return (ms > 65535u) ? (uint16_t)65535u : (uint16_t)ms;
@@ -43,6 +48,18 @@ static inline uint8_t rec_push(
     buf[*count].delay_ms = delay_ms;
     (*count)++;
     return 1u;
+}
+
+/* One byte of the recorded event stream, or zero past `count` events. The
+ * buffer is not cleared between recordings, so a page read must not expose
+ * stale events from an earlier one. */
+static inline uint8_t rec_read_byte(
+    const rec_event_t *buf, uint16_t count, uint32_t idx)
+{
+    if (idx >= (uint32_t)count * 4u) {
+        return 0u;
+    }
+    return ((const uint8_t *)buf)[idx];
 }
 
 /* Compare the pressed bitmap with the previous one. Edges are written to

@@ -104,15 +104,24 @@ typedef struct {
 } prio_decision_t;
 
 /* Advance one pass. The caller only uses this when the fast path is active
- * (warm-up done, a non-empty/non-full priority mask, no calibration). */
+ * (warm-up done, a non-empty/non-full priority mask, no calibration).
+ *
+ * `prio_every` is the slot cycle: 3 is the 2:1 background:priority schedule,
+ * 2 is 1:1. With P priority columns the worst-case gap for a priority key is
+ * still bounded by P passes either way, but a smaller cycle reaches that bound
+ * with fewer columns prioritized. */
 static inline prio_decision_t prio_next(
-    prio_sched_t *st, uint8_t col_done, uint16_t prio_col_mask)
+    prio_sched_t *st, uint8_t col_done, uint16_t prio_col_mask,
+    uint8_t prio_every)
 {
     prio_decision_t out = { col_done, 0u, 0u };
     uint8_t picked_prio = 0u;
+    if (prio_every < 2u) {
+        prio_every = 3u;
+    }
 
-    st->prio_slot = (uint8_t)((st->prio_slot + 1u) % 3u);
-    if (st->prio_slot == 2u) {
+    st->prio_slot = (uint8_t)((st->prio_slot + 1u) % prio_every);
+    if (st->prio_slot == (uint8_t)(prio_every - 1u)) {
         uint8_t c = st->prio_cursor;
         for (uint32_t k = 0u; k < PRIO_COLUMNS; k++) {
             c = (uint8_t)(((c + 1u) < PRIO_COLUMNS) ? (c + 1u) : 0u);
@@ -137,14 +146,14 @@ static inline prio_decision_t prio_next(
             out.sweep_done = 1u;
         }
         /* A priority pass does not advance the background cursor, so the
-         * sequence can wrap onto the column just scanned. Skip it to keep the
-         * documented no-back-to-back guarantee. */
-        if (nc == col_done) {
-            nc = (uint8_t)((nc + 1u) % PRIO_COLUMNS);
-            if (nc == 0u) {
-                out.sweep_done = 1u;
-            }
-        }
+         * sequence can land on the column that pass just scanned. That is not
+         * a wasted pass and must NOT be skipped: a priority pass only scans
+         * the priority rows, so the following full background pass is the
+         * only thing that scans the rest of that column. Skipping it (the old
+         * behaviour) could starve a priority column's background passes
+         * entirely: with the 1:1 cycle and two priority columns every
+         * background pass was skipped, so all non-priority keys in those
+         * columns went dead. */
         st->seq_cursor = nc;
         out.next_col = nc;
         st->is_prio = 0u;

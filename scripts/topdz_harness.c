@@ -2,7 +2,7 @@
  *
  * stdin lines:
  *   S <flag> <page> <hex payload up to 56 bytes>   apply SET
- *   G <page> <index>                              read one GET entry
+ *   G <flag> <page> <index>                        read one GET entry
  *   C <dz> <low> <depth>                           one Schmitt clamp step
  * stdout: "OK" per SET, the u16 value per GET, "out low" per C.
  *
@@ -38,8 +38,9 @@ int main(void)
             }
             topdz_apply(table, (uint8_t)flag, (uint8_t)page, payload);
             printf("OK\n");
-        } else if (sscanf(line, "G %u %u", &page, &index) == 2) {
-            printf("%u\n", topdz_page_value(table, (uint8_t)page, (uint8_t)index));
+        } else if (sscanf(line, "G %u %u %u", &flag, &page, &index) == 3) {
+            printf("%u\n", topdz_get_value(
+                table, (uint8_t)flag, (uint8_t)page, (uint8_t)index));
         } else if (sscanf(line, "C %u %u %u", &page, &index, &flag) == 3) {
             uint8_t low = (uint8_t)index;
             uint16_t out = topdz_clamp_depth((uint16_t)flag, (uint16_t)page, &low);

@@ -46,7 +46,7 @@ class Watchdog:
             self.baseline = raw
             self.drift = 0
             return
-        if raw > self.baseline + LEARN_MARGIN:
+        if abs(raw - self.baseline) > LEARN_MARGIN:
             if self.drift < DRIFT_SCANS:
                 self.drift += 1
                 return
@@ -62,7 +62,7 @@ class Watchdog:
         if depth > STUCK_DEPTH:
             self.count = 0
             return 0
-        if self.baseline and raw > self.baseline + RAW_MARGIN:
+        if self.baseline and abs(raw - self.baseline) > RAW_MARGIN:
             self.count = 0
             return 0
         self.count += 1
@@ -90,7 +90,7 @@ def run(depth_series, raw_series, debounce, raw_aware=False, baseline=None,
         if depth > STUCK_DEPTH:
             count = 0
             continue
-        if raw_aware and baseline is not None and raw > baseline + raw_margin:
+        if raw_aware and baseline is not None and abs(raw - baseline) > raw_margin:
             count = 0
             continue
         count += 1

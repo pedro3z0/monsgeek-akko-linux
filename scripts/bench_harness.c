@@ -23,8 +23,12 @@ int main(void)
         unsigned now;
         if (sscanf(line, "%u", &now) == 1) {
             bench_state_sample(&st, (uint32_t)now);
-            printf("%u %u %u %u %u\n", st.last, st.min, st.max,
+            printf("%u %u %u %u %u", st.last, st.min, st.max,
                    st.cycles_acc, st.samples);
+            for (unsigned i = 0; i < BENCH_HIST_BUCKETS; i++) {
+                printf(" %u", st.hist[i]);
+            }
+            printf("\n");
         }
     }
     return 0;

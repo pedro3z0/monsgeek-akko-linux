@@ -27,11 +27,13 @@ def new_state():
     return {"slot": 0, "cursor": 0, "seq": 0, "is_prio": 0}
 
 
-def prio_next(st, col_done, mask):
+def prio_next(st, col_done, mask, every=3):
     out = {"next_col": col_done, "is_prio": 0, "sweep_done": 0}
     picked = 0
-    st["slot"] = (st["slot"] + 1) % 3
-    if st["slot"] == 2:
+    if every < 2:
+        every = 3
+    st["slot"] = (st["slot"] + 1) % every
+    if st["slot"] == every - 1:
         c = st["cursor"]
         for _ in range(PRIO_COLUMNS):
             c = (c + 1) % PRIO_COLUMNS
@@ -49,10 +51,6 @@ def prio_next(st, col_done, mask):
         if nc >= PRIO_COLUMNS:
             nc = 0
             out["sweep_done"] = 1
-        if nc == col_done:
-            nc = (nc + 1) % PRIO_COLUMNS
-            if nc == 0:
-                out["sweep_done"] = 1
         st["seq"] = nc
         out["next_col"] = nc
         st["is_prio"] = 0
@@ -112,8 +110,9 @@ def main():
         print("SKIP: no C compiler found")
         return 0
 
-    print(f"{'prio cols':>9} {'prio/col':>9} {'bg/col':>8} {'boost':>6}")
-    ratios = []
+    print(f"{'prio cols':>9} {'every':>5} {'prio/col':>9} {'bg/col':>8} {'boost':>6} "
+          f"{'prioGap':>8} {'bgGap':>6}")
+    ratios = {}
     with tempfile.TemporaryDirectory() as tmp:
         exe = os.path.join(tmp, "prio_harness.exe" if os.name == "nt" else "prio_harness")
         build = subprocess.run(
@@ -126,7 +125,8 @@ def main():
             print(build.stderr, file=sys.stderr)
             return 1
 
-        for n_prio in range(1, PRIO_COLUMNS + 1):
+        for n_prio, every in [(n, e) for e in (3, 2)
+                              for n in range(1, PRIO_COLUMNS + 1)]:
             mask = (1 << n_prio) - 1
             # col_done is the column just scanned, i.e. the previous decision.
             st = new_state()
@@ -134,8 +134,8 @@ def main():
             lines = []
             py_out = []
             for _ in range(STEPS):
-                lines.append(f"{mask} {col}")
-                d = prio_next(st, col, mask)
+                lines.append(f"{mask} {col} {every}")
+                d = prio_next(st, col, mask, every)
                 py_out.append((d["next_col"], d["is_prio"], d["sweep_done"]))
                 col = d["next_col"]
             run = subprocess.run(
@@ -151,25 +151,78 @@ def main():
                 if c != p:
                     print(f"FAIL P={n_prio} step {i}: C={c} Python={p}", file=sys.stderr)
                     return 1
-                assert c[0] != int(lines[i].split()[1]), (n_prio, i, c)
+                prev = py_out[i - 1] if i > 0 else None
+                if c[0] == int(lines[i].split()[1]):
+                    # The same column twice in a row is only allowed as a FULL
+                    # background pass right after a partial priority pass; that
+                    # is what scans the column's non-priority rows.
+                    assert prev is not None and prev[1] and not c[1], \
+                        (n_prio, i, c, prev)
+                if c[1]:
+                    assert (mask >> c[0]) & 1, (n_prio, i, c)
 
             counts = [0] * PRIO_COLUMNS
-            for col, _, _ in py_out:
+            bg_counts = [0] * PRIO_COLUMNS
+            prio_passes = 0
+            last_seen = [None] * PRIO_COLUMNS
+            max_gap = [0] * PRIO_COLUMNS
+            for step_i, (col, is_prio, _) in enumerate(py_out):
                 counts[col] += 1
+                if not is_prio:
+                    bg_counts[col] += 1
+                prio_passes += is_prio
+                if last_seen[col] is not None:
+                    max_gap[col] = max(max_gap[col], step_i - last_seen[col])
+                last_seen[col] = step_i
+            # Every column must get FULL background passes, not just priority
+            # ones: a priority pass scans only the priority rows, so a column
+            # whose background passes are all skipped loses every other key.
+            assert all(c > 0 for c in bg_counts), (n_prio, every, bg_counts)
+            # Every column is still visited, and every priority column is
+            # actually boosted.
+            assert all(c > 0 for c in counts), (n_prio, counts)
+            assert all(counts[k] > 0 for k in range(n_prio)), (n_prio, counts)
+            # Priority slots are one pass in `every` (falling back to
+            # background only when the mask has no column left to pick).
+            assert abs(prio_passes / STEPS - 1.0 / every) < 0.05, \
+                (n_prio, every, prio_passes)
             prio_rate = sum(counts[:n_prio]) / n_prio
+            prio_gap = max(max_gap[:n_prio])
             if n_prio < PRIO_COLUMNS:
                 bg_rate = sum(counts[n_prio:]) / (PRIO_COLUMNS - n_prio)
+                bg_gap = max(max_gap[n_prio:])
                 ratio = prio_rate / bg_rate
-                ratios.append(ratio)
-                assert prio_rate > bg_rate, (n_prio, prio_rate, bg_rate)
-                print(f"{n_prio:>9} {prio_rate:>9.1f} {bg_rate:>8.1f} {ratio:>6.2f}x")
+                ratios.setdefault(every, []).append(ratio)
+                assert prio_rate > bg_rate, (n_prio, every, prio_rate, bg_rate)
+                # Worst-case press latency (passes until the column is scanned)
+                # must stay bounded and priority columns must not be worse.
+                assert bg_gap <= 40, (n_prio, every, bg_gap)
+                assert prio_gap <= bg_gap, (n_prio, every, prio_gap, bg_gap)
+                print(f"{n_prio:>9} {every:>5} {prio_rate:>9.1f} {bg_rate:>8.1f} "
+                      f"{ratio:>6.2f}x {prio_gap:>8} {bg_gap:>6}")
             else:
-                print(f"{n_prio:>9} {prio_rate:>9.1f} {'-':>8} {'-':>6}")
+                print(f"{n_prio:>9} {every:>5} {prio_rate:>9.1f} {'-':>8} {'-':>6} "
+                      f"{prio_gap:>8} {'-':>6}")
+
+    # The reported field case: A/D are columns 1 and 3, i.e. a SCATTERED mask,
+    # not the contiguous ones above. With the 1:1 cycle the old background skip
+    # resonated with the A/D alternation and those two columns got zero full
+    # passes (every non-priority key in them went dead).
+    st = new_state()
+    col = 0
+    bg = [0] * PRIO_COLUMNS
+    for _ in range(STEPS):
+        d = prio_next(st, col, (1 << 1) | (1 << 3), 2)
+        if not d["is_prio"]:
+            bg[d["next_col"]] += 1
+        col = d["next_col"]
+    assert all(bg), ("A/D background starvation", bg)
 
     # More priority columns means less boost per column (but never below
     # background: the priority columns are also part of the normal sweep).
-    assert ratios[0] > ratios[-1], (ratios[0], ratios[-1])
-    assert 2.0 < ratios[4] < 2.8, ratios[4]  # 5 priority columns
+    for every, rs in ratios.items():
+        assert rs[0] > rs[-1], (every, rs[0], rs[-1])
+        assert rs[4] > rs[-1], (every, rs[4], rs[-1])
 
     # ── Canonicalisation ─────────────────────────────────────────────────
     rnd = random.Random(17)
@@ -224,10 +277,11 @@ def main():
         if c[0] == 0:
             assert not keys
 
+    boost = ", ".join(
+        f"every={e}: {rs[0]:.2f}x->{rs[-1]:.2f}x" for e, rs in ratios.items())
     print(
-        f"\nprio check: OK (C and Python identical; boost falls "
-        f"{ratios[0]:.2f}x -> {ratios[-1]:.2f}x from 1 to 13 priority columns; "
-        f"{len(cases)} canonicalisation cases)"
+        f"\nprio check: OK (C and Python identical; boost {boost} "
+        f"from 1 to 13 priority columns; {len(cases)} canonicalisation cases)"
     )
     return 0
 

@@ -5,6 +5,7 @@
  *   R                              -> reset the event buffer
  *   P <key> <down> <delay>          -> push, print count and the last event
  *   E <max> <prevHex28> <curHex28>  -> edges, print count/edges/new prev
+ *   X <count> <idx>                -> one byte of the event stream (0 past count)
  *
  * Build: clang -O2 -o record_harness record_harness.c
  */
@@ -67,6 +68,9 @@ int main(void)
                 printf("%02x", edges.prev[i]);
             }
             printf("\n");
+        } else if (line[0] == 'X'
+                   && sscanf(line + 1, "%u %u", &max, &key) == 2) {
+            printf("%u\n", rec_read_byte(buf, (uint16_t)max, (uint32_t)key));
         }
     }
     return 0;

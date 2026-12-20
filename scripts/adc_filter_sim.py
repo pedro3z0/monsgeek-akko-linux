@@ -20,6 +20,9 @@ Metrics:
   spike     output jump from one 350-count ADC spike and samples to settle.
   step      samples to reach 80 after a 0 -> 300 step (latency).
   jitter    output std after settling on a noisy 150-count hold.
+  t_err     mean |reported - true| over a noisy press/hold/release profile;
+            t_max is its worst sample and t_rel the mean over the release leg.
+            Unlike jitter, a deadband cannot game this by quantising output.
 
 Usage: python scripts/adc_filter_sim.py
 """
@@ -28,12 +31,28 @@ import random
 import sys
 
 
-def trimmed_mid(hist):
-    """4 newest samples, drop min/max, average the middle two (as in C)."""
+def aggregate(hist, agg="trim4"):
+    """Noise-rejecting average of the newest samples.
+
+    trim4 is what the firmware ships (4 newest, drop min/max, average the
+    middle two). med3/mean3 use only three samples, trading some noise
+    rejection for lower lag.
+    """
+    if agg == "med3":
+        s = sorted(hist[-3:])
+        return s[1] if len(s) == 3 else sum(s) // max(1, len(s))
+    if agg == "mean3":
+        s = hist[-3:]
+        return (sum(s) + len(s) // 2) // max(1, len(s))
     s = hist[-4:]
     if len(s) < 4:
         return sum(s) // max(1, len(s))
     return (sum(s) - min(s) - max(s) + 1) >> 1
+
+
+def trimmed_mid(hist):
+    """Backwards-compatible name for the shipped 4-sample trimmed mean."""
+    return aggregate(hist, "trim4")
 
 
 class AdcFilter:
@@ -47,11 +66,13 @@ class AdcFilter:
         clamp=120,
         decay_shift=2,
         deadband=1,
+        agg="trim4",
         snap_threshold=None,
         fast_window_threshold=None,
         fast_window_len=1,
         fast_guard=None,
         fast_guard_delta=8,
+        hybrid_switch=None,
     ):
         self.rest_shift = rest_shift
         self.fast_threshold = fast_threshold
@@ -59,11 +80,13 @@ class AdcFilter:
         self.clamp = clamp
         self.decay_shift = decay_shift
         self.deadband = deadband
+        self.agg = agg
         self.snap_threshold = snap_threshold
         self.fast_window_threshold = fast_window_threshold
         self.fast_window_len = fast_window_len
         self.fast_guard = fast_guard
         self.fast_guard_delta = fast_guard_delta
+        self.hybrid_switch = hybrid_switch
         # The firmware ring starts zeroed; matching that makes the first
         # samples comparable with the C harness.
         self.hist = [0, 0, 0, 0]
@@ -81,7 +104,10 @@ class AdcFilter:
 
     def step(self, sample):
         self.hist.append(sample)
-        mid = trimmed_mid(self.hist)
+        agg = self.agg
+        if self.hybrid_switch is not None and abs(self.vel) > self.hybrid_switch:
+            agg = "med3"
+        mid = aggregate(self.hist, agg)
 
         if self.prev == 0:
             out = mid
@@ -176,6 +202,33 @@ def jitter(factory, sigma=2, seed=1234):
     return math.sqrt(sum((v - mean) ** 2 for v in out) / len(out))
 
 
+def press_profile():
+    """A real press-hold-release shape in raw ADC counts (deeper = smaller)."""
+    seq = [2160] * 60
+    seq += [int(2160 - (2160 - 1300) * i / 59) for i in range(60)]   # press
+    seq += [1300] * 120                                             # hold
+    seq += [int(1300 + (2160 - 1300) * i / 59) for i in range(60)]   # release
+    seq += [2160] * 60
+    return seq
+
+
+def tracking_error(factory, sigma=2, seed=5):
+    """Mean/max |reported - true| against the clean profile under noise.
+
+    This is the accuracy metric a deadband cannot game: unlike output std, it
+    penalises a report that lags or is biased away from the true depth.
+    """
+    clean = press_profile()
+    rnd = random.Random(seed)
+    raw = [max(0, int(round(v + rnd.gauss(0, sigma)))) for v in clean]
+    out = run(factory, raw)
+    errs = [abs(o - c) for o, c in zip(out[20:], clean[20:])]
+    release = errs[240 - 20:300 - 20]
+    return (sum(errs) / len(errs),
+            max(errs),
+            sum(release) / len(release))
+
+
 def main():
     variants = {
         "current (1/4)": lambda: AdcFilter(),
@@ -202,12 +255,30 @@ def main():
         "fastwin2 d20": lambda: AdcFilter(
             fast_window_threshold=60, fast_window_len=2, fast_guard="delta",
             fast_guard_delta=20),
+        "med3": lambda: AdcFilter(agg="med3"),
+        "mean3": lambda: AdcFilter(agg="mean3"),
+        "med3 fastwin2 mono": lambda: AdcFilter(
+            agg="med3", fast_window_threshold=60, fast_window_len=2,
+            fast_guard="monotonic"),
+        "mean3 fastwin2 mono": lambda: AdcFilter(
+            agg="mean3", fast_window_threshold=60, fast_window_len=2,
+            fast_guard="monotonic"),
+        "fastwin2 mono db2": lambda: AdcFilter(
+            fast_window_threshold=60, fast_window_len=2, fast_guard="monotonic",
+            deadband=2),
+        "fastwin2 mono fast@8": lambda: AdcFilter(
+            fast_threshold=8, fast_window_threshold=60, fast_window_len=2,
+            fast_guard="monotonic"),
+        # The current firmware default (variant 1 of the 0xA7 switch).
+        "tuned default": lambda: AdcFilter(
+            fast_threshold=8, deadband=2, fast_window_threshold=60,
+            fast_window_len=2, fast_guard="monotonic"),
     }
     print("depth@80 is the true raw depth at the 0.80 mm crossing "
           "(lower is earlier); spread = fast - slow.\n")
     print(f"{'variant':16} {'slow':>5} {'mid':>5} {'fast':>5} {'spread':>6} "
           f"{'xing1':>6} {'xing2':>6} {'xing3':>6} {'spike':>6} {'rec':>4} "
-          f"{'step':>5} {'jit':>5}")
+          f"{'step':>5} {'jit':>5} {'t_err':>6} {'t_max':>6} {'t_rel':>6}")
     for name, factory in variants.items():
         slow = depth_at_cross(factory, 200)
         mid = depth_at_cross(factory, 50)
@@ -216,8 +287,10 @@ def main():
         sp, rec = spike(factory)
         step = step_latency(factory)
         jit = jitter(factory)
+        terr, tmax, trel = tracking_error(factory)
         print(f"{name:16} {slow:>5} {mid:>5} {fast:>5} {fast - slow:>6} "
-              f"{x1:>6} {x2:>6} {x3:>6} {sp:>6} {rec!s:>4} {step!s:>5} {jit:>5.2f}")
+              f"{x1:>6} {x2:>6} {x3:>6} {sp:>6} {rec!s:>4} {step!s:>5} {jit:>5.2f} "
+              f"{terr:>6.2f} {tmax:>6} {trel:>6.2f}")
 
     if "--check" in sys.argv:
         base = lambda: AdcFilter(fast_window_threshold=None)

@@ -36,6 +36,13 @@ def page_value(table, page, i):
     return table[idx] if idx < KEY_COUNT else 0
 
 
+def get_value(table, flag, page, i):
+    """Mirror of topdz_get_value: flag 0 is per-key, anything else is a page."""
+    if flag == 0:
+        return table[page] if page < KEY_COUNT else 0
+    return page_value(table, page, i)
+
+
 def clamp(d, dz, low):
     """Mirror of topdz_clamp_depth -> (output, new low)."""
     if dz == 0:
@@ -67,19 +74,33 @@ def main():
             apply(table, flag, page, payload)
             expected.append("OK")
         else:
+            flag = rnd.choice([0, 0, 1, 2])
             page = rnd.randrange(0, 6)
             i = rnd.randrange(0, 32)
-            lines.append(f"G {page} {i}")
-            expected.append(str(page_value(table, page, i)))
+            lines.append(f"G {flag} {page} {i}")
+            expected.append(str(get_value(table, flag, page, i)))
 
     # Extreme page/index: page 255 is far past the 84-entry table.
     payload = [0xFF] * (PAGE_BYTES * 2)
     lines.append("S 1 255 " + "".join(f"{b:02x}" for b in payload))
     apply(table, 1, 255, payload)
     expected.append("OK")
-    lines.append("G 255 31")
+    lines.append("G 1 255 31")
     expected.append(str(page_value(table, 255, 31)))
     assert page_value(table, 255, 31) == 0
+
+    # A per-key GET must return that key, not page `key_index`. Set key 1 to a
+    # distinctive value: flag 0 reads 0x1234, the paged form reads key 32.
+    lines.append("S 0 1 3412")
+    apply(table, 0, 1, [0x34, 0x12])
+    expected.append("OK")
+    assert table[1] == 0x1234 and table[32] != table[1]
+    lines.append("G 0 1 0")
+    expected.append(str(get_value(table, 0, 1, 0)))
+    assert get_value(table, 0, 1, 0) == 0x1234
+    lines.append("G 1 1 0")
+    expected.append(str(get_value(table, 1, 1, 0)))
+    assert get_value(table, 1, 1, 0) == table[32]
 
     # Depth-unit Schmitt clamp: every boundary band, plus random walks with
     # per-deadzone state. A dz of 65535 also proves the dz+2 comparison is done

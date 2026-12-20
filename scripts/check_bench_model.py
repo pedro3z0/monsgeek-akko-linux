@@ -15,6 +15,18 @@ import sys
 import tempfile
 
 U32 = 0xFFFFFFFF
+HIST_BUCKETS = 16
+HIST_SHIFT = 7
+
+
+def hist_bucket(cycles):
+    """Mirror of bench_hist_bucket: floor(log2(cycles)) - 7, clamped to 15."""
+    b = 0
+    v = cycles >> HIST_SHIFT
+    while v and b + 1 < HIST_BUCKETS:
+        v >>= 1
+        b += 1
+    return b
 
 
 class Bench:
@@ -29,6 +41,7 @@ class Bench:
         self.max = 0
         self.last = 0
         self.samples = 0
+        self.hist = [0] * HIST_BUCKETS
 
     def sample(self, now):
         if self.started:
@@ -36,11 +49,16 @@ class Bench:
             self.last = loop
             self.min = min(self.min, loop)
             self.max = max(self.max, loop)
+            if self.acc > U32 - loop:
+                # Mirror the firmware's overflow guard: keep the average.
+                self.acc >>= 1
+                self.samples >>= 1
             self.acc = (self.acc + loop) & U32
             self.samples += 1
+            self.hist[hist_bucket(loop)] += 1
         self.last_start = now
         self.started = True
-        return (self.last, self.min, self.max, self.acc, self.samples)
+        return (self.last, self.min, self.max, self.acc, self.samples, *self.hist)
 
 
 def main():
@@ -66,6 +84,16 @@ def main():
                 now = (now + rnd.choice([0, 1, 2, 5, 100, 1_000_000, 200_000_000])) & U32
             lines.append(str(now))
             expected.append(" ".join(str(v) for v in model.sample(now)))
+
+    # Deterministic accumulator-overflow sequence (a huge interval followed by
+    # more samples), replayed by both implementations.
+    lines.append("R")
+    expected.append("R")
+    overflow = Bench()
+    for now in (0, 0xFFFFFFF0, 0xFFFFFFEF, 0x1000, 0x2000):
+        lines.append(str(now))
+        expected.append(" ".join(str(v) for v in overflow.sample(now)))
+    assert overflow.samples < 5, "the overflow guard must have halved the count"
 
     with tempfile.TemporaryDirectory() as tmp:
         exe = os.path.join(tmp, "bench_harness.exe" if os.name == "nt" else "bench_harness")
@@ -94,12 +122,21 @@ def main():
     b = Bench()
     b.sample(0xFFFFFF00)
     assert b.sample(0x100)[0] == 0x200
+    assert sum(b.hist) == b.samples, "every interval lands in exactly one bucket"
     b.reset()
+    assert sum(b.hist) == 0, "reset clears the histogram"
     b.sample(0)
     assert b.sample(100)[0] == 100, "a zero counter value must not drop the next interval"
+
+    # Bucket boundaries (upper bucket of each power of two).
+    for cycles, bucket in [
+        (0, 0), (127, 0), (128, 1), (255, 1), (256, 2),
+        (2**21 - 1, 14), (2**21, 15), (U32, 15),
+    ]:
+        assert hist_bucket(cycles) == bucket, (cycles, hist_bucket(cycles))
     print(
         f"bench model check: OK ({len(lines)} operations, C and Python identical; "
-        "wrap and zero-start covered)"
+        "wrap, zero-start and the 16-bucket log2 histogram covered)"
     )
     return 0
 

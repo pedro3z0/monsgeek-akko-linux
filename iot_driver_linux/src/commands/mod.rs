@@ -191,7 +191,10 @@ pub fn open_keyboard(
     let (vid, pid) = (info.vid, info.pid);
     let mut device_id = query_device_id(&flow);
     if device_id == Some(0) && pid == 0x502D {
-        eprintln!("[OVERRIDE] Detected 3151:502D with dev_id 0, forcing dev_id=2304 (FUN60 Pro)");
+        eprintln!(
+            "[OVERRIDE] Detected 3151:502D with dev_id 0, forcing dev_id=2304 (FUN60 Pro). \
+             This PID is shared by many models - verify the layout."
+        );
         device_id = Some(2304);
     }
     let db_key_count = iot_driver::devices::key_count_with_id(device_id, vid, pid);

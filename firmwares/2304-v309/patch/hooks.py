@@ -61,6 +61,62 @@ HOOKS = [
         mode="filter",
         displace=4,              # push.w {r4-fp, lr} — 4-byte Thumb2, safe
     ),
+    Hook(
+        name="post_scan_entry",
+        target=0x0800FB42,       # stock post-scan routine, after base load
+        handler="handle_post_scan_entry",
+        mode="filter",
+        displace=4,              # ldrb.w r1, [r0, #0x7b5] — 4-byte Thumb2
+    ),
+    Hook(
+        name="post_scan_exit",
+        target=0x0801086C,       # main return, matches the entry push
+        handler="handle_post_scan_exit",
+        mode="filter",
+        displace=4,              # pop.w {r4-r11, pc} — 4-byte Thumb2
+    ),
+    Hook(
+        name="key_event_prof",
+        target=0x08010A44,       # FN_KEY_EVENT, counted while inside post-scan
+        handler="handle_key_event_prof",
+        mode="filter",
+        displace=4,              # push.w {r4-r10, lr} — 4-byte Thumb2
+    ),
+    Hook(
+        name="pending_flag_store",
+        target=0x08011856,       # strb.w r1, [r2, #0x7b5] (TIM4 path)
+        handler="handle_pending_flag_store",
+        mode="filter",
+        displace=4,              # strb.w r1, [r2, #0x7b5] — 4-byte Thumb2
+    ),
+    Hook(
+        name="press_edge",
+        target=0x080078FC,       # press_hid_key entry (r0 = HID usage)
+        handler="handle_press_edge",
+        mode="filter",
+        displace=6,              # push {r4}; sub.w r2, r0, #0xe0
+    ),
+    Hook(
+        name="usb_in_complete",
+        target=0x08015CDE,       # OTG IN handler, before bl 0x0801501C
+        handler="handle_usb_in_complete",
+        mode="filter",
+        displace=4,              # mov r0, r10; ldr r1, [r5, #0x14]
+    ),
+    Hook(
+        name="usb_isr_entry",
+        target=0x08015C04,       # OTG IN handler entry
+        handler="handle_usb_isr_entry",
+        mode="filter",
+        displace=4,              # push.w {r0, r4-r11, lr}
+    ),
+    Hook(
+        name="usb_isr_exit",
+        target=0x08015D24,       # OTG IN handler main return
+        handler="handle_usb_isr_exit",
+        mode="filter",
+        displace=4,              # pop.w {r3-r11, pc}
+    ),
 ]
 
 BINARY_PATCHES = [

@@ -34,7 +34,7 @@ The patch fixes Rapid Trigger key chatter during multi-key typing:
 
 3. **Binary patch `0x08002058` reverted `blo` → stock `bls`** (`hooks.py`): the earlier `blo` made the downward RT path hypersensitive to column-switch transients; stock `bls` exits the loop on threshold-equal noise.
 
-4. **Calibration latch (`0xA3 GET_CAL_LATCH`, capability bit 11)**: stock `GET_MULTI_MAGNETISM` sub `0xFE` is a *live* depth table whose entries are zeroed below 20 counts (0.20 mm), so a released key reads 0 and a host-side progress meter can never reach 60/60. The patch mirrors the stock progress table (`0x200020D8`, 84 × u16) into patch BSS, samples it on every scan exit while max-cal is active (`0x20002919`), and serves per-key peaks 32 keys/page. Stock `0xFE` is untouched so the vendor app keeps working. `0x1E` resets the latch and otherwise passes through. Built mask is `0x0E80` and the device reports `0x0E80` after flashing.
+4. **Calibration latch (`0xA3 GET_CAL_LATCH`, capability bit 11)**: stock `GET_MULTI_MAGNETISM` sub `0xFE` is a *live* depth table whose entries are zeroed below 20 counts (0.20 mm), so a released key reads 0 and a host-side progress meter can never reach 60/60. The patch mirrors the stock progress table (`0x200020D8`, 84 × u16) into patch BSS, samples it on every scan exit while max-cal is active (`0x20002919`), and serves per-key peaks 32 keys/page. Stock `0xFE` is untouched so the vendor app keeps working. `0x1E` resets the latch and otherwise passes through. Capability bit 12 (`bench_hist`) adds a log2 pass-period histogram on `GET_BENCH` page 1, bit 13 (`bench_in_lat`) adds press-edge→USB-IN latency counters on page 2, bit 14 (`bench_col`) adds per-column scan-body maxima on page 3 and bit 15 (`bench_perf`) adds per-handler cycle attribution on page 4, so the built mask is `0xFE80`; a device flashed with the earlier image reports `0x0E80`.
 
 5. **Raw ADC diagnostic (`0xA4 GET_RAW_ADC`)**: returns the newest 8 unfiltered samples from one key's ADC ring (`[col,row]` → 8 LE u16), exposed by `monsgeek-web raw-adc <key> --repeat N`. Read-only; use it to measure noise and baseline drift before changing the filter or calibration.
 
@@ -113,6 +113,8 @@ cd iot_driver_linux
 cargo run --release -- info              # identify board (dev_id/version)
 cargo run --release -- firmware validate $REPO_ROOT/firmwares/2304-v309/fw_at32_patched.bin   # dry-run validate only
 ```
+
+Always build `monsgeek-web` in release mode (`cargo build --release -p monsgeek-web`); debug builds are for tests only. On Windows with the pinned MSVC toolchain use `rustup run stable-x86_64-pc-windows-gnullvm cargo build --release -p monsgeek-web`.
 Trigger/magnetism commands (`set-rt`, `set-actuation`, etc.) are **global** — do not use them for validation. Use per-key vendor transactions only, targeting one `key_idx` at a time.
 
 ## 6. Safety rules
@@ -176,3 +178,9 @@ Trigger/magnetism commands (`set-rt`, `set-actuation`, etc.) are **global** — 
   offset) but does not add margin above actuation. Prefer actuation >= 0.2 mm,
   recalibrate rest/max after flashing, and use RT with a real hysteresis band
   rather than 0.1 mm fixed actuation.
+- **Benchmark telemetry** (patch `0xA2`, capability bits 12-15): `GET_BENCH`
+  pages 0-6 cover pass-period min/max/avg/jitter, log2 percentiles,
+  press→IN latency split by the post path, per-column cost and pass counts,
+  per-handler cost, USB IN and post-tick waits, ISR brackets and the decoded
+  HCLK. `docs/LATENCY_RESEARCH.md` records the method and the measured FUN60
+  results; `scripts/latency_budget.py` composes the verified models.

@@ -5,6 +5,8 @@
  * model in adc_filter_sim.py should produce identical output for the same
  * stream; scripts/check_adc_model.py does that comparison.
  *
+ * argv[1] selects the filter variant (0 shipped, 1 candidate), default 0.
+ *
  * Build: clang -O2 -o adc_filter_harness adc_filter_harness.c
  */
 #include <stdio.h>
@@ -12,8 +14,9 @@
 
 #include "../firmwares/2304-v309/patch/adc_filter_core.h"
 
-int main(void)
+int main(int argc, char **argv)
 {
+    uint8_t variant = (argc > 1) ? (uint8_t)atoi(argv[1]) : 0u;
     uint16_t ring[4] = {0, 0, 0, 0};
     int8_t vel = 0;
     uint16_t prev_ema = 0;
@@ -27,7 +30,7 @@ int main(void)
         uint16_t s2 = ring[(n - 2u) & 3u];
         uint16_t s3 = ring[(n - 3u) & 3u];
         uint16_t shown = adc_filter_step(
-            s0, s1, s2, s3, &vel, &prev_ema, &last_out);
+            s0, s1, s2, s3, &vel, &prev_ema, &last_out, variant);
         if (getenv("ADC_DEBUG")) {
             fprintf(stderr,
                     "n=%u s=%u,%u,%u,%u vel=%d prev=%u last=%u shown=%u\n",

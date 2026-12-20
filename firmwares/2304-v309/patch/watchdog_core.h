@@ -15,11 +15,13 @@
 /* Only learn the baseline at true rest. A finger resting on a key at 0.3 mm
  * is "not pressed" but must not become the rest reference. */
 #define WD_REST_LEARN_DEPTH 5u
-/* A raw value this far above the learned rest is not rest yet. The stock depth
+/* A raw value this far from the learned rest is not rest yet. The stock depth
  * table zeroes everything below 0.20 mm, so a light 0.15 mm hover still looks
  * like depth 0; adopting it instantly would hide a real shallow hold from the
- * stuck-key check. Upward changes must persist this many learn samples before
- * they are adopted (downward changes are immediate). */
+ * stuck-key check. The sensor's polarity is not part of this contract: the
+ * stock depth conversion (0x0800DC64) makes depth grow as raw FALLS, but a
+ * different board could invert it, so drift is measured as a distance and
+ * must persist this many learn samples in EITHER direction before adoption. */
 #define WD_LEARN_MARGIN  6u
 #define WD_DRIFT_SCANS   4096u
 
@@ -41,7 +43,9 @@ static inline void wd_learn(watchdog_state_t *st, uint16_t raw, uint16_t depth)
         st->drift = 0u;
         return;
     }
-    if ((uint32_t)raw > (uint32_t)st->baseline + WD_LEARN_MARGIN) {
+    int32_t delta = (int32_t)raw - (int32_t)st->baseline;
+    uint32_t dist = (uint32_t)(delta < 0 ? -delta : delta);
+    if (dist > WD_LEARN_MARGIN) {
         if (st->drift < WD_DRIFT_SCANS) {
             st->drift++;
             return;
@@ -59,9 +63,17 @@ static inline uint8_t wd_pressed(watchdog_state_t *st, uint16_t depth, uint16_t 
         st->count = 0u;
         return 0u;
     }
-    if (st->baseline != 0u && raw > st->baseline + WD_RAW_MARGIN) {
-        st->count = 0u;
-        return 0u;
+    /* Far from the learned rest in EITHER direction means the key is really
+     * travelling: the stock conversion lowers raw on this board, but the
+     * check must not depend on that polarity. A stuck bit sits at rest, so
+     * its distance stays inside the noise margin and it is still released. */
+    if (st->baseline != 0u) {
+        int32_t delta = (int32_t)raw - (int32_t)st->baseline;
+        uint32_t dist = (uint32_t)(delta < 0 ? -delta : delta);
+        if (dist > WD_RAW_MARGIN) {
+            st->count = 0u;
+            return 0u;
+        }
     }
     if (++st->count >= WD_STUCK_SCANS) {
         st->count = 0u;

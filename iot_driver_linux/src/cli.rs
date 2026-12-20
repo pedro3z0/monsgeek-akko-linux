@@ -256,7 +256,7 @@ pub enum Commands {
         actuation: Option<f32>,
         /// RT sensitivity in mm, for "standard"
         sensitivity: Option<f32>,
-        /// Optional release point in mm for "standard" (defaults to equal to actuation)
+        /// Optional release point in mm for "standard" (defaults to actuation minus sensitivity)
         release: Option<f32>,
     },
 
@@ -296,13 +296,14 @@ pub enum Commands {
 
     /// Get or set Priority Scan preset (firmware extension — requires CAP_PRIORITY_SCAN patch).
     ///
-    /// Priority scan interleaves 3 high-rate passes on the selected key cluster for every
-    /// 1 full-matrix pass, boosting the effective scan frequency on movement keys to ~38 kHz
-    /// while still sampling all keys each round.
+    /// Priority scan boosts the selected columns while every other column keeps a
+    /// background sweep (1:1 for 1-2 priority columns, 2:1 above). Measured on the
+    /// FUN60 Pro: ~13x target boost for 1 column, ~8x for 2, ~3.5x for 3, paid for
+    /// by the background columns.
     ///
     ///   "off"       - Full matrix every pass (stock behaviour)
-    ///   "fps"       - FPS/WASD cluster (LShift, LCtrl, Q A W S E D R F Space)
-    ///   "moba"      - MOBA cluster (1-4, Q W E R D F B Space)
+    ///   "fps"       - FPS/WASD cluster (alias "wasd")
+    ///   "moba"      - MOBA cluster
     ///
     /// With no argument it reads the current setting.
     #[command(visible_aliases = ["prio", "priority-scan", "set-priority"])]

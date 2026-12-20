@@ -65,6 +65,25 @@ function extractConst(source, name) {
   return null;
 }
 
+// Extract `const NAME = ...;` when the value is an object OR an array.
+function extractConstAny(source, name) {
+  const start = source.indexOf(`const ${name} =`);
+  if (start < 0) return null;
+  let i = source.indexOf('=', start) + 1;
+  while (i < source.length && !'{[('.includes(source[i])) i++;
+  const opener = source[i];
+  const closer = opener === '{' ? '}' : opener === '[' ? ']' : ')';
+  let depth = 0;
+  for (; i < source.length; i++) {
+    if (source[i] === opener) depth++;
+    else if (source[i] === closer && --depth === 0) {
+      const end = source.indexOf(';', i);
+      return source.slice(start, end + 1);
+    }
+  }
+  return null;
+}
+
 try {
   const src = extractFunction(script, 'screenEncode');
   assert(src, 'screenEncode not found in ui.html');
@@ -284,12 +303,37 @@ try {
   assert(!limited.dazzle, 'dazzle false disables rainbow');
   assert.strictEqual(limited.brightness_max, 2, 'maxValue caps brightness');
   assert.deepStrictEqual(Array.from(limited.options), ['a', null, 'b']);
+  // The main-strip effect list is serialized snake_case by the server; both
+  // shapes must gate identically or the controls silently stay enabled.
+  const snake = caps({ max_speed: 0, max_value: 2, rgb: false, dazzle: false });
+  assert(!snake.speed, 'max_speed 0 disables speed');
+  assert(!snake.color, 'rgb false disables color');
+  assert(!snake.dazzle, 'dazzle false disables rainbow');
+  assert.strictEqual(snake.brightness_max, 2, 'max_value caps brightness');
   const full = caps({ maxSpeed: 4, maxValue: 4, rgb: true, dazzle: true });
   assert(full.speed && full.color && full.dazzle);
   assert.strictEqual(full.brightness_max, 4);
   console.log('ledControlState: OK (speed/color/dazzle gated by effect metadata)');
 } catch (e) {
   console.error('ledControlState: FAIL', e.message);
+  failed = true;
+}
+
+try {
+  const src = extractFunction(script, 'ledModeFor');
+  assert(src, 'ledModeFor not found');
+  const fn = vm.runInNewContext(src + '\nledModeFor;');
+  // A stored picture alone must NOT be reported as the live per-key mode: a
+  // calibration refresh used to flip a static/off state to mode 25.
+  assert.strictEqual(fn(0, true, null), 0, 'no inference without an explicit write');
+  assert.strictEqual(fn(0, true, false), 0, 'cleared override stays off');
+  assert.strictEqual(fn(undefined, true, false), 0, 'missing mode stays off');
+  assert.strictEqual(fn(0, true, true), 25, 'explicit per-key write maps to 25');
+  assert.strictEqual(fn(1, true, true), 1, 'a concrete device mode wins');
+  assert.strictEqual(fn(13, true, false), 13, 'picture mode is not rewritten');
+  console.log('ledModeFor: OK (per-key 25 only after an explicit write)');
+} catch (e) {
+  console.error('ledModeFor: FAIL', e.message);
   failed = true;
 }
 
@@ -438,6 +482,43 @@ try {
 }
 
 try {
+  const parts = [
+    extractConstAny(script, 'CONFIG_TYPE_NAMES'),
+    extractConstAny(script, 'GAMEPAD_ACTIONS'),
+    extractFunction(script, 'configTypeName'),
+    extractFunction(script, 'rawFnLabel'),
+    extractFunction(script, 'layerEntryLabel'),
+  ];
+  assert(parts.every(Boolean), 'layer action decoder not found');
+  const lib = vm.runInNewContext(
+    parts.join('\n') + '\n({ rawFnLabel, layerEntryLabel });',
+    {
+      state: { fnActions: [], hidUsages: new Map([[4, 'A'], [5, 'B']]) },
+      specialKeyFunctions: () => [{ name: 'Mouse: left click', raw: [1, 0, 240, 0] }],
+      CONSUMER_USAGES: { 0xE9: 'Volume Up' },
+    },
+  );
+  assert.strictEqual(lib.rawFnLabel([0, 0, 4, 0]), 'A');
+  assert.strictEqual(lib.rawFnLabel([0, 4, 5, 0]), 'A + B');
+  assert.strictEqual(lib.rawFnLabel([1, 0, 240, 0]), 'Mouse: left click');
+  assert.strictEqual(lib.rawFnLabel([3, 0, 0xE9, 0]), 'Volume Up');
+  assert.strictEqual(lib.rawFnLabel([9, 1, 5, 0]), 'Macro 5 (toggle)');
+  assert.strictEqual(lib.rawFnLabel([21, 1, 0, 0]), 'Gamepad: X right');
+  assert.strictEqual(lib.rawFnLabel([21, 0, 3, 0]), 'Gamepad: button 4');
+  assert.strictEqual(lib.rawFnLabel([10, 5, 3, 0]), 'Fn action 5:3');
+  assert.strictEqual(lib.rawFnLabel([99, 1, 2, 3]), null);
+  assert.strictEqual(
+    lib.layerEntryLabel({ kind: 'other', raw: [21, 0, 3, 0], name: 'type 21 ...' }),
+    'Gamepad: button 4',
+  );
+  assert.strictEqual(lib.layerEntryLabel({ kind: 'empty', raw: [0, 0, 0, 0] }), '·');
+  console.log('layerActionLabels: OK (chord, macro, consumer, gamepad, Fn action, fallback)');
+} catch (e) {
+  console.error('layerActionLabels: FAIL', e.message);
+  failed = true;
+}
+
+try {
   const map = extractConst(script, 'SWITCH_INFO');
   const labelFn = extractFunction(script, 'switchTypeLabel');
   const descFn = extractFunction(script, 'switchTypeDesc');
@@ -453,6 +534,37 @@ try {
   console.log('switchTypes: OK (vendor names translated, unknown names kept)');
 } catch (e) {
   console.error('switchTypes: FAIL', e.message);
+  failed = true;
+}
+
+try {
+  const src = extractFunction(script, 'rgbPositions');
+  assert(src, 'rgbPositions not found');
+  const fn = vm.runInNewContext(src + '\nrgbPositions;');
+  assert.deepStrictEqual(Array.from(fn([1, 2], 71)), [1, 2, 71], 'Fn appended');
+  assert.deepStrictEqual(Array.from(fn([1, 71], 71)), [1, 71], 'Fn not duplicated');
+  assert.deepStrictEqual(Array.from(fn([1], null)), [1], 'no Fn index keeps keys');
+  assert.deepStrictEqual(Array.from(fn(null, 71)), [71], 'empty key list');
+  console.log('rgbPositions: OK (analog keys + Fn, deduped)');
+} catch (e) {
+  console.error('rgbPositions: FAIL', e.message);
+  failed = true;
+}
+
+try {
+  const src = extractFunction(script, 'inspectorDirty');
+  assert(src, 'inspectorDirty not found');
+  const fn = vm.runInNewContext(src + '\ninspectorDirty;');
+  assert.strictEqual(fn({}), false, 'clean state is not dirty');
+  for (const flag of [
+    'modeEdited', 'actEdited', 'relEdited', 'rtpEdited', 'rtlEdited',
+    'rtEdited', 'bdzEdited', 'tdzEdited', 'axisEdited',
+  ]) {
+    assert.strictEqual(fn({ [flag]: true }), true, `${flag} blocks a re-sync`);
+  }
+  console.log('inspectorDirty: OK (any unsaved field blocks a re-sync)');
+} catch (e) {
+  console.error('inspectorDirty: FAIL', e.message);
   failed = true;
 }
 
@@ -475,6 +587,30 @@ try {
   console.log(`uiWiring: OK (${tabEls.length} tabs with panels and SVG icons, palette ids present)`);
 } catch (e) {
   console.error('uiWiring: FAIL', e.message);
+  failed = true;
+}
+
+try {
+  // A getElementById target that no longer exists in the markup throws at
+  // startup and aborts the rest of the page script (the removed Fn card once
+  // did exactly that), so every static reference must resolve.
+  const htmlIds = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));
+  const refs = new Set(
+    [...script.matchAll(/getElementById\(\s*["']([^"']+)["']\s*\)/g)].map((m) => m[1]),
+  );
+  // These two are intentionally optional: the standalone Fn summary card was
+  // removed, and the remaining references are guarded (`if (!host) return`,
+  // `?.value`). Anything else missing is a fatal startup error.
+  const optional = new Set(['fnSummary', 'fnSummarySys']);
+  const missing = [...refs].filter((id) => !htmlIds.has(id) && !optional.has(id));
+  assert.deepStrictEqual(
+    missing,
+    [],
+    `getElementById targets missing from the HTML: ${missing.join(', ')}`,
+  );
+  console.log(`uiElementIds: OK (${refs.size} static getElementById targets exist)`);
+} catch (e) {
+  console.error('uiElementIds: FAIL', e.message);
   failed = true;
 }
 

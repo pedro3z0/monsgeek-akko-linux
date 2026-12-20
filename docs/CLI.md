@@ -129,6 +129,19 @@ iot_driver features
 
 **Aliases:** `feat`, `f`
 
+### benchmark
+
+Run the hardware DWT profiler on MONSMOD-patched firmware: scan rate, jitter,
+scan/post-scan split, pass-period percentiles, per-column and per-handler cost,
+press→IN latency, ISR durations, post-tick wait and the decoded HCLK.
+
+```bash
+iot_driver benchmark        # 2 s (default)
+iot_driver benchmark -d 5   # 5 s
+```
+
+**Aliases:** `bench`
+
 ### sleep
 
 Get sleep time settings (idle + deep sleep for BT and 2.4GHz).
@@ -256,6 +269,27 @@ Note: `--os` is accepted by the firmware but re-derived from the active
 connection, so it does not stick over USB.
 
 **Aliases:** `so`, `setopts`, `setopt`
+
+### priority
+
+Get or set the Priority Scan preset (MONSMOD firmware extension). Selected
+columns are scanned more often while every other column keeps its background
+sweep; 1-2 priority columns use a 1:1 schedule, more use 2:1. Hardware
+measurements: ~13x target boost for 1 column, ~8x for 2, ~3.5x for 3, paid for
+by the background columns.
+
+```bash
+iot_driver priority          # read current mode/mask
+iot_driver priority off
+iot_driver priority wasd     # FPS/WASD cluster
+iot_driver priority moba
+```
+
+The `iot_driver` CLI currently requires Turbo to be enabled before a non-off
+preset is accepted; `monsgeek-web priority` does not and also supports a custom
+key list.
+
+**Aliases:** `prio`, `priority-scan`, `set-priority`
 
 ### reset
 
