@@ -695,9 +695,11 @@ static uint8_t g_edge_in_post;
 static perf_stat_t g_in_post_stat;
 static perf_stat_t g_in_direct_stat;
 
-/* Full edge -> IN: timestamp at the actuation crossing (depth dispatch),
- * closed by the next EP1 IN completion. */
-static uint32_t g_first_edge_t;
+/* Full edge -> IN: the press edge carries the post wait of the run that
+ * processes it, so the sum stays paired with one event instead of a global
+ * timestamp that could close on an unrelated later report. */
+static uint32_t g_post_wait_run;
+static uint32_t g_edge_wait;
 static perf_stat_t g_edge_to_in;
 
 static inline void perf_stat_record(perf_stat_t *p, uint32_t dt) {
@@ -796,13 +798,6 @@ void handle_key_eval_depth(uint32_t row, uint32_t col, uint32_t depth) {
         uint32_t idx = (col * 6u) + row;
         depth = topdz_clamp_depth(
             (uint16_t)depth, g_top_dz[idx], &g_top_dz_low[idx]);
-        if (g_bench_enabled != 0u && g_first_edge_t == 0u) {
-            uint32_t act = *KEY_ACT_ADDR;
-            uint8_t pressed = (uint8_t)((KEY_PRESSED_BITMAP[col] >> row) & 1u);
-            if (act > 0u && depth >= act && pressed == 0u) {
-                g_first_edge_t = DWT_CYCCNT;
-            }
-        }
     }
     FN_KEY_EVAL(row, col, depth);
 }
@@ -860,7 +855,8 @@ static void bench_reset(void) {
     g_edge_in_post = 0u;
     g_in_post_stat = (perf_stat_t){0u, 0u, 0u};
     g_in_direct_stat = (perf_stat_t){0u, 0u, 0u};
-    g_first_edge_t = 0u;
+    g_post_wait_run = 0u;
+    g_edge_wait = 0u;
     g_edge_to_in = (perf_stat_t){0u, 0u, 0u};
     /* The per-event-count histogram is deliberately not cleared here: it
      * accumulates over a multi-run window (each bench run is capped at 5 s)
@@ -879,6 +875,7 @@ int handle_press_edge(uint32_t usage) {
     if (g_bench_enabled != 0u) {
         g_edge_cycles = DWT_CYCCNT;
         g_edge_in_post = (g_in_post != 0u) ? 1u : 0u;
+        g_edge_wait = (g_edge_in_post != 0u) ? g_post_wait_run : 0u;
         if (g_edge_in_post == 0u) {
             g_pending_t = 0u;  /* already reported outside the post path */
         }
@@ -910,10 +907,7 @@ int handle_usb_in_complete(uint32_t base, uint32_t buf, uint32_t ep, uint32_t le
         g_in_acc += dt;
         g_in_n++;
         perf_stat_record(g_edge_in_post ? &g_in_post_stat : &g_in_direct_stat, dt);
-        if (g_first_edge_t != 0u) {
-            perf_stat_record(&g_edge_to_in, now - g_first_edge_t);
-            g_first_edge_t = 0u;
-        }
+        perf_stat_record(&g_edge_to_in, g_edge_wait + dt);
         g_edge_valid = 0u;
     }
     return 0;
@@ -929,8 +923,11 @@ int handle_post_scan_entry(void) {
         uint32_t now = DWT_CYCCNT;
         /* How long the first newly pressed key waited for this 200 Hz tick. */
         if (g_pending_t != 0u) {
-            perf_stat_record(&g_post_wait, now - g_pending_t);
+            g_post_wait_run = now - g_pending_t;
+            perf_stat_record(&g_post_wait, g_post_wait_run);
             g_pending_t = 0u;
+        } else {
+            g_post_wait_run = 0u;
         }
         uint32_t gap = now - g_scan_exit_t;
         if (gap > g_to_post_max) {

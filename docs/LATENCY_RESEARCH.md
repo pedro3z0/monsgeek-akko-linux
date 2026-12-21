@@ -153,6 +153,10 @@ scan body: max=52.46us avg=41.38us | post-scan: max=174.65us avg=5.50us
   figure in the model was a worst-case assumption. With the measured ~33 us
   report path the model's worst press case drops from 6.28 ms to ~1.2 ms
   (background) or ~0.28 ms with one priority column.
+- **Full edge → IN measured:** page 7 reports **35.6 us avg / 86.8 us max**
+  (50 samples), with the post-tick wait at 1.8 us and the report path as the
+  rest. This is the firmware-observed end-to-end number; host/OS latency is
+  outside it.
 - **Raw bench pages can be one page stale.** One run reported HCLK 0.001 MHz
   and a histogram bucket of 1.5 billion while the echoed summary page was
   valid - the no-echo pages accepted the previous page's 64-byte answer. The
@@ -238,13 +242,12 @@ Reading it:
 - This settles G1 once flashed: it tells us whether the post path or the scan
   wait dominates a real press, and the per-endpoint maxima verify that EP1 is
   the boot-keyboard report endpoint.
-- Page 7 (shares `bench_in_lat`) closes the remaining loop: the actuation
-  crossing is timestamped in the depth-dispatch hook (`0x0800DF18`) and the
-  delta to the EP1 IN completion is accumulated as max/avg/count. Unlike the
-  press→IN page this includes the scan wait and the filter lag. Built, not
-  flashed.
-- Not hardware-validated yet; the hook addresses and calling convention are
-  static-analysis evidence.
+- Page 7 (shares `bench_in_lat`) closes the remaining loop: the press edge
+  carries the post wait of the run that processes it, and the EP1 IN completion
+  adds the report path. Unlike the press→IN page this includes the wait before
+  the report was queued. Hardware: **35.6 us avg / 86.8 us max** (50 samples).
+  The first version used one global edge timestamp and mis-paired unmatched
+  edges with later reports (50 ms average); it was replaced, not trusted.
 
 ### I2 - Per-handler cycle brackets (implemented)
 
