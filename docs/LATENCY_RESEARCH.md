@@ -177,6 +177,51 @@ scan body: max=52.46us avg=41.38us | post-scan: max=174.65us avg=5.50us
   drops 7.48 -> 6.15 us, so the gain is LED/post work, not key processing.
   Turbo was restored to off afterwards.
 
+## 4b. Synthetic stock vs patch comparison
+
+`scripts/compare_stock_patch.py` composes the verified filter, RT-pipeline and
+priority-scheduler models. The stock filter is a model of the documented
+8-sample boxcar + fixed 2-EMA path (the exact EMA weights are not published),
+so treat its absolute numbers as approximate and the direction as the result.
+
+```
+A. Filter precision and step latency
+            filter jitter  track trackmax release  step spike
+stock 8-box + 2EMA   0.54  28.80       83   76.08     3 (41, 13)
+       patch tuned   0.58   5.89       29   15.03     1 (-1, 0)
+
+B. RT release precision (release depth in raw counts, act 0.80 mm)
+          engine   mean spread refires chatter
+  stock relative  204.3  176.0       0       0
+   patch bounded   58.3    4.0       0       0
+
+C. Scan wait (worst gap before the key's column is visited)
+                config max passes  max us mean us
+   stock (no priority)         14     643     643
+  patch 1 priority col          3     138      92
+ patch 2 priority cols          4     184     161
+
+D. Composed press latency = gap x filter step latency x pass + report
+    stock (no priority) step= 3 samples  typical=  1.96 ms  worst=  1.96 ms
+ patch (1 priority col) step= 1 samples  typical=  0.12 ms  worst=  0.17 ms
+patch (2 priority cols) step= 1 samples  typical=  0.19 ms  worst=  0.22 ms
+```
+
+Reading it:
+
+- **Precision:** the patch's tracking error is ~5x lower (28.8 -> 5.9 counts)
+  and its release-leg error ~5x lower (76 -> 15). Stock wins jitter by a hair
+  (0.54 vs 0.58 counts) because an 8-sample boxcar is smoother - at the cost
+  of the lag.
+- **RT release consistency:** stock releases at ~2.04 mm on average with a
+  1.76 mm spread depending on how hard the key was hit; the bounded patch
+  releases at ~0.58 mm with a 0.04 mm spread (it is peak-independent).
+- **Latency:** the worst column gap is 14 passes on stock vs 3 with one
+  priority column. Multiplied by the filter's step latency in samples, the
+  composed press estimate is ~1.96 ms stock vs ~0.12-0.17 ms patched.
+  These are model estimates, not hardware measurements; the hardware part
+  (`press->IN` ~32 us) covers only the report path after the filter.
+
 ## 5. Instrumentation worth adding (ranked)
 
 ### I1 - Edge-to-USB-IN latency (implemented)
