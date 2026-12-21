@@ -905,6 +905,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     b.direct_edge_samples
                 );
             }
+            if b.edge_to_in_samples > 0 {
+                println!(
+                    "  full edge->IN (scan + filter + report): max={:.1}us avg={:.1}us ({} samples)",
+                    b.edge_to_in_max_us, b.edge_to_in_avg_us, b.edge_to_in_samples
+                );
+            }
             Ok(())
         }
         Cmd::Raw { cmd, data } => {

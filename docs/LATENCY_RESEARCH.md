@@ -49,6 +49,7 @@ switch moves
 | Column visit gap | model only | `scripts/check_prio_model.py`; no on-device per-key gap |
 | ADC / filter / RT lag | model only | RT pipeline: 0.8 press / 1.0-1.1 release samples |
 | HID report queue -> IN completion | measured (I1) | hardware: avg 30-33 us, max 96-104 us |
+| Actuation crossing -> IN completion | page 7 built (I1 extension) | includes scan wait + filter; not hardware-validated |
 | Wait for the 200 Hz post tick | measured (I5) | hardware: avg 1.7 us, max 1.8 us (not 5 ms) |
 | Post-scan wait before it runs | **no** | only its duration is measured, not the wait for a pending event |
 | USB transfer | assumed | 125 us frame from the descriptor |
@@ -237,6 +238,11 @@ Reading it:
 - This settles G1 once flashed: it tells us whether the post path or the scan
   wait dominates a real press, and the per-endpoint maxima verify that EP1 is
   the boot-keyboard report endpoint.
+- Page 7 (shares `bench_in_lat`) closes the remaining loop: the actuation
+  crossing is timestamped in the depth-dispatch hook (`0x0800DF18`) and the
+  delta to the EP1 IN completion is accumulated as max/avg/count. Unlike the
+  press→IN page this includes the scan wait and the filter lag. Built, not
+  flashed.
 - Not hardware-validated yet; the hook addresses and calling convention are
   static-analysis evidence.
 

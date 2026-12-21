@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use monsgeek_keyboard::{
-    BenchmarkTelemetry, DksAction, HandlerPerf, InLatency, IsrPerf, KeyMode, KeyTriggerSettings,
+    BenchmarkTelemetry, DksAction, EdgeToIn, HandlerPerf, InLatency, IsrPerf, KeyMode,
+    KeyTriggerSettings,
     KeyboardError, KeyboardInterface, KeyboardOptions, LedMode, ModeByte, PatchInfo, Precision,
     ProtocolFamily, RgbColor, TravelDepth, TriggerSettings,
 };
@@ -640,6 +641,11 @@ pub struct BenchResult {
     pub direct_edge_max_us: f64,
     pub direct_edge_avg_us: f64,
     pub direct_edge_samples: u32,
+    /// Full actuation crossing -> EP1 IN completion, in us. This is the
+    /// firmware-observed end-to-end number (scan wait + filter + report).
+    pub edge_to_in_max_us: f64,
+    pub edge_to_in_avg_us: f64,
+    pub edge_to_in_samples: u32,
     pub assumed_clock_hz: f64,
 }
 
@@ -2130,6 +2136,11 @@ pub fn run_bench(
     } else {
         IsrPerf::default()
     };
+    let edge_in = if ctx.patch.as_ref().is_some_and(|p| p.has_bench_in_lat()) {
+        read_bench_page(|| ctx.kb.get_benchmark_edge_to_in()).unwrap_or_default()
+    } else {
+        EdgeToIn::default()
+    };
     // Only trust a plausible HCLK: a stale page once decoded as 0.001 MHz and
     // skewed every us value. An explicit --clock-mhz still wins.
     let hclk_hz = if (1_000_000..=400_000_000).contains(&isr.hclk_hz) {
@@ -2207,6 +2218,9 @@ pub fn run_bench(
         direct_edge_max_us: f64::from(isr.direct_edge_max_cycles) / (clock_hz / 1e6),
         direct_edge_avg_us: f64::from(isr.direct_edge_avg_cycles) / (clock_hz / 1e6),
         direct_edge_samples: isr.direct_edge_samples,
+        edge_to_in_max_us: f64::from(edge_in.max_cycles) / (clock_hz / 1e6),
+        edge_to_in_avg_us: f64::from(edge_in.avg_cycles) / (clock_hz / 1e6),
+        edge_to_in_samples: edge_in.samples,
         assumed_clock_hz: clock_hz,
     })
 }

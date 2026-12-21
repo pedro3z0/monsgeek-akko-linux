@@ -330,6 +330,14 @@ pub struct IsrPerf {
     pub direct_edge_samples: u32,
 }
 
+/// Full actuation-crossing -> EP1 IN completion counters (`GET_BENCH` page 7).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EdgeToIn {
+    pub max_cycles: u32,
+    pub avg_cycles: u32,
+    pub samples: u32,
+}
+
 /// Priority scan opcodes (firmware extension)
 /// 0x21 SET_PRIORITY_MASK: mode byte (0=off, 1=FPS/WASD, 2=MOBA, 3=custom 5-key list, 4=dynamic auto-5, 0xFF=mask) + 8-byte LE payload
 /// 0xA1 GET_PRIORITY_MASK: reads mode byte + 8-byte LE active mask
@@ -2860,6 +2868,30 @@ impl KeyboardInterface {
             direct_edge_max_cycles: word(12),
             direct_edge_avg_cycles: word(13),
             direct_edge_samples: word(14),
+        })
+    }
+
+    /// Read the full actuation-crossing -> EP1 IN latency (`GET_BENCH` page 7).
+    ///
+    /// Unlike [`Self::get_benchmark_in_latency`], the start is the depth
+    /// crossing in the dispatch hook, so scan wait and filter lag are included.
+    pub fn get_benchmark_edge_to_in(&self) -> Result<EdgeToIn, KeyboardError> {
+        let resp = self
+            .transport
+            .query_raw(BENCH_MODE_GET, &[7], ChecksumType::Bit7)?;
+        if resp.len() < 12 {
+            return Err(KeyboardError::UnexpectedResponse(format!(
+                "bench edge->IN: got {} bytes, expected 12",
+                resp.len()
+            )));
+        }
+        let word = |i: usize| {
+            u32::from_le_bytes([resp[i * 4], resp[i * 4 + 1], resp[i * 4 + 2], resp[i * 4 + 3]])
+        };
+        Ok(EdgeToIn {
+            max_cycles: word(0),
+            avg_cycles: word(1),
+            samples: word(2),
         })
     }
 

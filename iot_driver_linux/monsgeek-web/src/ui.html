@@ -7682,6 +7682,9 @@ document.getElementById("benchBtn").onclick = async () => {
       (b.hclk_hz > 0 ? ` | HCLK ${(b.hclk_hz / 1e6).toFixed(3)} MHz` : "") +
       (b.usb_isr_entries > 0 || b.pending_arms > 0
         ? ` | ISR USB ${b.usb_isr_max_us.toFixed(1)}/${b.usb_isr_avg_us.toFixed(1)}us post-wait ${b.post_wait_max_us.toFixed(1)}/${b.post_wait_avg_us.toFixed(1)}us`
+        : "") +
+      (b.edge_to_in_samples > 0
+        ? ` | edge->IN max=${b.edge_to_in_max_us.toFixed(1)}us avg=${b.edge_to_in_avg_us.toFixed(1)}us`
         : "");
   } catch (err) {
     document.getElementById("benchOut").textContent = "Error: " + err.message;

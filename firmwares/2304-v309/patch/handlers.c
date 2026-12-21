@@ -574,28 +574,6 @@ static int snaptap_eval_body(uint32_t row, uint32_t col) {
     return 0;   /* Always continue into original 0x0800F1BC with registers intact */
 }
 
-/* ── Depth Dispatch Top-Deadzone Clamp (0x0800DF18) ──────────────────────────
- *
- * 0x0800DC64 computes a key's travel and at 0x0800DF18 calls the per-key
- * dispatcher 0x0800E560 with r0=row, r1=col, r2=depth. The dispatcher stores
- * that depth to 0x200047B8, which the mode handlers read (normal mode at
- * 0x0800D788, RT at 0x0800E26C, SnapTap at 0x0800F1BC). Clamping here, before
- * dispatch, gives normal-mode keys the top deadzone too, not just RT/SnapTap.
- */
-typedef void (*fn_key_eval_t)(uint32_t row, uint32_t col, uint32_t depth);
-#define FN_KEY_EVAL ((fn_key_eval_t)0x0800E561u)   /* +1 = Thumb bit */
-
-__attribute__((section(".text2")))
-void handle_key_eval_depth(uint32_t row, uint32_t col, uint32_t depth) {
-    ensure_patch_init();
-    if (row < 6u && col < 14u) {
-        uint32_t idx = (col * 6u) + row;
-        depth = topdz_clamp_depth(
-            (uint16_t)depth, g_top_dz[idx], &g_top_dz_low[idx]);
-    }
-    FN_KEY_EVAL(row, col, depth);
-}
-
 /* ── Benchmark / Telemetry Profiler (Disabled by default) ─────────────────── *//* DWT (Data Watchpoint and Trace) Cycle Counter Registers */
 #define DWT_CTRL          (*(volatile uint32_t *)0xE0001000)
 #define DWT_CYCCNT        (*(volatile uint32_t *)0xE0001004)
@@ -717,6 +695,11 @@ static uint8_t g_edge_in_post;
 static perf_stat_t g_in_post_stat;
 static perf_stat_t g_in_direct_stat;
 
+/* Full edge -> IN: timestamp at the actuation crossing (depth dispatch),
+ * closed by the next EP1 IN completion. */
+static uint32_t g_first_edge_t;
+static perf_stat_t g_edge_to_in;
+
 static inline void perf_stat_record(perf_stat_t *p, uint32_t dt) {
     if (dt > p->max) {
         p->max = dt;
@@ -794,6 +777,36 @@ int handle_usb_isr_exit(void) {
     return 0;
 }
 
+/* ── Depth Dispatch Top-Deadzone Clamp (0x0800DF18) ──────────────────────────
+ *
+ * 0x0800DC64 computes a key's travel and at 0x0800DF18 calls the per-key
+ * dispatcher 0x0800E560 with r0=row, r1=col, r2=depth. The dispatcher stores
+ * that depth to 0x200047B8, which the mode handlers read (normal mode at
+ * 0x0800D788, RT at 0x0800E26C, SnapTap at 0x0800F1BC). Clamping here, before
+ * dispatch, gives normal-mode keys the top deadzone too, not just RT/SnapTap.
+ * It also timestamps the first actuation crossing for the full edge->IN metric.
+ */
+typedef void (*fn_key_eval_t)(uint32_t row, uint32_t col, uint32_t depth);
+#define FN_KEY_EVAL ((fn_key_eval_t)0x0800E561u)   /* +1 = Thumb bit */
+
+__attribute__((section(".text2")))
+void handle_key_eval_depth(uint32_t row, uint32_t col, uint32_t depth) {
+    ensure_patch_init();
+    if (row < 6u && col < 14u) {
+        uint32_t idx = (col * 6u) + row;
+        depth = topdz_clamp_depth(
+            (uint16_t)depth, g_top_dz[idx], &g_top_dz_low[idx]);
+        if (g_bench_enabled != 0u && g_first_edge_t == 0u) {
+            uint32_t act = *KEY_ACT_ADDR;
+            uint8_t pressed = (uint8_t)((KEY_PRESSED_BITMAP[col] >> row) & 1u);
+            if (act > 0u && depth >= act && pressed == 0u) {
+                g_first_edge_t = DWT_CYCCNT;
+            }
+        }
+    }
+    FN_KEY_EVAL(row, col, depth);
+}
+
 static void bench_reset(void) {
     bench_state_reset(&g_bench);
     g_scan_t0 = 0u;
@@ -847,6 +860,8 @@ static void bench_reset(void) {
     g_edge_in_post = 0u;
     g_in_post_stat = (perf_stat_t){0u, 0u, 0u};
     g_in_direct_stat = (perf_stat_t){0u, 0u, 0u};
+    g_first_edge_t = 0u;
+    g_edge_to_in = (perf_stat_t){0u, 0u, 0u};
     /* The per-event-count histogram is deliberately not cleared here: it
      * accumulates over a multi-run window (each bench run is capped at 5 s)
      * so a human has time to press keys reliably. It starts zero at boot. */
@@ -879,7 +894,8 @@ int handle_usb_in_complete(uint32_t base, uint32_t buf, uint32_t ep, uint32_t le
     if (g_bench_enabled == 0u || g_edge_valid == 0u) {
         return 0;
     }
-    uint32_t dt = DWT_CYCCNT - g_edge_cycles;
+    uint32_t now = DWT_CYCCNT;
+    uint32_t dt = now - g_edge_cycles;
     uint32_t e = ep & (IN_LAT_EP_MAX - 1u);
     if (dt > g_in_ep_max[e]) {
         g_in_ep_max[e] = dt;
@@ -894,6 +910,10 @@ int handle_usb_in_complete(uint32_t base, uint32_t buf, uint32_t ep, uint32_t le
         g_in_acc += dt;
         g_in_n++;
         perf_stat_record(g_edge_in_post ? &g_in_post_stat : &g_in_direct_stat, dt);
+        if (g_first_edge_t != 0u) {
+            perf_stat_record(&g_edge_to_in, now - g_first_edge_t);
+            g_first_edge_t = 0u;
+        }
         g_edge_valid = 0u;
     }
     return 0;
@@ -1897,6 +1917,15 @@ int handle_vendor_cmd(void) {
             for (uint32_t j = 0u; j < SCAN_COL_MAX; j++) {
                 put_le32(&cmd_buf[2] + (j * 4u), g_scan_count_by_col[j]);
             }
+            cmd_buf[0] = 0;
+            return 1;
+        }
+        if (bench_page == 7u) {
+            /* Full actuation crossing -> EP1 IN completion: max, avg, count. */
+            put_le32(&cmd_buf[2], g_edge_to_in.max);
+            put_le32(&cmd_buf[6],
+                     (g_edge_to_in.n > 0u) ? (g_edge_to_in.acc / g_edge_to_in.n) : 0u);
+            put_le32(&cmd_buf[10], g_edge_to_in.n);
             cmd_buf[0] = 0;
             return 1;
         }
